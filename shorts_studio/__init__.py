@@ -154,7 +154,7 @@ def ai_chat(system, user, want_json=False, cfg=None):
 # --------------------------------------------------------------------------------------
 
 CAM_TYPES = ["macro_push", "macro_orbit", "side_track", "low_track", "focus_pull", "pull_back", "top_down", "whip_in"]
-ENVS = ["forest_floor", "dark_studio", "city_night", "desert", "indoor_room", "underwater", "blood_vessel", "skin_section"]
+ENVS = ["forest_floor", "dark_studio", "city_night", "desert", "indoor_room", "underwater", "blood_vessel", "skin_section", "sunny_street"]
 
 PLAN_SYSTEM = """You are a YouTube Shorts producer who copies the Zack D Films formula exactly.
 Rules:
@@ -520,7 +520,7 @@ def block_render_setup(frames, fps=30):
 
 ENV_LOOK = {  # sun energy, sun colour, world strength, sun elevation deg
     "forest_floor": (4.2, (1.0, 0.86, 0.68), 0.55, 52), "desert": (6.0, (1.0, 0.9, 0.75), 0.8, 60),
-    "city_night": (0.0, (1, 1, 1), 0.25, 30), "dark_studio": (0.0, (1, 1, 1), 0.05, 45),
+    "city_night": (0.0, (1, 1, 1), 0.25, 30), "dark_studio": (0.0, (1, 1, 1), 0.05, 45), "sunny_street": (4.5, (1.0, 0.92, 0.8), 0.8, 48),
     "indoor_room": (2.0, (1.0, 0.92, 0.8), 0.6, 35), "underwater": (2.5, (0.6, 0.85, 1.0), 0.4, 70),
     "blood_vessel": (0.0, (1, 1, 1), 0.35, 30), "skin_section": (2.6, (1.0, 0.95, 0.88), 1.0, 48)}
 
@@ -986,7 +986,7 @@ TEMPLATES = {
 ENV_ASSETS = {  # (hdri search, ground texture search) on Poly Haven, CC0
     "forest_floor": ("forest", "forest leaves ground"), "desert": ("desert", "sand"),
     "city_night": ("night street", "asphalt"), "dark_studio": ("studio", "concrete floor"), "blood_vessel": ("", ""), "skin_section": ("", ""),
-    "indoor_room": ("garage", "concrete floor"), "underwater": ("lake", "sand"),
+    "indoor_room": ("garage", "concrete floor"), "underwater": ("lake", "sand"), "sunny_street": ("partly cloudy", "asphalt"),
 }
 
 FX_LIST = ["xray", "sparks", "smoke", "mist", "drops", "flash", "shake", "glow", "slither", "shed", "punch", "lightning", "rain",
@@ -1698,6 +1698,7 @@ def block_hook(hook, actor_root, actor_h, sf, frames):
     if (hook or {}).get("type") == "touch_pain": return block_hook_touch(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "wheelie": return block_hook_wheelie(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "hair_lift": return block_hook_hair(hook, actor_root, actor_h, sf, frames)
+    if (hook or {}).get("type") == "quake": return block_hook_quake(hook, actor_root, actor_h, sf, frames)
     O = Vector(HOOK_AT); H = actor_h or 1.8
     def fr(name):                                       # first shot with that hook fx -> (f0, f1)
         for f0, f1, fx in sf:
@@ -2034,6 +2035,11 @@ def _hook_face(meshes, f_pain, frames, sleep=True, f_grab=None, end=None):
 
 def hook_camera(i, fx, f0, f1):
     T = HOOK["T"]
+    if HOOK.get("type") == "quake":
+        if not any(x in QUAKE_FX for x in fx):
+            prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in QUAKE_FX]
+            return quake_camera(i, prev[-1:] or ["qcalm"], f0, f1, alt=True)
+        return quake_camera(i, fx, f0, f1)
     if HOOK.get("type") == "hair_lift":
         if not any(x in HAIR_FX for x in fx):
             prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in HAIR_FX]
@@ -2904,6 +2910,359 @@ def hair_camera(i, fx, f0, f1, alt=False):
     cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ not in ("wholehead", "wholehead2", "hairrise", "hairend") else 5.6
     for f, v in ((f0, a), (f1, b)):
         cam.location = v; cam.keyframe_insert("location", frame=f)
+    return cam
+
+# ---------------- QUAKE KIT: town street + man, Earth with plates, fault blocks (stuck -> stress -> slip), seismic waves ----------------
+QUAKE_FX = ("qcalm", "qplates", "qplates2", "qstuck", "qstress", "qslip", "qwaves", "qsurface", "qshake", "qfall", "qend")
+FX_LIST += [x for x in QUAKE_FX if x not in FX_LIST]
+HOOK_FX = tuple(HOOK_FX) + tuple(x for x in QUAKE_FX if x not in HOOK_FX)
+
+def _gable_house(name, C, c, w, d, h, wall, roof, glass, door_m, face):
+    """Simple suburban house: box + gable roof + windows + door. `face` = +1/-1: front faces +Y/-Y."""
+    import bmesh
+    from mathutils import Vector
+    root = D.objects.new(name, None); C.objects.link(root); root.location = c
+    _box(name + "_Walls", C, Vector((0, 0, h / 2)), (w, d, h), wall, bevel=0.03).parent = root
+    bm = bmesh.new(); rh = min(w, d) * 0.38
+    v = [bm.verts.new(p) for p in ((-w / 2 - 0.2, -d / 2 - 0.25, h), (w / 2 + 0.2, -d / 2 - 0.25, h), (w / 2 + 0.2, 0, h + rh), (-w / 2 - 0.2, 0, h + rh),
+                                    (-w / 2 - 0.2, d / 2 + 0.25, h), (w / 2 + 0.2, d / 2 + 0.25, h))]
+    for f_ in ((v[0], v[1], v[2], v[3]), (v[3], v[2], v[5], v[4]), (v[0], v[3], v[4]), (v[1], v[5], v[2]), (v[0], v[4], v[5], v[1])): bm.faces.new(f_)
+    r = _bm_obj(name + "_Roof", C, bm, [roof]); r.parent = root
+    sd = r.modifiers.new("T", "SOLIDIFY"); sd.thickness = 0.12
+    fy = face * (d / 2 + 0.02)
+    for k in range(int(w // 1.6)):
+        x = -w / 2 + 0.9 + k * 1.6
+        if x > w / 2 - 0.6: break
+        for z in ((h * 0.62,) if h < 4.5 else (h * 0.35, h * 0.72)):
+            if abs(x) < 0.6 and z < h * 0.5: continue
+            _box(name + "_Win", C, Vector((x, fy, z)), (0.8, 0.05, 0.9), glass).parent = root
+    _box(name + "_Door", C, Vector((0, fy, 1.05)), (0.95, 0.06, 2.1), door_m).parent = root
+    return root
+
+def _globe_mat():
+    m = D.materials.get("SS_Q_Globe")
+    if m: return m
+    m = D.materials.new("SS_Q_Globe"); m.use_nodes = True; nt = m.node_tree; N = nt.nodes; L = nt.links
+    b = next(n for n in N if n.type == "BSDF_PRINCIPLED")
+    tc = N.new("ShaderNodeTexCoord"); mp = N.new("ShaderNodeMapping"); L.new(tc.outputs["Object"], mp.inputs["Vector"])
+    nz = N.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 1.4; nz.inputs["Detail"].default_value = 8; L.new(mp.outputs[0], nz.inputs["Vector"])
+    cr = N.new("ShaderNodeValToRGB"); L.new(nz.outputs["Fac"], cr.inputs["Fac"])
+    cr.color_ramp.elements[0].position = 0.5; cr.color_ramp.elements[0].color = (0.006, 0.03, 0.12, 1)
+    cr.color_ramp.elements[1].position = 0.53; cr.color_ramp.elements[1].color = (0.16, 0.32, 0.08, 1)
+    e2 = cr.color_ramp.elements.new(0.62); e2.color = (0.45, 0.38, 0.22, 1)
+    vo = N.new("ShaderNodeTexVoronoi"); vo.feature = "DISTANCE_TO_EDGE"; vo.inputs["Scale"].default_value = 1.15
+    L.new(mp.outputs[0], vo.inputs["Vector"])
+    edge = N.new("ShaderNodeMapRange"); edge.inputs["From Min"].default_value = 0.0; edge.inputs["From Max"].default_value = 0.009
+    edge.inputs["To Min"].default_value = 1.0; edge.inputs["To Max"].default_value = 0.0; edge.clamp = True
+    L.new(vo.outputs["Distance"], edge.inputs["Value"])
+    mix = N.new("ShaderNodeMixRGB"); mix.blend_type = "MIX"; mix.inputs["Color2"].default_value = (1.0, 0.35, 0.05, 1)
+    L.new(edge.outputs[0], mix.inputs["Fac"]); L.new(cr.outputs["Color"], mix.inputs["Color1"]); L.new(mix.outputs[0], b.inputs["Base Color"])
+    es = next((s for s in b.inputs if s.name in ("Emission Color", "Emission")), None)
+    ems = next((s for s in b.inputs if s.name == "Emission Strength"), None)
+    if es is not None and ems is not None:
+        em_col = N.new("ShaderNodeMixRGB"); em_col.inputs["Color1"].default_value = (0, 0, 0, 1); em_col.inputs["Color2"].default_value = (1.0, 0.35, 0.05, 1)
+        L.new(edge.outputs[0], em_col.inputs["Fac"]); L.new(em_col.outputs[0], es); ems.default_value = 4.0
+    b.inputs["Roughness"].default_value = 0.75
+    for nm_ in ("Specular IOR Level", "Specular"):
+        if nm_ in b.inputs: b.inputs[nm_].default_value = 0.15
+    m["mapping"] = mp.name
+    return m
+
+def _strata_mat():
+    m = D.materials.get("SS_Q_Strata")
+    if m: return m
+    m = D.materials.new("SS_Q_Strata"); m.use_nodes = True; nt = m.node_tree; N = nt.nodes; L = nt.links
+    b = next(n for n in N if n.type == "BSDF_PRINCIPLED")
+    tc = N.new("ShaderNodeTexCoord"); wv = N.new("ShaderNodeTexWave"); wv.bands_direction = "Z"; wv.inputs["Scale"].default_value = 1.2
+    wv.inputs["Distortion"].default_value = 3.0; wv.inputs["Detail"].default_value = 3.0; L.new(tc.outputs["Object"], wv.inputs["Vector"])
+    cr = N.new("ShaderNodeValToRGB"); L.new(wv.outputs["Fac"], cr.inputs["Fac"])
+    cols = [(0.0, (0.18, 0.1, 0.06)), (0.3, (0.42, 0.26, 0.14)), (0.55, (0.28, 0.18, 0.11)), (0.8, (0.55, 0.4, 0.25)), (1.0, (0.35, 0.25, 0.17))]
+    cr.color_ramp.elements[0].position, cr.color_ramp.elements[0].color = cols[0][0], (*cols[0][1], 1)
+    cr.color_ramp.elements[1].position, cr.color_ramp.elements[1].color = cols[-1][0], (*cols[-1][1], 1)
+    for p, c in cols[1:-1]: e = cr.color_ramp.elements.new(p); e.color = (*c, 1)
+    L.new(cr.outputs["Color"], b.inputs["Base Color"]); b.inputs["Roughness"].default_value = 0.9
+    nz = N.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 18; bp = N.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.35
+    L.new(tc.outputs["Object"], nz.inputs["Vector"]); L.new(nz.outputs["Fac"], bp.inputs["Height"]); L.new(bp.outputs[0], b.inputs["Normal"])
+    return m
+
+def block_hook_quake(hook, actor_root, actor_h, sf, frames):
+    from mathutils import Vector, Matrix
+    import bmesh
+    C = coll("SS_HOOK"); O = Vector(HOOK_AT); H = actor_h or 1.76; T = {}; rnd = random.Random(11)
+    def tgt(name, loc, parent=None):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.location = loc
+        if parent is not None: e.parent = parent; e.matrix_parent_inverse = parent.matrix_world.inverted()
+        T[name] = e; return e
+    # ================= TOWN =================
+    asph = _hook_mat("SS_Q_Asphalt", (0.07, 0.07, 0.075), 0.85, 0.25); walk = _hook_mat("SS_Q_Walk", (0.5, 0.49, 0.47), 0.8, 0.2)
+    grass = _hook_mat("SS_Q_Grass", (0.12, 0.25, 0.07), 0.95, 0.3); line_m = principled_mat("SS_Q_Line", (0.9, 0.85, 0.6), rough=0.6)
+    _box("SS_Q_Road", C, O + Vector((0, 0, -0.02)), (80, 7, 0.04), asph)
+    for s_ in (-1, 1):
+        _box("SS_Q_Walk%d" % (s_ > 0), C, O + Vector((0, s_ * 4.5, 0.06)), (80, 2, 0.12), walk)
+        _box("SS_Q_Lawn%d" % (s_ > 0), C, O + Vector((0, s_ * 14, -0.03)), (80, 17, 0.06), grass)
+    for x in range(-38, 40, 4): _box("SS_Q_Dash", C, O + Vector((x, 0, 0.005)), (2.0, 0.15, 0.01), line_m)
+    walls = [(0.85, 0.78, 0.65), (0.75, 0.55, 0.45), (0.62, 0.7, 0.75), (0.9, 0.88, 0.82), (0.7, 0.75, 0.6)]
+    roofm = [_hook_mat("SS_Q_Roof%d" % k, c, 0.75, 0.2) for k, c in enumerate(((0.35, 0.12, 0.08), (0.2, 0.2, 0.22), (0.3, 0.22, 0.15)))]
+    glass = principled_mat("SS_Q_Glass", (0.15, 0.2, 0.25), rough=0.05); door_m = principled_mat("SS_Q_Door", (0.3, 0.15, 0.07), rough=0.5)
+    houses = []
+    for k, x in enumerate(range(-24, 26, 8)):
+        for s_ in (-1, 1):
+            w, d, h = rnd.uniform(5.5, 7), rnd.uniform(5, 6.5), rnd.choice((3.4, 3.6, 6.2))
+            hm = _hook_mat("SS_Q_Wall%d" % ((k + (s_ > 0)) % 5), walls[(k + (s_ > 0)) % 5], 0.85, 0.15)
+            hs = _gable_house("SS_Q_House", C, O + Vector((x + rnd.uniform(-0.6, 0.6), s_ * (9 + d / 2), 0)), w, d, h, hm, roofm[(k * 2 + (s_ > 0)) % 3], glass, door_m, -s_)
+            houses.append(hs)
+    lamps = []
+    pole_m = principled_mat("SS_Q_Pole", (0.15, 0.16, 0.17), rough=0.4)
+    for x in range(-28, 30, 10):
+        for s_ in (-1, 1):
+            lp = D.objects.new("SS_Q_Lamp", None); C.objects.link(lp); lp.location = O + Vector((x + 5 * (s_ > 0), s_ * 3.75, 0.12))
+            p = _cyl_obj("SS_Q_LampPole", C, 0.06, 4.2, 12); p.data.materials.append(pole_m); p.parent = lp; p.location = (0, 0, 2.1)
+            hd = _box("SS_Q_LampHead", C, Vector((0, -s_ * 0.4, 4.2)), (0.25, 0.9, 0.12), pole_m); hd.parent = lp
+            lamps.append(lp)
+    # fissure that rips open along the road
+    fis = _box("SS_Q_Crack", C, O + Vector((1.5, 0.6, 0.01)), (14, 0.02, 0.06), principled_mat("SS_Q_CrackM", (0.0, 0.0, 0.0), rough=1.0))
+    fis.rotation_euler.z = math.radians(8); fis.scale = (0.0, 0.0, 0.06)                     # (_box keeps its size in the scale)
+    # ================= the man =================
+    arm = None; bm_ = {}; head_w = O + Vector((0, 0, H * 0.93))
+    if actor_root:
+        kids = [actor_root] + list(actor_root.children_recursive)
+        for o in kids:
+            for c in list(o.users_collection): c.objects.unlink(o)
+            C.objects.link(o)
+        arm = next((o for o in kids if o.type == "ARMATURE"), None); meshes = [o for o in kids if o.type == "MESH"]
+        bpy.context.view_layer.update()
+        pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+        hz = max(p.z for p in pts) - min(p.z for p in pts); k_ = H / max(hz, 1e-6)
+        actor_root.scale = tuple(v * k_ for v in actor_root.scale); bpy.context.view_layer.update()
+        bm_ = _bone_map(arm) if arm else {}
+        if arm and all(x in bm_ for x in ("head", "upperarml", "upperarmr", "thighl", "thighr")):
+            up = (_wpos(arm, bm_["head"]) - (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2).normalized()
+            left = _wpos(arm, bm_["upperarml"]) - _wpos(arm, bm_["upperarmr"]); left = (left - up * left.dot(up)).normalized()
+            Rm = Matrix((left, up, left.cross(up))).transposed().inverted()
+            # face -Y (towards the camera side of the street): left = +X, up = +Z, front = -Y
+            Tm = Matrix(((1, 0, 0), (0, 0, -1), (0, 1, 0)))
+            actor_root.matrix_world = (Tm @ Rm).to_4x4() @ actor_root.matrix_world; bpy.context.view_layer.update()
+            pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+            pel = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2
+            actor_root.location += Vector((O.x - pel.x, O.y - 1.2 - pel.y, O.z + 0.0 - min(p.z for p in pts)))
+            bpy.context.view_layer.update()
+            HOOK["arm"] = arm; HOOK["bm"] = bm_
+            head_w = arm.matrix_world @ arm.pose.bones[bm_["head"]].head
+            def empty(nm, loc):
+                e = D.objects.new(nm, None); C.objects.link(e); e.location = loc; e.empty_display_size = 0.04; return e
+            def ik(bone, target, pole):
+                c = arm.pose.bones[bone].constraints.new("IK"); c.target = target; c.pole_target = pole; c.chain_count = 2; c.pole_angle = math.radians(-90)
+            hands = {}
+            for s_, xs in (("l", 1), ("r", -1)):
+                if "shin" + s_ in bm_:
+                    an = _wpos(arm, bm_["shin" + s_], True)
+                    ik(bm_["shin" + s_], empty("SS_Q_Foot_" + s_, an + Vector((-xs * 0.04, 0, 0))), empty("SS_Q_Knee_" + s_, an + Vector((xs * 0.05, -0.8, 0.5))))
+                if "forearm" + s_ in bm_:
+                    pel_ = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2
+                    hp = pel_ + Vector((xs * 0.22, 0.03, 0.06))                   # hand hanging beside the hip (within reach)
+                    he = empty("SS_Q_Hand_" + s_, hp); ik(bm_["forearm" + s_], he, empty("SS_Q_Elbow_" + s_, hp + Vector((xs * 0.25, 0.5, 0.25))))
+                    hands[s_] = (he, hp.copy(), xs)
+            HOOK["hands"] = hands
+    tgt("man", head_w + Vector((0, 0, -0.25))); tgt("street", O + Vector((0, 0, 2.0))); tgt("feet", O + Vector((0, -1.2, 0.4)))
+    # ================= EARTH =================
+    E0 = O + Vector((-250, 0, 0))                                                 # behind every street camera
+    gm = _globe_mat()
+    me = D.meshes.get("SS_Q_globe") or _icosphere_mesh("SS_Q_globe", 6)
+    globe = D.objects.new("SS_Q_Globe", me); C.objects.link(globe); globe.location = E0 + Vector((0, 0, 3.2)); globe.scale = (3, 3, 3)
+    if not me.materials: me.materials.append(gm)
+    for p in me.polygons: p.use_smooth = True
+    globe.rotation_mode = "XYZ"
+    space = principled_mat("SS_Q_Space", (0.002, 0.002, 0.004), rough=1.0)
+    _box("SS_Q_SpaceBack", C, E0 + Vector((0, 30, 3)), (140, 0.2, 90), space)
+    star_m = principled_mat("SS_Q_Star", (1, 1, 1), rough=1.0, emit=(1, 1, 1), emit_strength=6)
+    for k in range(160):
+        st_ = D.objects.new("SS_Q_Star", D.meshes.get("SS_Q_st") or _icosphere_mesh("SS_Q_st", 1)); C.objects.link(st_)
+        if not st_.data.materials: st_.data.materials.append(star_m)
+        st_.location = E0 + Vector((rnd.uniform(-60, 60), 29.7, rnd.uniform(-35, 40))); sc_ = rnd.uniform(0.03, 0.09); st_.scale = (sc_, sc_, sc_)
+    _set_light(C, "SS_Q_ESun", E0 + Vector((8, -6, 8)), globe.location, 1400, 6, (1.0, 0.95, 0.88))
+    # quake flashes along the plate edges (for the ending)
+    fl_m = principled_mat("SS_Q_Flash", (1, 0.6, 0.2), rough=0.4, emit=(1.0, 0.55, 0.15), emit_strength=25)
+    flashes = []
+    for k in range(40):
+        u, v = rnd.uniform(0, 6.28), math.acos(rnd.uniform(-0.9, 0.9))
+        n = Vector((math.sin(v) * math.cos(u), math.sin(v) * math.sin(u), math.cos(v)))
+        f_ = D.objects.new("SS_Q_QFlash", D.meshes.get("SS_Q_fl") or _icosphere_mesh("SS_Q_fl", 2)); C.objects.link(f_)
+        if not f_.data.materials: f_.data.materials.append(fl_m)
+        f_.location = globe.location + n * 3.03; f_.scale = (0.0, 0.0, 0.0); flashes.append(f_)
+    tgt("globe", globe.location.copy())
+    # ================= FAULT: two crust blocks under the ground =================
+    F0 = O + Vector((-500, 0, 0))
+    strata = _strata_mat(); topg = _hook_mat("SS_Q_Top", (0.14, 0.28, 0.08), 0.9, 0.3)
+    stud = principled_mat("SS_Q_Studio", (0.02, 0.022, 0.028), rough=0.9)            # cut-away diagram: neutral dark studio, no street
+    _box("SS_Q_FFloor", C, F0 + Vector((0, 0, -3.1)), (140, 140, 0.1), stud)
+    _box("SS_Q_FBack", C, F0 + Vector((0, 40, 10)), (140, 0.2, 50), stud)
+    blocks = []
+    for k, y in enumerate((-1.6, 1.6)):
+        r_ = D.objects.new("SS_Q_BlockRoot%d" % k, None); C.objects.link(r_); r_.location = F0 + Vector((0, y, 0))
+        bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0)
+        for v in bm.verts: v.co = Vector((v.co.x * 6, v.co.y * 3.1, v.co.z * 3 - 1.5))
+        bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=12, use_grid_fill=True)
+        for v in bm.verts:                                                        # jagged fault face (the rough edges that get stuck)
+            if abs(v.co.y - (-1.55 if k else 1.55)) < 1e-3: v.co.y += 0.12 * math.sin(v.co.x * 3.1 + v.co.z * 2.0) * (1 if k else -1)
+        blk = _bm_obj("SS_Q_Block%d" % k, C, bm, [strata]); blk.parent = r_
+        sb = blk.modifiers.new("Bend", "SIMPLE_DEFORM"); sb.deform_method = "BEND"; sb.deform_axis = "Z"; sb.angle = 0.0
+        top = _box("SS_Q_Grass%d" % k, C, Vector((0, 0, 0.06)), (6, 3.1, 0.12), topg); top.parent = r_
+        bend2 = top.modifiers.new("Bend", "SIMPLE_DEFORM"); bend2.deform_method = "BEND"; bend2.deform_axis = "Z"
+        blocks.append((r_, blk, top))
+    glow = principled_mat("SS_Q_Stress", (0.5, 0.05, 0.02), rough=0.5, emit=(1.0, 0.15, 0.02), emit_strength=0.0)
+    seam = _box("SS_Q_Seam", C, F0 + Vector((0, 0, -1.5)), (6.0, 0.06, 2.9), glow)
+    focus = D.objects.new("SS_Q_Focus", D.meshes.get("SS_Q_fl") or _icosphere_mesh("SS_Q_fl", 2)); C.objects.link(focus)
+    focus.location = F0 + Vector((3.02, 0, -2.2)); focus.scale = (0.0, 0.0, 0.0)          # on the cut face, so it can be seen
+    wave_m = principled_mat("SS_Q_Wave", (1.0, 0.85, 0.4), rough=0.3, alpha=0.18, emit=(1.0, 0.7, 0.2), emit_strength=3.0)
+    rings = []
+    for k in range(5):
+        bm = bmesh.new(); bmesh.ops.create_uvsphere(bm, u_segments=40, v_segments=20, radius=1.0)
+        rg = _bm_obj("SS_Q_Ring%d" % k, C, bm, [wave_m]); rg.location = focus.location; rg.scale = (0, 0, 0)
+        for p in rg.data.polygons: p.use_smooth = True
+        rings.append(rg)
+    arrows = []
+    am_ = principled_mat("SS_Q_Push", (0.2, 0.85, 1.0), rough=0.4, emit=(0.2, 0.8, 1.0), emit_strength=5)
+    for k, (y, dirx) in enumerate(((-1.6, 1), (1.6, -1))):
+        a_ = _arrow_mesh("SS_Q_Arrow%d" % k, C, am_); a_.location = F0 + Vector((-dirx * 4.4, y, 0.9)); a_.rotation_euler = (0, math.radians(90 * dirx), 0)
+        a_.scale = (0, 0, 0); arrows.append(a_)
+    _set_light(C, "SS_Q_FKey", F0 + Vector((6, -8, 6)), F0 + Vector((0, 0, -1)), 3000, 4, (1.0, 0.93, 0.85))
+    _set_light(C, "SS_Q_FRim", F0 + Vector((-6, 6, 5)), F0 + Vector((0, 0, -1)), 2000, 3, (0.55, 0.7, 1.0))
+    tgt("fault", F0 + Vector((0, 0, -0.6))); tgt("seam", F0 + Vector((3.0, 0, -0.9))); tgt("focus", focus.location.copy())
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="quake",
+                parts=dict(houses=houses, lamps=lamps, fis=fis, globe=globe, gm=gm, flashes=flashes, blocks=blocks, seam=seam,
+                           focus=focus, rings=rings, arrows=arrows, glow=glow, actor_root=actor_root))
+    segs = []
+    for f0, f1, fx in sf:
+        x_ = next((x for x in fx if x in QUAKE_FX), None)
+        if x_ is None and segs: segs[-1][2] = f1; continue
+        segs.append([x_ or "qcalm", f0, f1])
+    HOOK["segs"] = segs
+    _quake_animate(segs, frames, arm)
+
+def _noise_on(o, path, idx, strength, scale, f0, f1, phase=0.0):
+    fc = next((c for c in fcurves(o) if c.data_path == path and c.array_index == idx), None)
+    if fc is None:
+        o.keyframe_insert(path, index=idx, frame=1); fc = next((c for c in fcurves(o) if c.data_path == path and c.array_index == idx), None)
+    if fc is None: return
+    md = fc.modifiers.new("NOISE"); md.strength = strength; md.scale = scale; md.phase = phase
+    md.use_restricted_range = True; md.frame_start = f0; md.frame_end = f1; md.blend_in = 6; md.blend_out = 6
+
+def _quake_animate(segs, frames, arm):
+    from mathutils import Vector
+    P = HOOK["parts"]
+    def seg(name): return next(((a, b) for x, a, b in segs if x == name), None)
+    sh = seg("qshake"); fa = seg("qfall"); en = seg("qend")
+    s0 = sh[0] if sh else frames - 60; s1 = (fa or sh or (0, frames))[1]
+    rnd = random.Random(3)
+    for k, hs in enumerate(P["houses"]):                                          # buildings rock, lamps whip
+        hs.rotation_mode = "XYZ"
+        _noise_on(hs, "rotation_euler", 0, math.radians(2.2), 3 + k % 3, s0, s1, k * 7.0)
+        _noise_on(hs, "rotation_euler", 1, math.radians(1.6), 3.5, s0, s1, k * 3.0)
+    for k, lp in enumerate(P["lamps"]):
+        lp.rotation_mode = "XYZ"; _noise_on(lp, "rotation_euler", 0, math.radians(6), 2.5, s0, s1, k * 5.0); _noise_on(lp, "rotation_euler", 1, math.radians(5), 2.8, s0, s1, k * 2.0)
+    fis = P["fis"]
+    for f, sx, sy in ((1, 0.0, 0.0), (s0 + 15, 0.0, 0.0), (s0 + 22, 4.0, 0.1), (s0 + 40, 14.0, 0.45), (s1, 16.0, 0.7)):
+        fis.scale.x = sx; fis.scale.y = sy; fis.keyframe_insert("scale", index=0, frame=f); fis.keyframe_insert("scale", index=1, frame=f)
+    if sh:
+        try:
+            dust = principled_mat("SS_Q_Dust", (0.6, 0.55, 0.48), rough=1.0, alpha=0.35)
+            particle_fx("SS_FX_QDust", tuple(fis.location + Vector((0, 0, 0.1))), 3.0, s0 + 20, s1, 220, 1.2, 0.8, -0.3, 60, dust, 0.06, 0.6, brownian=0.6, drag=0.5, up=0.8)
+        except Exception as e: print("dust", e)
+    # the man: calm idle -> knees bend, arms out for balance, torso sways
+    if arm:
+        bm = HOOK["bm"]; ar = P["actor_root"]
+        sp = [arm.pose.bones[n] for n in bm.get("spines", []) if n in arm.pose.bones]
+        for b in sp: b.rotation_mode = "XYZ"
+        for b in sp[:2]:                                                          # idle breathing before
+            _noise_on(arm, 'pose.bones["%s"].rotation_euler' % b.name, 0, math.radians(0.6), 30, 1, s0)
+            _noise_on(arm, 'pose.bones["%s"].rotation_euler' % b.name, 2, math.radians(4.0), 4, s0, s1)
+            _noise_on(arm, 'pose.bones["%s"].rotation_euler' % b.name, 1, math.radians(3.0), 5, s0, s1)
+        z0 = ar.location.z
+        for f, dz in ((1, 0), (s0 + 10, 0), (s0 + 22, -0.14), ((fa or sh or (0, frames))[0] + 5, -0.2), (s1, -0.18)):
+            ar.location.z = z0 + dz; ar.keyframe_insert("location", index=2, frame=f)
+        _noise_on(ar, "location", 0, 0.04, 3, s0 + 10, s1); _noise_on(ar, "location", 1, 0.03, 3.5, s0 + 10, s1)
+        for s_, (he, hp, xs) in HOOK.get("hands", {}).items():
+            for f, off in ((1, Vector((0, 0, 0))), (s0 + 8, Vector((0, 0, 0))), (s0 + 22, Vector((xs * 0.32, -0.12, 0.38))), (s1, Vector((xs * 0.34, -0.1, 0.34)))):
+                he.location = hp + off; he.keyframe_insert("location", frame=f)
+            _noise_on(he, "location", 2, 0.06, 3, s0 + 22, s1, xs * 10)
+        body = next((c for c in arm.children_recursive if c.type == "MESH" and c.data.shape_keys and "eyeWideLeft" in c.data.shape_keys.key_blocks), None)
+        if body:
+            kbs = body.data.shape_keys.key_blocks
+            def setk(base, f, v):
+                for n in (base, base + "Left", base + "Right"):
+                    if n in kbs: kbs[n].value = v; kbs[n].keyframe_insert("value", frame=int(f))
+            for k_, v_ in (("eyeWide", 0.8), ("browInnerUp", 0.85), ("jawOpen", 0.3), ("mouthStretch", 0.4)):
+                setk(k_, 1, 0); setk(k_, s0 + 6, 0); setk(k_, s0 + 14, v_); setk(k_, s1, v_ * 0.9)
+            for fb in range(20, s0, 95):                                          # calm blinks
+                for n in ("eyeBlinkLeft", "eyeBlinkRight"):
+                    if n in kbs: kbs[n].value = 0; kbs[n].keyframe_insert("value", frame=fb); kbs[n].value = 1; kbs[n].keyframe_insert("value", frame=fb + 3); kbs[n].value = 0; kbs[n].keyframe_insert("value", frame=fb + 6)
+    # Earth: slow spin, plate cracks drift
+    g = P["globe"]; p1 = seg("qplates"); p2 = seg("qplates2")
+    a, b = (p1 or (1, 60))[0], (p2 or p1 or (1, 60))[1]
+    g.rotation_euler.z = 0; g.keyframe_insert("rotation_euler", index=2, frame=a); g.rotation_euler.z = math.radians(35); g.keyframe_insert("rotation_euler", index=2, frame=b)
+    mp = P["gm"].node_tree.nodes.get(P["gm"].get("mapping", ""))
+    if mp and p2:
+        mp.inputs["Location"].default_value = (0, 0, 0); mp.inputs["Location"].keyframe_insert("default_value", frame=p2[0])
+        mp.inputs["Location"].default_value = (0.04, 0.02, 0); mp.inputs["Location"].keyframe_insert("default_value", frame=p2[1])
+    if en:
+        g.keyframe_insert("rotation_euler", index=2, frame=en[0]); g.rotation_euler.z = math.radians(70); g.keyframe_insert("rotation_euler", index=2, frame=en[1])
+        for k, f_ in enumerate(P["flashes"]):
+            t0 = en[0] + rnd.randint(0, max(1, en[1] - en[0] - 12))
+            for f, s_ in ((t0, 0.0), (t0 + 3, 0.07), (t0 + 12, 0.0)):
+                f_.scale = (s_, s_, s_); f_.keyframe_insert("scale", frame=f)
+    # fault: arrows push -> stuck (nothing moves) -> bend + red glow grows -> SNAP: blocks jump, bend gone, waves
+    st = seg("qstuck"); ss = seg("qstress"); sl = seg("qslip"); wv = seg("qwaves"); su = seg("qsurface")
+    for a_ in P["arrows"]:
+        if st:
+            for f, s_ in ((st[0], 0), (st[0] + 8, 3.6), (st[0] + 12, 3.0), ((sl or st)[0], 3.0), ((sl or st)[0] + 6, 0.0)):
+                a_.scale = (s_, s_, s_); a_.keyframe_insert("scale", frame=f)
+    es = next((s for s in next(n for n in P["glow"].node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs if s.name == "Emission Strength"), None)
+    if ss and sl:
+        for k, (r_, blk, top) in enumerate(P["blocks"]):
+            sgn = 1 if k == 0 else -1
+            for ob in (blk, top):
+                md = ob.modifiers.get("Bend")
+                for f, ang in ((ss[0], 0.0), (sl[0], math.radians(9) * sgn), (sl[0] + 3, -math.radians(2) * sgn), (sl[0] + 8, 0.0)):
+                    md.angle = ang; ob.keyframe_insert('modifiers["Bend"].angle', frame=f)
+            x0 = r_.location.x
+            for f, dx in ((sl[0], 0.0), (sl[0] + 3, 0.45 * sgn), (sl[0] + 6, 0.4 * sgn)):
+                r_.location.x = x0 + dx; r_.keyframe_insert("location", index=0, frame=f)
+            _noise_on(r_, "location", 2, 0.05, 1.5, sl[0], sl[0] + 30)
+        if es:
+            for f, v in ((ss[0], 0.0), (sl[0], 18.0), (sl[0] + 4, 40.0), (sl[0] + 14, 0.0)):
+                es.default_value = v; es.keyframe_insert("default_value", frame=f)
+        HOOK["flash"].append(sl[0] + 2)
+    fo = P["focus"]
+    if sl:
+        for f, s_ in ((sl[0] + 1, 0.0), (sl[0] + 4, 0.35), (sl[0] + 10, 0.18), ((su or wv or sl)[1], 0.18)):
+            fo.scale = (s_, s_, s_); fo.keyframe_insert("scale", frame=f)
+    if wv:
+        w0, w1 = wv[0], (su or wv)[1]
+        for k, rg in enumerate(P["rings"]):
+            a_ = w0 + k * 9
+            for f, s_ in ((a_, 0.0), (a_ + 2, 0.2), (min(w1, a_ + 45), 5.0)):
+                rg.scale = (s_, s_, s_); rg.keyframe_insert("scale", frame=f)
+            key_visibility(rg, [(a_, min(w1, a_ + 45) + 1)], True)
+    if su:
+        for k, (r_, blk, top) in enumerate(P["blocks"]):
+            _noise_on(top, "location", 2, 0.06, 1.2, su[0] + 10, su[1], k * 4.0)
+
+def quake_camera(i, fx, f0, f1, alt=False):
+    T = HOOK["T"]; x_ = next((x for x in fx if x in QUAKE_FX), "qcalm")
+    tab = {"qcalm": ("man", 32, (1.0, -3.4, 0.25), (0.7, -2.5, 0.15)), "qplates": ("globe", 35, (3.5, -12.5, 2.0), (2.8, -10.5, 1.5)),
+           "qplates2": ("globe", 50, (2.0, -13.0, 1.2), (1.2, -11.5, 1.8)), "qstuck": ("fault", 26, (10.0, -5.0, 3.6), (9.0, -4.4, 3.1)),
+           "qstress": ("seam", 30, (6.5, -2.6, 1.4), (5.4, -2.1, 1.1)), "qslip": ("seam", 32, (4.8, -1.9, 1.0), (4.6, -1.8, 0.95)),
+           "qwaves": ("focus", 26, (7.0, -3.5, 1.8), (8.0, -4.0, 2.4)), "qsurface": ("fault", 24, (11.0, -6.0, 3.0), (12.0, -6.5, 4.5)),
+           "qshake": ("street", 28, (-7.5, -2.2, -0.6), (-6.5, -2.0, -0.7)), "qfall": ("man", 30, (1.6, -3.4, 0.2), (1.3, -2.9, 0.1)),
+           "qend": ("globe", 32, (4.0, -15.0, 2.0), (6.0, -19.0, 3.0))}
+    tn, lens, a, b = tab.get(x_, tab["qcalm"])
+    if alt: a, b = b, tuple(v * 1.15 for v in b)
+    cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
+    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ in ("qcalm", "qfall") else 8.0
+    for f, v in ((f0, a), (f1, b)):
+        cam.location = v; cam.keyframe_insert("location", frame=f)
+    if x_ in ("qshake", "qfall", "qslip"):                                         # the camera operator gets shaken too
+        for idx in range(3): _noise_on(cam, "location", idx, 0.06 if x_ != "qslip" else 0.12, 2.0, f0, f1, idx * 9.0 + i)
     return cam
 
 # ---------------- TOUCH HOOK: actor standing at an old wooden fence, slides his hand, gets stabbed, pulls back ----------------
@@ -4735,7 +5094,7 @@ def deep_check(fix=True, passes=2, pct=25):
                 if min(m["mean"] for m in ms) < 0.06 or max(m["black"] for m in ms) > 0.6:
                     probs.append("kaala / bahut andhera frame")
                     if fix: _chk_fill_light(cam, f0, f1, dist); fixes += 1
-                elif mid["mean"] < 0.14:
+                elif mid["mean"] < 0.14 and mid["std"] < 0.09:              # dark AND flat (a lit subject on black space is fine)
                     probs.append("andhera (%.0f%%)" % (mid["mean"] * 100))
                     if fix: _chk_fill_light(cam, f0, f1, dist); fixes += 1
                 if mid["clip"] > 0.12:
@@ -4744,7 +5103,9 @@ def deep_check(fix=True, passes=2, pct=25):
                 if mid["std"] < 0.035:
                     probs.append("saada / khaali frame, kuch dikh nahi raha")
                     if fix and sub is not None: _scale_cam(cam, 0.75); fixes += 1
-                if mid["sharp_c"] < 0.55 * mid["sharp_e"] and cam.data.dof.use_dof:
+                fo_ = cam.data.dof.focus_object; fd_ = (fo_.matrix_world.translation - cam.matrix_world.translation).length if fo_ else cam.data.dof.focus_distance
+                off_focus = sub is not None and abs(fd_ - dist) > 0.25 * dist
+                if mid["sharp_c"] < 0.55 * mid["sharp_e"] and cam.data.dof.use_dof and off_focus:
                     probs.append("focus galat: beech dhundla, kinare sharp")
                     if fix:
                         if sub is not None and cam.data.dof.focus_object is not sub: cam.data.dof.focus_object = sub
@@ -4758,12 +5119,23 @@ def deep_check(fix=True, passes=2, pct=25):
                     s.frame_set(frs[1]); dg = bpy.context.evaluated_depsgraph_get()
                     cp = cam.matrix_world.translation; tp = sub.matrix_world.translation; v = tp - cp
                     hit, loc, nrm, idx, ob, mw = s.ray_cast(dg, cp, v.normalized(), distance=v.length)
-                    if hit and (loc - cp).length < 0.8 * v.length and _top(ob) is not _top(sub) and not ob.name.startswith(("SS_GROUND", "SS_VESSEL", "SS_SKIN")):
+                    def _see_through(o_):
+                        for ms_ in o_.material_slots:
+                            m_ = ms_.material
+                            if m_ and m_.node_tree:
+                                b_ = next((n for n in m_.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                                if b_ and b_.inputs["Alpha"].default_value < 0.9: return True
+                        return False
+                    def _encloses(o_, p_):
+                        bb_ = [o_.matrix_world @ __import__("mathutils").Vector(c) for c in o_.bound_box]
+                        return all(min(q[i] for q in bb_) <= p_[i] <= max(q[i] for q in bb_) for i in range(3))
+                    if hit and (loc - cp).length < 0.8 * v.length and _top(ob) is not _top(sub) and not ob.name.startswith(("SS_GROUND", "SS_VESSEL", "SS_SKIN")) \
+                            and not _see_through(ob) and not _encloses(ob, tp):
                         sz = max(ob.dimensions) if ob.dimensions else 0
                         probs.append("'%s' subject ke aage aa raha hai" % ob.name)
                         if fix:
                             if sz < 1.5 and not ob.children: key_visibility(ob, [(1, f0), (f1 + 1, s.frame_end + 2)], True)
-                            else: _scale_cam(cam, 0.7)
+                            else: _raise_cam(cam, max(0.5, 0.45 * v.length))      # look over it (moving closer can end up inside it)
                             fixes += 1
                 if (f1 - f0) / max(1, s.render.fps) > 3.6: probs.append("shot lamba hai (%.1fs) - Zack style 1-3s" % ((f1 - f0) / s.render.fps))
                 vr = _vision_review(thumbs[i]) if pas == 0 else None
@@ -5297,7 +5669,7 @@ def build_scene(plan):
     s = bpy.context.scene; s.timeline_markers.clear(); cuts = []; cams = []; punch = []; events = []; xr = []
     for i, sh in enumerate(shots):
         f0, f1, fx = sf[i]
-        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift")):
+        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake")):
             cam = hook_camera(i, fx, f0, f1); cams.append(cam)
             m = s.timeline_markers.new("%02d_hook" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
             for x in fx:

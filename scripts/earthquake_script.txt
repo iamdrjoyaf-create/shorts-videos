@@ -1,0 +1,20 @@
+TOPIC: How do earthquakes happen?
+TEMPLATE: how_it_works
+ENV: sunny_street
+HOOK: quake
+ACTOR: mpfb man shoes | 1.76
+TITLE: How Earthquakes Actually Happen
+# Facts: ~15 major plates moving a few cm/yr (British Geological Survey); rough plate edges get stuck while the rest keeps moving,
+# energy is stored and released as seismic waves "like ripples on a pond" (USGS); thousands of quakes every day, most too small to feel (National Geographic).
+
+This man has no idea the ground under him is about to break. {fx:qcalm}
+Earth's outer shell is cracked into about 15 giant pieces called tectonic plates. {fx:qplates}
+They slide around very slowly, just a few centimeters a year. {fx:qplates2}
+Where two plates meet, their rough edges get stuck. {fx:qstuck}
+The plates keep pushing, and the rock bends and stores up energy. {fx:qstress}
+Until suddenly, it snaps and slips. {fx:qslip}
+The energy blasts out as seismic waves, like ripples in a pond. {fx:qwaves}
+They race up through the rock to the surface. {fx:qsurface}
+And the ground starts to shake. {fx:qshake}
+He can barely stay on his feet. {fx:qfall}
+This happens thousands of times every day, but most quakes are too small to feel. {fx:qend}
