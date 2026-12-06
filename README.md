@@ -5,7 +5,7 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 ## Install (kisi bhi laptop pe)
 
 1. **Blender 5.3** install karo (kam se kam 4.2).
-2. Is repo se `release/shorts_studio-2.20.0.zip` download karo. Zip ko unzip **mat** karna.
+2. Is repo se `release/shorts_studio-2.21.0.zip` download karo. Zip ko unzip **mat** karna.
 3. Blender me **Edit > Preferences > Get Extensions** kholo. Upar right ke chhote arrow (⌄) pe click karke **Install from Disk** chuno, phir zip select karo.
 4. Insaan wale characters ke liye **Get Extensions** me "MPFB" search karke **Install** karo (free hai).
 5. **Edit > Preferences > Add-ons > Shorts Studio** kholo:
@@ -22,6 +22,18 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 3. Build ke end me app khud **poora check** karta hai: har frame (chehra, haath, kapde) aur har shot (light, focus, framing). Status me **CHECK OK** ya **NOT OK** aata hai. Poori report `SS_CHECK_ALL` text me milti hai.
 4. **Voiceover text (time ke saath)** button dabao. Har line ka time milega, usi hisaab se apni awaaz record karo.
 5. Render ke liye **SS_EDIT** scene chuno, phir **Render > Render Animation** dabao (1080x1920, 30 fps, captions + sound).
+
+
+## Kuch pasand nahi? Badlo (panel ka section 6)
+
+1. **Shot** list se shot chuno, aankh wala button dabao. Wo shot camera view me khul jayega.
+2. Buttons se badlo:
+   - **Camera:** Paas, Door, Upar, Neeche, Left, Right, Zoom +/-, Blur on/off
+   - **Roshni:** Roshni +/- (sirf us shot me)
+   - **Chehra:** Dard, Darr, Khushi, Gussa, Hairani, Rahat, Normal
+   - **Cheez:** 3D view me click karke chuno, phir "Is shot me hatao", Bada, Chhota
+3. Ya box me likho, jaise `shot 4 camera paas, thoda upar, chehra darr wala`, aur ▶ dabao.
+4. Galti ho to **Ctrl+Z**.
 
 ## Ready kits (`HOOK:` line)
 

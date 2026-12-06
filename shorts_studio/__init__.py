@@ -6461,7 +6461,162 @@ class SS_OT_test_ai(bpy.types.Operator):
 # UI + settings
 # --------------------------------------------------------------------------------------
 
+# ---------------- SHOT EDITOR: kuch pasand nahi? us shot ko yahin se badlo (camera, roshni, chehra, cheezein) ----------------
+def _ed_main():
+    return next((x for x in D.scenes if x.name != "SS_EDIT" and x.timeline_markers), bpy.context.scene)
+
+def _ed_shots(s=None):
+    s = s or _ed_main()
+    mk = sorted([m for m in s.timeline_markers if m.camera], key=lambda m: m.frame)
+    return [(k, m.frame, (mk[k + 1].frame - 1) if k + 1 < len(mk) else s.frame_end, m.camera, m.name) for k, m in enumerate(mk)]
+
+def _ed_items(self, ctx):
+    s = _ed_main(); fps = s.render.fps or 30
+    out = [(str(k), "Shot %02d  (%.1fs)  %s" % (k + 1, (f0 - 1) / fps, nm.split("_", 1)[-1][:18]), "") for k, f0, f1, cam, nm in _ed_shots(s)]
+    return out or [("0", "(pehle video banao)", "")]
+
+def _ed_cur():
+    s = _ed_main(); sh = _ed_shots(s)
+    if not sh: return s, None
+    try: k = int(S().ed_shot)
+    except Exception: k = 0
+    return s, sh[max(0, min(k, len(sh) - 1))]
+
+def _ed_view(s, f):
+    w = bpy.context.window; w.scene = s; s.frame_set(f)
+    for a in w.screen.areas:
+        if a.type == "VIEW_3D":
+            sp = a.spaces.active; sp.region_3d.view_perspective = "CAMERA"
+            if sp.shading.type == "SOLID": sp.shading.type = "MATERIAL"
+            try:
+                with bpy.context.temp_override(window=w, area=a, region=[r for r in a.regions if r.type == "WINDOW"][0]):
+                    bpy.ops.view3d.view_center_camera()
+            except Exception: pass
+
+def _ed_orbit(cam, deg):
+    fx = next((c for c in fcurves(cam) if c.data_path == "location" and c.array_index == 0), None)
+    fy = next((c for c in fcurves(cam) if c.data_path == "location" and c.array_index == 1), None)
+    if not (fx and fy): return
+    a = math.radians(deg); ca, sa = math.cos(a), math.sin(a)
+    for kx, ky in zip(fx.keyframe_points, fy.keyframe_points):
+        for attr in ("co", "handle_left", "handle_right"):
+            px, py = getattr(kx, attr)[1], getattr(ky, attr)[1]
+            getattr(kx, attr)[1] = px * ca - py * sa; getattr(ky, attr)[1] = px * sa + py * ca
+    fx.update(); fy.update()
+
+ED_FACES = {"dard": dict(browDown=0.8, eyeSquint=0.8, mouthStretch=0.6, noseSneer=0.5, jawOpen=0.15, cheekSquint=0.5),
+            "darr": dict(eyeWide=0.9, browInnerUp=1.0, jawOpen=0.35, mouthStretch=0.4),
+            "khushi": dict(mouthSmile=0.8, cheekSquint=0.5, eyeSquint=0.25, browInnerUp=0.2),
+            "gussa": dict(browDown=1.0, noseSneer=0.6, mouthPress=0.6, eyeSquint=0.4),
+            "hairani": dict(eyeWide=0.8, browInnerUp=0.9, browOuterUp=0.7, jawOpen=0.45, mouthFunnel=0.3),
+            "rahat": dict(eyeBlink=0.7, browInnerUp=0.5, mouthFunnel=0.5, jawOpen=0.15),
+            "normal": dict()}
+
+def _ed_face(s, f0, f1, mood):
+    want = ED_FACES[mood]; n = 0
+    for arm, body, clothes in _actor_parts():
+        kbs = body.data.shape_keys.key_blocks
+        bases = set(want) | {b for d_ in ED_FACES.values() for b in d_}
+        for base in bases:
+            for nm in (base, base + "Left", base + "Right"):
+                kb = kbs.get(nm)
+                if kb is None: continue
+                fc = next((c for c in fcurves(body.data.shape_keys) if c.data_path == 'key_blocks["%s"].value' % nm), None)
+                before = fc.evaluate(f0 - 1) if fc else kb.value; after = fc.evaluate(f1 + 1) if fc else kb.value
+                v = want.get(base, 0.0)
+                if fc:                                                # clear this shot's old acting for that key
+                    for kp in [kp for kp in fc.keyframe_points if f0 <= kp.co.x <= f1][::-1]: fc.keyframe_points.remove(kp)
+                for f, val in ((f0, before), (f0 + 6, v), (f1 - 4, v), (f1, after)):
+                    kb.value = val; kb.keyframe_insert("value", frame=int(f))
+                n += 1
+    return n
+
+def shot_edit(action, val=None):
+    """One place for every manual fix. Returns a short Hinglish message."""
+    s, sh = _ed_cur()
+    if sh is None: return "Pehle video banao, phir shot badlo."
+    k, f0, f1, cam, nm = sh; mid = (f0 + f1) // 2
+    if action == "go": _ed_view(s, f0 + min(15, (f1 - f0) // 3)); return "Shot %02d dikha raha hoon." % (k + 1)
+    if action == "closer": _scale_cam(cam, 0.8); msg = "camera paas kiya"
+    elif action == "farther": _scale_cam(cam, 1.25); msg = "camera door kiya"
+    elif action == "up": _raise_cam(cam, 0.35); msg = "camera upar kiya"
+    elif action == "down": _raise_cam(cam, -0.3); msg = "camera neeche kiya"
+    elif action == "left": _ed_orbit(cam, 20); msg = "camera left ghumaya"
+    elif action == "right": _ed_orbit(cam, -20); msg = "camera right ghumaya"
+    elif action == "zoomin": cam.data.lens = min(200, cam.data.lens * 1.25); msg = "zoom in (%.0fmm)" % cam.data.lens
+    elif action == "zoomout": cam.data.lens = max(14, cam.data.lens / 1.25); msg = "zoom out (%.0fmm)" % cam.data.lens
+    elif action == "blur":
+        cam.data.dof.use_dof = not cam.data.dof.use_dof; msg = "background blur %s" % ("on" if cam.data.dof.use_dof else "off")
+    elif action == "bright": _chk_exposure(s, f0, f1, +0.5); msg = "shot me roshni badhayi"
+    elif action == "dark": _chk_exposure(s, f0, f1, -0.5); msg = "shot me roshni kam ki"
+    elif action == "face": n = _ed_face(s, f0, f1, val); msg = "chehra: %s (%d keys)" % (val, n) if n else "is shot me koi character ka chehra nahi mila"
+    elif action in ("hide", "bigger", "smaller"):
+        o = bpy.context.active_object
+        if o is None or not o.select_get(): return "Pehle 3D view me us cheez pe click karke select karo."
+        top = o
+        while top.parent is not None and top.parent.type != "ARMATURE" and not top.parent.name.startswith("SS_A_"): top = top.parent
+        if action == "hide": key_visibility(top, [(1, f0), (f1 + 1, s.frame_end + 2)], True); msg = "'%s' is shot me chhupa diya" % top.name
+        else:
+            k_ = 1.2 if action == "bigger" else 1 / 1.2; top.scale = tuple(v * k_ for v in top.scale); msg = "'%s' %s kiya" % (top.name, "bada" if action == "bigger" else "chhota")
+    else: return "Ye badlav samajh nahi aaya."
+    _ed_view(s, mid)
+    return "Shot %02d: %s. Pasand nahi aaya to Ctrl+Z." % (k + 1, msg)
+
+ED_WORDS = [  # Hinglish / English words in the 'kya badalna hai' box -> action
+    (r"\b(paas|close|closer|nazdeek|kareeb)\b", ("closer", None)), (r"\b(door|far|farther|wide|peeche)\b", ("farther", None)),
+    (r"\b(upar|up|high|oopar)\b", ("up", None)), (r"\b(neeche|niche|low|down)\b", ("down", None)),
+    (r"\b(left|baaye|baye)\b", ("left", None)), (r"\b(right|daaye|daye)\b", ("right", None)),
+    (r"\bzoom ?in\b", ("zoomin", None)), (r"\bzoom ?out\b", ("zoomout", None)), (r"\b(blur|dhundla)\b", ("blur", None)),
+    (r"\b(andhera|dark|kaala|kala)\b", ("bright", None)), (r"\b(zyada roshni|bright|chamak|jala|white)\b", ("dark", None)),
+    (r"\b(dard|pain)\b", ("face", "dard")), (r"\b(darr|dar|dara|scared|fear)\b", ("face", "darr")),
+    (r"\b(khush|smile|happy|hasi)\b", ("face", "khushi")), (r"\b(gussa|angry)\b", ("face", "gussa")),
+    (r"\b(hairan|shock|surprise)\b", ("face", "hairani")), (r"\b(rahat|relief)\b", ("face", "rahat")),
+    (r"\b(hata|hatao|remove|chhupa)\b", ("hide", None)), (r"\b(bada|bigger)\b", ("bigger", None)), (r"\b(chhota|smaller)\b", ("smaller", None))]
+
+class SS_OT_shot_edit(bpy.types.Operator):
+    bl_idname = "ss.shot_edit"; bl_label = "Shot badlo"; bl_options = {"REGISTER", "UNDO"}
+    bl_description = "Chune hue shot me ye badlav karo (Ctrl+Z se wapas)"
+    action: StringProperty(); val: StringProperty()
+    def execute(self, ctx):
+        msg = shot_edit(self.action, self.val or None); set_status(msg); self.report({"INFO"}, msg); return {"FINISHED"}
+
+class SS_OT_shot_say(bpy.types.Operator):
+    bl_idname = "ss.shot_say"; bl_label = "Ye badlo"; bl_options = {"REGISTER", "UNDO"}
+    bl_description = "Box me likho kya badalna hai, jaise: 'camera paas karo, thoda upar, chehra darr wala'"
+    def execute(self, ctx):
+        p = S(); txt = (p.ed_say or "").lower(); done = []
+        m_ = re.search(r"shot\s*(\d+)", txt)
+        if m_ and 0 < int(m_.group(1)) <= len(_ed_shots()): p.ed_shot = str(int(m_.group(1)) - 1)
+        for rx, (act, val) in ED_WORDS:
+            if re.search(rx, txt): done.append(shot_edit(act, val))
+        msg = " | ".join(d.split(": ", 1)[-1].split(". Pasand")[0] for d in done) if done else \
+            "Samajh nahi aaya. Aise likho: paas / door / upar / neeche / left / right / zoom in / andhera / dard / darr / khush / hatao"
+        set_status(msg); self.report({"INFO"}, msg); return {"FINISHED"}
+
+def draw_shot_editor(L, p):
+    box = L.box(); col = box.column(align=True)
+    col.label(text="6. Kuch pasand nahi? Badlo", icon="MODIFIER")
+    r = col.row(align=True); r.prop(p, "ed_shot", text=""); r.operator("ss.shot_edit", text="", icon="HIDE_OFF").action = "go"
+    r = col.row(align=True); r.prop(p, "ed_say", text=""); r.operator("ss.shot_say", text="", icon="PLAY")
+    col.separator(); col.label(text="Camera")
+    g = col.grid_flow(columns=4, align=True)
+    for a, t in (("closer", "Paas"), ("farther", "Door"), ("up", "Upar"), ("down", "Neeche"), ("left", "Left"), ("right", "Right"), ("zoomin", "Zoom +"), ("zoomout", "Zoom -")):
+        g.operator("ss.shot_edit", text=t).action = a
+    r = col.row(align=True); r.operator("ss.shot_edit", text="Blur on/off").action = "blur"
+    r.operator("ss.shot_edit", text="Roshni +").action = "bright"; r.operator("ss.shot_edit", text="Roshni -").action = "dark"
+    col.separator(); col.label(text="Chehra (is shot me)")
+    g = col.grid_flow(columns=4, align=True)
+    for mood in ("dard", "darr", "khushi", "gussa", "hairani", "rahat", "normal"):
+        op = g.operator("ss.shot_edit", text=mood.capitalize()); op.action = "face"; op.val = mood
+    col.separator(); col.label(text="Chuni hui cheez (3D view me click karo)")
+    r = col.row(align=True)
+    r.operator("ss.shot_edit", text="Is shot me hatao").action = "hide"
+    r.operator("ss.shot_edit", text="Bada").action = "bigger"; r.operator("ss.shot_edit", text="Chhota").action = "smaller"
+    col.label(text="Galti ho to Ctrl+Z. Line/kahani badalni ho to script badal ke dobara banao.", icon="INFO")
+
 class SS_Props(bpy.types.PropertyGroup):
+    ed_shot: EnumProperty(name="Shot", items=_ed_items, description="Kaunsa shot badalna hai")
+    ed_say: StringProperty(name="Kya badalna hai", description="Jaise: camera paas karo, thoda upar, chehra darr wala, shot 4")
     template: EnumProperty(name="Template", items=[(k, v["label"], "") for k, v in TEMPLATES.items()])
     topic: StringProperty(name="Topic", description="Jaise: How does a snake shed its skin?")
     hero_search: StringProperty(name="Hero", description="Script mein HERO line na ho toh ye use hoga. Jaise: realistic snake")
@@ -6527,6 +6682,7 @@ class SS_PT_main(bpy.types.Panel):
         col.operator("ss.voiceover_text", icon="SPEAKER")                       # timed voiceover text for your own recording
         if bpy.data.texts.get("SS_CREDITS"):
             L.operator("ss.open_text", text="Credits (description mein daalo)", icon="COPYRIGHT").name = "SS_CREDITS"
+        draw_shot_editor(L, p)
         # ---- optional AI
         L.prop(p, "show_ai", icon="TRIA_DOWN" if p.show_ai else "TRIA_RIGHT", emboss=False)
         if p.show_ai:
@@ -6559,7 +6715,7 @@ class SS_Prefs(bpy.types.AddonPreferences):
 
 CLASSES = (SS_Candidate, SS_Props, SS_Prefs, SS_OT_plan, SS_OT_new_script, SS_OT_read_script, SS_OT_find_assets,
            SS_OT_download_assets, SS_OT_mixamo, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
-           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_open_text, SS_OT_test_ai, SS_PT_main)
+           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_open_text, SS_OT_test_ai, SS_PT_main)
 
 @bpy.app.handlers.persistent
 def _ss_lock_output(only_if_ss=True):
