@@ -3491,6 +3491,7 @@ def _lion_animate(segs, frames):
         key_ = []
         key_.append((1, "sit", Vector((0.3, 0, 0)), 0.0, 0.0))
         key_.append((dg[0] + 1, "sit", Vector((0.3, 0, 0)), 0.0, 0.0))
+        HOOK["dive_side"] = "r"
         key_.append((dg[0] + 7, "crouch", Vector((0.25, -1.0, 0)), math.radians(50), math.radians(-20)))    # throws himself to his right
         key_.append((dg[0] + 14, "crouch", Vector((0.1, -1.9, 0)), math.radians(80), math.radians(-35)))
         key_.append((ms[1] - 6, "crouch", Vector((-0.1, -2.2, 0)), math.radians(70), math.radians(-30)))
@@ -6664,6 +6665,10 @@ def draw_shot_editor(L, p):
     g = col.grid_flow(columns=4, align=True)
     for mood in ("dard", "darr", "khushi", "gussa", "hairani", "rahat", "normal"):
         op = g.operator("ss.shot_edit", text=mood.capitalize()); op.action = "face"; op.val = mood
+    col.separator(); col.label(text="Character ki movement (asli mocap)")
+    r = col.row(align=True)
+    r.operator("ss.motion_shot", text="Box wala kaam", icon="ARMATURE_DATA")
+    r.operator("ss.mixamo_apply", text="Mixamo FBX", icon="IMPORT")
     col.separator(); col.label(text="Chuni hui cheez (3D view me click karo)")
     r = col.row(align=True)
     r.operator("ss.shot_edit", text="Is shot me hatao").action = "hide"
@@ -6672,6 +6677,369 @@ def draw_shot_editor(L, p):
     col.operator("ss.shot_edit", text="Ho gaya: save karo", icon="CHECKMARK").action = "done"
     col.label(text="Galti ho to Ctrl+Z", icon="INFO")
     col.label(text="Kahani badalni ho to script badal ke dobara banao")
+
+# ---------------- MOTION KIT: asli insaani movement (CMU mocap 2500+ clips, free, bina login) + Mixamo FBX ----------------
+MOCAP_INDEX_URL = "https://huggingface.co/datasets/gbionics/cmu-fbx/resolve/main/metadata.csv"
+MOCAP_AVOID = ("dance", "salsa", "playground", "basketball", "soccer", "golf", "boxing", "charleston", "lindyhop", "indian",
+               "swordplay", "cartwheel", "acrobat", "monkey", "chicken", "duck walk", "zombie", "michael jackson", "breakdance")
+# action -> (regex on the line, CMU description words to look for, root motion?, keep legs (sitting) allowed?)
+ACTIONS = [
+    ("dive", r"\b(dives?|diving|dodges?|dodging|throws? (him|her)self|leaps? (aside|away|sideways)|jumps? (aside|away|sideways)|rolls? (away|aside))\b",
+     ["dive", "dodge", "roll", "jump to the side", "jump sideways", "fall"], True),
+    ("fall", r"\b(falls?|fell|falling|trips?|collapses?|slips?)\b", ["fall", "trip", "collapse"], True),
+    ("get_up", r"\b(gets? up|got up|stands? up|stood up|rises?|getting up)\b", ["get up", "stand up", "getting up"], True),
+    ("sit_down", r"\b(sits? down|sat down)\b", ["sit down", "sit on"], True),
+    ("lie_down", r"\b(lies? down|lay down|lying down)\b", ["lie down", "lying"], True),
+    ("crawl", r"\b(crawls?|crawling)\b", ["crawl"], True),
+    ("climb", r"\b(climbs?|climbing)\b", ["climb"], True),
+    ("jump", r"\b(jumps?|jumping|leaps?)\b", ["jump"], True),
+    ("run", r"\b(runs?|running|ran|sprints?|flees?|fled|races?)\b", ["run", "jog"], True),
+    ("walk", r"\b(walks?|walking|walked|strolls?)\b", ["walk"], True),
+    ("startled", r"\b(startled|flinch(es)?|jumps? back|freezes?|froze|panics?|terrified|scared|shocked|gasps?)\b",
+     ["startled", "scared", "frightened", "surprise", "jump back"], False),
+    ("turn", r"\b(turns? (around|back|his head|her head)|spins? around|looks? (back|behind|around))\b",
+     ["turn around", "look around", "look back", "turn"], False),
+    ("look", r"\b(looks?|stares?|watches?|notices?|gazes?|peeks?)\b", ["look around", "look", "searching"], False),
+    ("relief", r"\b(relief|relieved|breath(e|es|ing)?|sighs?|exhausted|tired|pants?|panting|catches? (his|her) breath)\b",
+     ["exhausted", "tired", "breath", "rest", "wipe"], False),
+    ("pain", r"\b(clutch(es)?|grabs? (his|her) (leg|arm|chest|stomach|head)|in pain|hurts?|limps?)\b", ["hurt", "injured", "limp", "pain"], False),
+    ("cry", r"\b(cries|crying|cried|sobs?|weeps?)\b", ["cry", "sad"], False),
+    ("celebrate", r"\b(celebrat\w*|cheers?|cheering|wins?|won|victory)\b", ["celebrate", "cheer", "victory"], False),
+    ("wave", r"\b(waves?|waving)\b", ["wave"], False),
+    ("point", r"\b(points?|pointing)\b", ["point"], False),
+    ("punch", r"\b(punch(es)?|hits?|strikes?)\b", ["punch", "box"], False),
+    ("kick", r"\b(kicks?|kicking)\b", ["kick"], False),
+    ("throw", r"\b(throws?|tosses?)\b", ["throw"], False),
+    ("pick_up", r"\b(picks? up|lifts?|grabs?|reaches? for)\b", ["pick up", "lift", "reach"], False),
+    ("push", r"\b(push(es)?|shoves?)\b", ["push"], False),
+    ("drink", r"\b(drinks?|sips?)\b", ["drink"], False),
+    ("eat", r"\b(eats?|bites? into|chews?)\b", ["eat"], False),
+    ("phone", r"\b(phone|calls?|dials?|texts?)\b", ["phone", "telephone"], False),
+    ("clap", r"\b(claps?|applau\w+)\b", ["clap", "applaud"], False),
+    ("stretch", r"\b(stretch(es)?|yawns?)\b", ["stretch", "yawn"], False),
+    ("sit", r"\b(sits?|sitting|seated)\b", ["sit", "sitting"], False),
+]
+HUMAN_SUBJ = re.compile(r"\b(he|she|you|i|we|they|his|her|him|man|woman|boy|girl|guy|person|kid|child|father|mother|hiker|driver|player|doctor|patient)\b", re.I)
+ANIMAL_SUBJ = re.compile(r"\b(it|its|lion|tiger|bear|shark|dog|cat|snake|wolf|bird|eagle|horse|cow|animal|beast|predator|car|truck|ball|rock|wave|earth|ground)\b", re.I)
+_MOCAP_IDX = []
+
+def mocap_index():
+    """CMU clip list with descriptions (downloaded once, then cached). Falls back to the small built-in list."""
+    if _MOCAP_IDX: return _MOCAP_IDX
+    p = os.path.join(mocap_dir(), "cmu_index.csv")
+    if not (os.path.exists(p) and os.path.getsize(p) > 20000):
+        try:
+            raw = http(MOCAP_INDEX_URL, headers={"User-Agent": "ShortsStudio"}, timeout=60)
+            if len(raw) > 20000: open(p, "wb").write(raw)
+        except Exception as e: print("mocap index download failed:", e)
+    if os.path.exists(p):
+        import csv
+        for row in csv.reader(open(p, encoding="utf-8", errors="ignore")):
+            if len(row) >= 2 and re.match(r"^\d+_\d+\.(fbx|bvh)$", row[0].strip()):
+                tr = row[0].split(".")[0].strip(); a, b = tr.split("_")
+                _MOCAP_IDX.append(("%02d_%02d" % (int(a), int(b)) if int(a) < 100 else "%d_%02d" % (int(a), int(b)), row[1].strip().lower()))
+    if not _MOCAP_IDX:
+        _MOCAP_IDX.extend((t, k.replace("_", " ")) for k, t in MOCAP_LIB.items())
+    return _MOCAP_IDX
+
+def find_action(text):
+    """First human action in a line -> (action, words, root) or None. Ignores verbs whose subject is an animal / thing."""
+    low = " " + (text or "").lower() + " "
+    best = None
+    for name, rx, words, root in ACTIONS:
+        for m_ in re.finditer(rx, low):
+            before = low[max(0, m_.start() - 40):m_.start()]
+            clause = re.split(r"[,.;!?]| and | but | as | while ", before)[-1]
+            if ANIMAL_SUBJ.search(clause) and not HUMAN_SUBJ.search(clause): continue
+            if not HUMAN_SUBJ.search(clause) and not HUMAN_SUBJ.search(low[:m_.start()]): continue
+            if best is None or m_.start() < best[3]: best = (name, words, root, m_.start())
+            break
+    return best[:3] if best else None
+
+def pick_mocap(words, n=4):
+    def score(desc):
+        sc = 0
+        for i, w in enumerate(words):
+            if re.search(r"\b" + re.escape(w), desc): sc += 30 - i * 3
+        if sc == 0: return -1
+        if any(a in desc for a in MOCAP_AVOID) and not any(a in " ".join(words) for a in MOCAP_AVOID): sc -= 25
+        return sc - len(desc.split()) * 0.8
+    ranked = sorted(((score(d), t, d) for t, d in mocap_index()), key=lambda x: -x[0])
+    return [(t, d) for sc, t, d in ranked if sc > 0][:n]
+
+# ---- one source = any mocap: CMU BVH or a Mixamo / any FBX armature, as joint positions per frame (CMU joint names) ----
+def bvh_source(trial):
+    p = mocap_fetch(trial)
+    if not p: return None
+    joints, ft, frames = bvh_parse(p)
+    idx = {j["name"]: k for k, j in enumerate(joints)}
+    for a, b in (("LeftHand", "LeftFingerBase"), ("RightHand", "RightFingerBase")):
+        if b not in idx and a + "_end" in idx: idx[b] = idx[a + "_end"]
+    if "Neck1" not in idx and "Neck" in idx: idx["Neck1"] = idx["Head"] if "Head" in idx else idx["Neck"]
+    if "Head_end" not in idx and "Head" in idx: idx["Head_end"] = idx["Head"]
+    cache = {}
+    def pos(k):
+        k = max(0, min(len(frames) - 1, k))
+        if k not in cache: cache[k] = bvh_positions(joints, frames[k])
+        return cache[k]
+    return {"idx": idx, "ft": ft, "n": len(frames), "pos": pos, "name": "CMU " + trial}
+
+MIXAMO_TO_CMU = {"hips": "Hips", "spine": "LowerBack", "spine1": "Spine", "spine2": "Spine1", "neck": "Neck", "head": "Head",
+                 "headtop_end": "Head_end", "leftshoulder": "LeftShoulder", "leftarm": "LeftArm", "leftforearm": "LeftForeArm",
+                 "lefthand": "LeftHand", "lefthandmiddle1": "LeftFingerBase", "rightshoulder": "RightShoulder", "rightarm": "RightArm",
+                 "rightforearm": "RightForeArm", "righthand": "RightHand", "righthandmiddle1": "RightFingerBase",
+                 "leftupleg": "LeftUpLeg", "leftleg": "LeftLeg", "leftfoot": "LeftFoot", "lefttoebase": "LeftToeBase",
+                 "rightupleg": "RightUpLeg", "rightleg": "RightLeg", "rightfoot": "RightFoot", "righttoebase": "RightToeBase"}
+
+def fbx_source(path):
+    """Import a Mixamo (or similar) FBX, read its bone positions for every frame, delete it again."""
+    before = set(D.objects)
+    bpy.ops.import_scene.fbx(filepath=path, automatic_bone_orientation=True)
+    new = [o for o in D.objects if o not in before]
+    arm = next((o for o in new if o.type == "ARMATURE"), None)
+    try:
+        if arm is None or not arm.animation_data or not arm.animation_data.action: return None
+        act = arm.animation_data.action; fa, fb = [int(round(x)) for x in act.frame_range]
+        names = {}
+        for b in arm.pose.bones:
+            k = re.sub(r"^.*?:", "", b.name).lower().replace("mixamorig", "").strip("_")
+            if k in MIXAMO_TO_CMU: names[MIXAMO_TO_CMU[k]] = b.name
+        if not all(x in names for x in ("Hips", "LeftUpLeg", "RightUpLeg", "LeftArm", "RightArm", "Head")): return None
+        if "Neck1" not in names: names["Neck1"] = names.get("Neck", names["Head"])
+        if "Head_end" not in names: names["Head_end"] = names["Head"]
+        order = sorted(names); idx = {n: i for i, n in enumerate(order)}
+        sc = bpy.context.scene; keep = sc.frame_current; frames = []
+        for f in range(fa, fb + 1):
+            sc.frame_set(f)
+            frames.append([(arm.matrix_world @ (arm.pose.bones[names[n]].tail if n.endswith("_end") else arm.pose.bones[names[n]].head)).copy() for n in order])
+        sc.frame_set(keep)
+        fps_src = sc.render.fps or 30
+        return {"idx": idx, "ft": 1.0 / fps_src, "n": len(frames), "pos": lambda k: frames[max(0, min(len(frames) - 1, k))],
+                "name": "Mixamo " + os.path.basename(path)}
+    finally:
+        for o in new:
+            try: D.objects.remove(o, do_unlink=True)
+            except Exception: pass
+
+def _src_mirror(src):
+    """Left <-> right mirrored copy of a source (so a dive to the left can become a dive to the right)."""
+    idx = dict(src["idx"]); sw = {}
+    for n in idx:
+        m = n.replace("Left", "#").replace("Right", "Left").replace("#", "Right")
+        if m in idx: sw[n] = idx[m]
+    idx2 = {n: sw.get(n, i) for n, i in idx.items()}
+    def pos(k):
+        P = src["pos"](k); hips = P[idx["Hips"]]
+        left = (P[idx["LeftUpLeg"]] - P[idx["RightUpLeg"]]).normalized()
+        return [p - 2 * (p - hips).dot(left) * left for p in P]
+    return dict(src, idx=idx2, pos=pos, name=src["name"] + " (mirror)")
+
+def _ik_mute(arm, bones, f0, f1):
+    """Switch IK constraints on these bones off for f0..f1 only, so the mocap rotations show."""
+    for bn in bones:
+        pb = arm.pose.bones.get(bn)
+        if pb is None: continue
+        for c in pb.constraints:
+            if c.type != "IK": continue
+            path = 'pose.bones["%s"].constraints["%s"].influence' % (bn, c.name)
+            fc = next((x for x in fcurves(arm) if x.data_path == path), None)
+            before = fc.evaluate(f0 - 1) if fc else c.influence; after = fc.evaluate(f1 + 1) if fc else c.influence
+            if fc:
+                for kp in [kp for kp in fc.keyframe_points if f0 - 1 <= kp.co.x <= f1 + 1][::-1]: fc.keyframe_points.remove(kp)
+            for f, v in ((f0 - 1, before), (f0, 0.0), (f1, 0.0), (f1 + 1, after)):
+                c.influence = v; c.keyframe_insert("influence", frame=f)
+            fc = next((x for x in fcurves(arm) if x.data_path == path), None)
+            if fc:
+                for kp in fc.keyframe_points: kp.interpolation = "CONSTANT"
+
+def _clear_bone_keys(arm, bones, f0, f1, paths=("rotation_quaternion", "rotation_euler", "location")):
+    for fc in fcurves(arm):
+        m_ = re.match(r'pose\.bones\["(.+)"\]\.(\w+)', fc.data_path)
+        if m_ and m_.group(1) in bones and m_.group(2) in paths:
+            for kp in [kp for kp in fc.keyframe_points if f0 <= kp.co.x <= f1][::-1]: fc.keyframe_points.remove(kp)
+            for md in list(fc.modifiers):
+                if md.type == "NOISE" and md.use_restricted_range and md.frame_start < f1 and md.frame_end > f0: md.blend_out = md.blend_in = 3
+
+def mocap_apply_src(arm, bm, src, f0, f1, parts=("spine", "head", "arms", "legs"), weight=1.0, src_start=0.0, speed=1.0,
+                    root_motion=False, step=1):
+    """Retarget any mocap source onto the actor between f0 and f1 (bone directions in a body frame, rest poses may differ).
+    root_motion: also moves + turns the pelvis like the clip (falls, dives, getting up); otherwise the body stays where the
+    scene put it and only the limbs/spine/head act. Old keys + IK on those bones are switched off for the shot."""
+    from mathutils import Quaternion, Vector, Matrix
+    idx = src["idx"]; ft = src["ft"]
+    sel = []
+    for key_, (sa, sb) in MOCAP_MAP.items():
+        part = "spine" if key_.startswith("spine") else "head" if key_ in ("neck", "head") else "legs" if key_[:-1] in ("thigh", "shin", "foot") else "arms"
+        if part not in parts: continue
+        sp_ = bm.get("spines") or []
+        if key_.startswith("spine"): tb = sp_[int(key_[-1]) - 1] if len(sp_) >= int(key_[-1]) else None
+        elif key_.startswith("clav"): tb = next((n for n in ("clavicle_" + key_[-1], "shoulder_" + key_[-1], "shoulder01_" + key_[-1]) if n in arm.pose.bones), None)
+        elif key_.startswith("hand"): tb = bm.get("hand" + key_[-1])
+        else: tb = bm.get(key_)
+        if tb and tb in arm.pose.bones and sa in idx and sb in idx: sel.append((tb, idx[sa], idx[sb]))
+    if not sel: return 0
+    pel = bm.get("pelvis") if root_motion and bm.get("pelvis") in arm.pose.bones else None
+    names = {n for n, _, _ in sel} | ({pel} if pel else set())
+    order = [pb_ for pb_ in arm.pose.bones if pb_.name in names]
+    _clear_bone_keys(arm, names, f0, f1)
+    ik_b = [bm.get(k) for k in (("forearml", "forearmr", "handl", "handr") if "arms" in parts else ()) + (("shinl", "shinr", "footl", "footr") if "legs" in parts else ())]
+    _ik_mute(arm, [b for b in ik_b if b], f0, f1)
+    for pb_ in order: pb_.rotation_mode = "QUATERNION"
+    ia = lambda n: idx.get(n)
+    def src_frame(P):
+        up = P[ia("Neck") if ia("Neck") is not None else ia("Spine1")] - P[ia("Hips")]
+        return _body_frame(up, P[ia("LeftUpLeg")] - P[ia("RightUpLeg")])
+    Mw = arm.matrix_world; Rw = Mw.to_quaternion().to_matrix(); sw = Mw.to_scale()[0] or 1.0
+    sc = bpy.context.scene; sc.frame_set(f0); bpy.context.view_layer.update()
+    def tpos(n): return Mw @ arm.pose.bones[n].head
+    hips_t = (tpos(bm["thighl"]) + tpos(bm["thighr"])) / 2
+    B_t = _body_frame(tpos(bm["neck"] if "neck" in bm else bm["head"]) - hips_t, tpos(bm["thighl"]) - tpos(bm["thighr"]))
+    fps = sc.render.fps or 30
+    k0 = int(round(src_start / ft)); P0 = src["pos"](k0); B_s0 = src_frame(P0); conv0 = B_t @ B_s0.transposed()
+    leg_s = (P0[ia("LeftUpLeg")] - P0[ia("LeftLeg")]).length + (P0[ia("LeftLeg")] - P0[ia("LeftFoot")]).length
+    leg_t = (tpos(bm["thighl"]) - tpos(bm["shinl"])).length + (tpos(bm["shinl"]) - tpos(bm["footl"])).length
+    scale = leg_t / leg_s if leg_s > 1e-6 else 1.0
+    hip0_s = (P0[ia("LeftUpLeg")] + P0[ia("RightUpLeg")]) / 2
+    pel_m0 = arm.pose.bones[pel].matrix.copy() if pel else None
+    keyed = 0
+    for f in list(range(f0, f1 + 1, step)) + ([f1] if (f1 - f0) % step else []):
+        k = k0 + int(round((f - f0) / fps * speed / ft))
+        k = min(k, src["n"] - 1)                                            # hold the last pose, no jump back to the start
+        P = src["pos"](k); B_s = src_frame(P)
+        conv = conv0 if pel else B_t @ B_s.transposed()
+        world = {}
+        for pb_ in order:
+            bone = pb_.bone; par = bone.parent
+            if par is not None:
+                Pw = world.get(par.name) or arm.pose.bones[par.name].matrix
+                base = Pw @ (par.matrix_local.inverted() @ bone.matrix_local)
+            else: base = bone.matrix_local.copy()
+            if pb_.name == pel:
+                D_w = conv0 @ (B_s @ B_s0.transposed()) @ conv0.transposed()
+                D_a = Rw.transposed() @ D_w @ Rw
+                hip_s = (P[ia("LeftUpLeg")] + P[ia("RightUpLeg")]) / 2
+                dlt = Rw.transposed() @ (conv0 @ ((hip_s - hip0_s) * scale)) / sw
+                R_new = (D_a @ pel_m0.to_3x3()).to_4x4(); R_new.translation = pel_m0.translation + dlt
+            else:
+                _, a, b = next(x for x in sel if x[0] == pb_.name)
+                v_ = P[b] - P[a]
+                if v_.length < 1e-5: continue
+                d = (Rw.transposed() @ (conv @ v_)).normalized()
+                y0 = base.to_3x3().col[1].normalized()
+                R_new = (y0.rotation_difference(d).to_matrix() @ base.to_3x3()).to_4x4(); R_new.translation = base.translation
+            world[pb_.name] = R_new
+            bas = base.inverted() @ R_new
+            q = bas.to_quaternion()
+            if weight < 1.0: q = Quaternion().slerp(q, weight)
+            pb_.rotation_quaternion = q; pb_.keyframe_insert("rotation_quaternion", frame=f)
+            if pb_.name == pel: pb_.location = bas.translation * weight; pb_.keyframe_insert("location", frame=f)
+            keyed += 1
+    return len(order) if keyed else 0
+
+def _actor_rig():
+    for arm, body, clothes in _actor_parts():
+        bm = _bone_map(arm)
+        if all(k in bm for k in ("thighl", "thighr", "shinl", "footl", "head")): return arm, bm
+    return None, None
+
+def _is_sitting(arm, bm, f):
+    bpy.context.scene.frame_set(f); bpy.context.view_layer.update(); Mw = arm.matrix_world
+    hip = (Mw @ arm.pose.bones[bm["thighl"]].head); foot = Mw @ arm.pose.bones[bm["footl"]].head; knee = Mw @ arm.pose.bones[bm["shinl"]].head
+    leg = (hip - knee).length + (knee - foot).length
+    return (hip.z - foot.z) < 0.7 * leg
+
+NO_MOTION_KITS = {"sleep_pain", "touch_pain", "transfusion", "wheelie", "hair_lift"}   # bed / bike / rope contact: kit keeps control
+
+def apply_actor_motion(s, plan, sp=None):
+    """Every shot where the human DOES something (from the shot-list beats or the voiceover line) gets real motion capture
+    instead of code poses. Returns {shot index: description} for the shot-list."""
+    out = {}
+    if (plan.get("hook") or {}).get("type") in NO_MOTION_KITS or not getattr(S(), "real_motion", True): return out
+    arm, bm = _actor_rig()
+    if arm is None: return out
+    for k, f0, f1, cam, nm in _ed_shots(s):
+        d = sp[min(k, len(sp) - 1)] if sp else {}
+        text = " ".join([plan["shots"][k]["narration"] if k < len(plan["shots"]) else ""] + [b.get("what", "") for b in d.get("beats", [])])
+        act = find_action(text)
+        if not act: continue
+        name, words, root = act
+        sitting = _is_sitting(arm, bm, f0)
+        parts = ("spine", "head", "arms") if sitting and not root else ("spine", "head", "arms", "legs")
+        kit = bool(plan.get("hook"))
+        for trial, desc in pick_mocap(words):
+            src = bvh_source(trial)
+            if src is None: continue
+            if name == "dive" and HOOK.get("dive_side") in ("l", "r"):          # the kit knows where the danger is: dive away
+                P = src["pos"](src["n"] - 1); P0 = src["pos"](0); ia = src["idx"]
+                left = (P0[ia["LeftUpLeg"]] - P0[ia["RightUpLeg"]]).normalized()
+                went = (P[ia["Hips"]] - P0[ia["Hips"]]).dot(left)
+                if (went > 0) != (HOOK["dive_side"] == "l"): src = _src_mirror(src)
+            try:
+                n = mocap_apply_src(arm, bm, src, f0, f1, parts=parts, root_motion=(root and not kit),
+                                    src_start=_best_start(src, name), speed=1.0)
+            except Exception as e:
+                print("motion shot %d (%s):" % (k + 1, trial), e); traceback.print_exc(); n = 0
+            if n:
+                out[k] = "%s: %s '%s'%s" % (name, src["name"], desc[:50], "" if parts[-1] == "legs" else " (upper body, baitha hai)")
+                break
+    return out
+
+def _best_start(src, name):
+    """Skip the dull start of a clip: for big actions start a little before the fastest moment."""
+    if name not in ("dive", "fall", "jump", "startled", "turn", "get_up"): return 0.0
+    ia = src["idx"]; best, bk = 0.0, 0; step = max(1, int(0.1 / src["ft"]))
+    prev = None
+    for k in range(0, src["n"], step):
+        h = src["pos"](k)[ia["Hips"]]
+        if prev is not None:
+            v = (h - prev).length
+            if v > best: best, bk = v, k
+        prev = h
+    return max(0.0, bk * src["ft"] - 0.6)
+
+class SS_OT_mixamo_apply(bpy.types.Operator):
+    bl_idname = "ss.mixamo_apply"; bl_label = "Mixamo movement is shot pe lagao"; bl_options = {"REGISTER", "UNDO"}
+    bl_description = "Downloads ki sabse nayi Mixamo FBX (Without Skin) ki movement chune hue shot me character pe lagao"
+    def execute(self, ctx):
+        files = sorted(glob.glob(os.path.join(os.path.expanduser("~"), "Downloads", "*.fbx")), key=os.path.getmtime)
+        if not files: self.report({"ERROR"}, "Downloads me koi FBX nahi mila"); return {"CANCELLED"}
+        s, sh = _ed_cur()
+        if sh is None: self.report({"ERROR"}, "Pehle video banao"); return {"CANCELLED"}
+        k, f0, f1, cam, nm = sh
+        arm, bm = _actor_rig()
+        if arm is None: self.report({"ERROR"}, "Is video me koi character nahi hai"); return {"CANCELLED"}
+        ctx.window.scene = s
+        src = fbx_source(files[-1])
+        if src is None: self.report({"ERROR"}, "Ye FBX me insaani movement nahi mili (Mixamo se 'FBX, Without Skin' lo)"); return {"CANCELLED"}
+        sitting = _is_sitting(arm, bm, f0)
+        n = mocap_apply_src(arm, bm, src, f0, f1, parts=("spine", "head", "arms") if sitting else ("spine", "head", "arms", "legs"))
+        msg = ("Shot %02d: %s laga diya (%d bones)." % (k + 1, src["name"], n)) if n else "Movement nahi lag payi"
+        _ed_view(s, (f0 + f1) // 2); set_status(msg); self.report({"INFO"}, msg); return {"FINISHED"}
+
+class SS_OT_motion_shot(bpy.types.Operator):
+    bl_idname = "ss.motion_shot"; bl_label = "Asli movement (mocap) is shot pe"; bl_options = {"REGISTER", "UNDO"}
+    bl_description = "Box me likha kaam (jaise 'dive', 'scared', 'get up') ki asli mocap movement chune hue shot pe lagao"
+    def execute(self, ctx):
+        s, sh = _ed_cur(); p = S()
+        if sh is None: self.report({"ERROR"}, "Pehle video banao"); return {"CANCELLED"}
+        k, f0, f1, cam, nm = sh
+        arm, bm = _actor_rig()
+        if arm is None: self.report({"ERROR"}, "Is video me koi character nahi hai"); return {"CANCELLED"}
+        want = (p.ed_say or "").strip().lower()
+        act = find_action("he " + want) if want else None
+        words = act[1] if act else [w for w in re.findall(r"[a-z]+", want) if len(w) > 2][:3]
+        if not words: self.report({"ERROR"}, "Box me likho kya karna hai: dive / scared / get up / run / fall ..."); return {"CANCELLED"}
+        ctx.window.scene = s
+        sitting = _is_sitting(arm, bm, f0)
+        for trial, desc in pick_mocap(words):
+            src = bvh_source(trial)
+            if src is None: continue
+            n = mocap_apply_src(arm, bm, src, f0, f1, parts=("spine", "head", "arms") if sitting and not (act and act[2]) else ("spine", "head", "arms", "legs"),
+                                src_start=_best_start(src, act[0] if act else ""))
+            if n:
+                msg = "Shot %02d: asli movement '%s' (%s). Pasand nahi to Ctrl+Z." % (k + 1, desc[:40], src["name"])
+                _ed_view(s, (f0 + f1) // 2); set_status(msg); self.report({"INFO"}, msg); return {"FINISHED"}
+        self.report({"ERROR"}, "Is kaam ki movement library me nahi mili"); return {"CANCELLED"}
 
 # ---------------- DIRECTOR: title -> asli ya kahani? -> research -> script -> har second ki shot-list -> build pe lagao ----------------
 HOOK_KITS = {
@@ -6904,7 +7272,7 @@ def load_screenplay(plan):
         except Exception as e: print("shot-list data:", e)
     return rule_screenplay(plan), "rules"
 
-def write_shotlist_text(s, plan, sp, how, applied):
+def write_shotlist_text(s, plan, sp, how, applied, motion=None):
     fps = s.render.fps or 30; shots = _ed_shots(s); lines = _ed_lines()
     out = ["SHOT-LIST (movie script) - %s" % (plan.get("titles", [""])[0]),
            "Har shot, har second: camera, kya ho raha hai, chehra, haath, roshni, awaaz. (%s se bana)" % ("AI director" if how == "AI" else "rules"),
@@ -6921,6 +7289,7 @@ def write_shotlist_text(s, plan, sp, how, applied):
                 "  FRAME   : %s" % d.get("subject", "")]
         for b in d.get("beats", []):
             out.append("  %5.1fs  : %s" % (t0 + float(b.get("t", 0)), b.get("what", "")))
+        if motion and k in motion: out.append("  MOVEMENT: asli mocap* - %s" % motion[k])
         out += ["  CHEHRA  : %s%s" % (d.get("face", "normal"), "*" if "face" in a else ""),
                 "  HAATH   : %s" % d.get("hands", ""),
                 "  ROSHNI  : %s" % (d.get("light") or "scene ki roshni"),
@@ -6940,6 +7309,9 @@ def apply_screenplay(s, plan):
     """Put the director's choices on the built scene (before the final checks run): faces where the kit did not act,
     camera distance / height / blur on normal shots. Ready kits keep their hand-tuned cameras."""
     sp, how = load_screenplay(plan); applied = {}
+    try: motion = apply_actor_motion(s, plan, sp)
+    except Exception as e: print("actor motion failed", e); traceback.print_exc(); motion = {}
+    for k_ in motion: applied.setdefault(k_, set()).add("motion")
     shots = _ed_shots(s); kit = bool(plan.get("hook")); actors = bool(_actor_parts())
     for k, f0, f1, cam, nm in shots:
         d = sp[min(k, len(sp) - 1)] if sp else {}; a = applied.setdefault(k, set())
@@ -6954,7 +7326,7 @@ def apply_screenplay(s, plan):
             if not kit and "blur" in d and cam.data.dof.use_dof != bool(d["blur"]):
                 cam.data.dof.use_dof = bool(d["blur"]); a.add("blur")
         except Exception as e: print("screenplay shot %d:" % (k + 1), e)
-    write_shotlist_text(s, plan, sp, how, applied)
+    write_shotlist_text(s, plan, sp, how, applied, motion)
     return sum(len(v) for v in applied.values())
 
 class SS_OT_screenplay(bpy.types.Operator):
@@ -6983,6 +7355,8 @@ class SS_OT_screenplay(bpy.types.Operator):
 
 class SS_Props(bpy.types.PropertyGroup):
     ed_shot: EnumProperty(name="Shot", items=_ed_items, description="Kaunsa shot badalna hai")
+    real_motion: BoolProperty(name="Asli movement (mocap)", default=True,
+                              description="Character ke kaam (girna, koodna, mudna, darna...) asli motion capture se, code wale pose se nahi")
     ed_say: StringProperty(name="Kya badalna hai", description="Jaise: camera paas karo, thoda upar, chehra darr wala, shot 4")
     template: EnumProperty(name="Template", items=[(k, v["label"], "") for k, v in TEMPLATES.items()])
     topic: StringProperty(name="Topic", description="Jaise: How does a snake shed its skin?")
@@ -7022,7 +7396,7 @@ class SS_PT_main(bpy.types.Panel):
         col.operator("ss.new_script", icon="TEXT")
         r = col.row(align=True); r.prop(p, "hero_search", text="Hero"); r.prop(p, "hero_size", text="m")
         col.prop(p, "flip_heading"); r = col.row(align=True); r.prop(p, "auto_fix"); r.prop(p, "handheld")
-        col.prop(p, "captions")
+        r = col.row(align=True); r.prop(p, "captions"); r.prop(p, "real_motion")
         big = box.row(); big.scale_y = 1.8; big.enabled = not p.busy
         big.operator("ss.auto", icon="SHADERFX")
         # ---- manual steps
@@ -7085,7 +7459,7 @@ class SS_Prefs(bpy.types.AddonPreferences):
 
 CLASSES = (SS_Candidate, SS_Props, SS_Prefs, SS_OT_plan, SS_OT_new_script, SS_OT_read_script, SS_OT_find_assets,
            SS_OT_download_assets, SS_OT_mixamo, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
-           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_screenplay, SS_OT_open_text, SS_OT_test_ai, SS_PT_edit, SS_PT_main)
+           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_screenplay, SS_OT_motion_shot, SS_OT_mixamo_apply, SS_OT_open_text, SS_OT_test_ai, SS_PT_edit, SS_PT_main)
 
 @bpy.app.handlers.persistent
 def _ss_lock_output(only_if_ss=True):
