@@ -3096,6 +3096,7 @@ def block_hook_quake(hook, actor_root, actor_h, sf, frames):
     stud = principled_mat("SS_Q_Studio", (0.02, 0.022, 0.028), rough=0.9)            # cut-away diagram: neutral dark studio, no street
     _box("SS_Q_FFloor", C, F0 + Vector((0, 0, -3.1)), (140, 140, 0.1), stud)
     _box("SS_Q_FBack", C, F0 + Vector((0, 40, 10)), (140, 0.2, 50), stud)
+    _box("SS_Q_FBack2", C, F0 + Vector((-40, 0, 10)), (0.2, 140, 50), stud)
     blocks = []
     for k, y in enumerate((-1.6, 1.6)):
         r_ = D.objects.new("SS_Q_BlockRoot%d" % k, None); C.objects.link(r_); r_.location = F0 + Vector((0, y, 0))
@@ -3113,12 +3114,12 @@ def block_hook_quake(hook, actor_root, actor_h, sf, frames):
     seam = _box("SS_Q_Seam", C, F0 + Vector((0, 0, -1.5)), (6.0, 0.06, 2.9), glow)
     focus = D.objects.new("SS_Q_Focus", D.meshes.get("SS_Q_fl") or _icosphere_mesh("SS_Q_fl", 2)); C.objects.link(focus)
     focus.location = F0 + Vector((3.02, 0, -2.2)); focus.scale = (0.0, 0.0, 0.0)          # on the cut face, so it can be seen
-    wave_m = principled_mat("SS_Q_Wave", (1.0, 0.85, 0.4), rough=0.3, alpha=0.18, emit=(1.0, 0.7, 0.2), emit_strength=3.0)
-    rings = []
+    wave_m = principled_mat("SS_Q_Wave", (1.0, 0.85, 0.4), rough=0.3, emit=(1.0, 0.65, 0.15), emit_strength=8.0)
+    rings = []                                                                     # thin glowing ripples on the cut face
     for k in range(5):
-        bm = bmesh.new(); bmesh.ops.create_uvsphere(bm, u_segments=40, v_segments=20, radius=1.0)
-        rg = _bm_obj("SS_Q_Ring%d" % k, C, bm, [wave_m]); rg.location = focus.location; rg.scale = (0, 0, 0)
-        for p in rg.data.polygons: p.use_smooth = True
+        bm = bmesh.new(); _bm_torus(bm, Vector((0, 0, 0)), 1.0, 0.018, 0, nu=64, nv=6, axis="Z")
+        rg = _bm_obj("SS_Q_Ring%d" % k, C, bm, [wave_m]); rg.location = focus.location + Vector((0.03, 0, 0))
+        rg.rotation_euler = (0, math.radians(90), 0); rg.scale = (0, 0, 0)
         rings.append(rg)
     arrows = []
     am_ = principled_mat("SS_Q_Push", (0.2, 0.85, 1.0), rough=0.4, emit=(0.2, 0.8, 1.0), emit_strength=5)
@@ -3240,7 +3241,7 @@ def _quake_animate(segs, frames, arm):
         w0, w1 = wv[0], (su or wv)[1]
         for k, rg in enumerate(P["rings"]):
             a_ = w0 + k * 9
-            for f, s_ in ((a_, 0.0), (a_ + 2, 0.2), (min(w1, a_ + 45), 5.0)):
+            for f, s_ in ((a_, 0.0), (a_ + 2, 0.2), (min(w1, a_ + 45), 3.4)):
                 rg.scale = (s_, s_, s_); rg.keyframe_insert("scale", frame=f)
             key_visibility(rg, [(a_, min(w1, a_ + 45) + 1)], True)
     if su:
