@@ -6470,10 +6470,22 @@ def _ed_shots(s=None):
     mk = sorted([m for m in s.timeline_markers if m.camera], key=lambda m: m.frame)
     return [(k, m.frame, (mk[k + 1].frame - 1) if k + 1 < len(mk) else s.frame_end, m.camera, m.name) for k, m in enumerate(mk)]
 
+_ED_ITEMS = []
+def _ed_lines():
+    t = D.texts.get("SS_VOICEOVER"); out = {}
+    if t:
+        L_ = t.as_string().splitlines()
+        for i, ln in enumerate(L_):
+            m_ = re.match(r"\s*(\d+)\)\s+[\d.]+s", ln)
+            if m_ and i + 1 < len(L_): out[int(m_.group(1))] = L_[i + 1].strip()
+    return out
+
 def _ed_items(self, ctx):
-    s = _ed_main(); fps = s.render.fps or 30
-    out = [(str(k), "Shot %02d  (%.1fs)  %s" % (k + 1, (f0 - 1) / fps, nm.split("_", 1)[-1][:18]), "") for k, f0, f1, cam, nm in _ed_shots(s)]
-    return out or [("0", "(pehle video banao)", "")]
+    s = _ed_main(); fps = s.render.fps or 30; lines = _ed_lines()
+    out = [(str(k), "Shot %02d  %.1f-%.1fs  %s" % (k + 1, (f0 - 1) / fps, f1 / fps, (lines.get(k + 1) or nm.split("_", 1)[-1])[:34]),
+            lines.get(k + 1, "")) for k, f0, f1, cam, nm in _ed_shots(s)]
+    _ED_ITEMS[:] = out                                   # Blender needs the strings kept alive
+    return _ED_ITEMS if out else [("0", "(pehle video banao)", "")]
 
 def _ed_cur():
     s = _ed_main(); sh = _ed_shots(s)
@@ -6504,6 +6516,26 @@ def _ed_orbit(cam, deg):
             getattr(kx, attr)[1] = px * ca - py * sa; getattr(ky, attr)[1] = px * sa + py * ca
     fx.update(); fy.update()
 
+def _ed_hide(s, top, f0, f1):
+    """Hide an object and everything under it for frames f0..f1 only, keeping any visibility animation it already had."""
+    objs = [top] + list(top.children_recursive); n = 0
+    for o in objs:
+        for path in ("hide_render", "hide_viewport"):
+            fc = next((c for c in fcurves(o) if c.data_path == path), None)
+            val = lambda f: bool(fc.evaluate(f)) if fc else bool(getattr(o, path))
+            b_, a_ = val(f0 - 1), val(f1 + 1)
+            if fc:
+                for kp in [kp for kp in fc.keyframe_points if f0 - 1 <= kp.co.x <= f1 + 1][::-1]: fc.keyframe_points.remove(kp)
+            for f, v in ((f0 - 1, b_), (f0, True), (f1, True), (f1 + 1, a_)):
+                if f < 0: continue
+                setattr(o, path, v); o.keyframe_insert(path, frame=f)
+            fc = next((c for c in fcurves(o) if c.data_path == path), None)
+            if fc:
+                for kp in fc.keyframe_points: kp.interpolation = "CONSTANT"
+        n += 1
+    s.frame_set(s.frame_current)
+    return n
+
 ED_FACES = {"dard": dict(browDown=0.8, eyeSquint=0.8, mouthStretch=0.6, noseSneer=0.5, jawOpen=0.15, cheekSquint=0.5),
             "darr": dict(eyeWide=0.9, browInnerUp=1.0, jawOpen=0.35, mouthStretch=0.4),
             "khushi": dict(mouthSmile=0.8, cheekSquint=0.5, eyeSquint=0.25, browInnerUp=0.2),
@@ -6533,6 +6565,12 @@ def _ed_face(s, f0, f1, mood):
 
 def shot_edit(action, val=None):
     """One place for every manual fix. Returns a short Hinglish message."""
+    if action == "done":                              # back to the final edit scene and save, ready to render
+        ed = D.scenes.get("SS_EDIT")
+        if ed: bpy.context.window.scene = ed
+        if D.filepath:
+            bpy.ops.wm.save_mainfile(); return "Badlav save ho gaye. Ab render kar sakte ho (Ctrl+F12)."
+        return "File abhi save nahi hui. Ctrl+S dabao."
     s, sh = _ed_cur()
     if sh is None: return "Pehle video banao, phir shot badlo."
     k, f0, f1, cam, nm = sh; mid = (f0 + f1) // 2
@@ -6555,7 +6593,7 @@ def shot_edit(action, val=None):
         if o is None or not o.select_get(): return "Pehle 3D view me us cheez pe click karke select karo."
         top = o
         while top.parent is not None and top.parent.type != "ARMATURE" and not top.parent.name.startswith("SS_A_"): top = top.parent
-        if action == "hide": key_visibility(top, [(1, f0), (f1 + 1, s.frame_end + 2)], True); msg = "'%s' is shot me chhupa diya" % top.name
+        if action == "hide": n = _ed_hide(s, top, f0, f1); msg = "'%s' is shot me chhupa diya (%d parts)" % (top.name, n)
         else:
             k_ = 1.2 if action == "bigger" else 1 / 1.2; top.scale = tuple(v * k_ for v in top.scale); msg = "'%s' %s kiya" % (top.name, "bada" if action == "bigger" else "chhota")
     else: return "Ye badlav samajh nahi aaya."
@@ -6567,7 +6605,8 @@ ED_WORDS = [  # Hinglish / English words in the 'kya badalna hai' box -> action
     (r"\b(upar|up|high|oopar)\b", ("up", None)), (r"\b(neeche|niche|low|down)\b", ("down", None)),
     (r"\b(left|baaye|baye)\b", ("left", None)), (r"\b(right|daaye|daye)\b", ("right", None)),
     (r"\bzoom ?in\b", ("zoomin", None)), (r"\bzoom ?out\b", ("zoomout", None)), (r"\b(blur|dhundla)\b", ("blur", None)),
-    (r"\b(andhera|dark|kaala|kala)\b", ("bright", None)), (r"\b(zyada roshni|bright|chamak|jala|white)\b", ("dark", None)),
+    (r"(roshni (badha|zyada|aur)|zyada roshni|brighter|\bandhera\b|\bdark\b|\bkaala\b|\bkala\b)", ("bright", None)),
+    (r"(roshni kam|kam roshni|darker|\bchamak|\bjala\b|\bwhite\b|zyada bright|bahut bright)", ("dark", None)),
     (r"\b(dard|pain)\b", ("face", "dard")), (r"\b(darr|dar|dara|scared|fear)\b", ("face", "darr")),
     (r"\b(khush|smile|happy|hasi)\b", ("face", "khushi")), (r"\b(gussa|angry)\b", ("face", "gussa")),
     (r"\b(hairan|shock|surprise)\b", ("face", "hairani")), (r"\b(rahat|relief)\b", ("face", "rahat")),
@@ -6593,9 +6632,15 @@ class SS_OT_shot_say(bpy.types.Operator):
             "Samajh nahi aaya. Aise likho: paas / door / upar / neeche / left / right / zoom in / andhera / dard / darr / khush / hatao"
         set_status(msg); self.report({"INFO"}, msg); return {"FINISHED"}
 
+class SS_PT_edit(bpy.types.Panel):
+    bl_label = "Kuch pasand nahi? Badlo"; bl_space_type = "VIEW_3D"; bl_region_type = "UI"; bl_category = "Shorts"; bl_order = 0
+    @classmethod
+    def poll(cls, ctx): return bool(_ed_shots())
+    def draw_header(self, ctx): self.layout.label(text="", icon="MODIFIER")
+    def draw(self, ctx): draw_shot_editor(self.layout, S())
+
 def draw_shot_editor(L, p):
-    box = L.box(); col = box.column(align=True)
-    col.label(text="6. Kuch pasand nahi? Badlo", icon="MODIFIER")
+    col = L.column(align=True)
     r = col.row(align=True); r.prop(p, "ed_shot", text=""); r.operator("ss.shot_edit", text="", icon="HIDE_OFF").action = "go"
     r = col.row(align=True); r.prop(p, "ed_say", text=""); r.operator("ss.shot_say", text="", icon="PLAY")
     col.separator(); col.label(text="Camera")
@@ -6612,7 +6657,10 @@ def draw_shot_editor(L, p):
     r = col.row(align=True)
     r.operator("ss.shot_edit", text="Is shot me hatao").action = "hide"
     r.operator("ss.shot_edit", text="Bada").action = "bigger"; r.operator("ss.shot_edit", text="Chhota").action = "smaller"
-    col.label(text="Galti ho to Ctrl+Z. Line/kahani badalni ho to script badal ke dobara banao.", icon="INFO")
+    col.separator()
+    col.operator("ss.shot_edit", text="Ho gaya: save karo", icon="CHECKMARK").action = "done"
+    col.label(text="Galti ho to Ctrl+Z", icon="INFO")
+    col.label(text="Kahani badalni ho to script badal ke dobara banao")
 
 class SS_Props(bpy.types.PropertyGroup):
     ed_shot: EnumProperty(name="Shot", items=_ed_items, description="Kaunsa shot badalna hai")
@@ -6637,7 +6685,7 @@ class SS_Props(bpy.types.PropertyGroup):
     mixamo_query: StringProperty(name="Mixamo", default="surprised")
 
 class SS_PT_main(bpy.types.Panel):
-    bl_label = "Shorts Studio"; bl_space_type = "VIEW_3D"; bl_region_type = "UI"; bl_category = "Shorts"
+    bl_label = "Shorts Studio"; bl_space_type = "VIEW_3D"; bl_region_type = "UI"; bl_category = "Shorts"; bl_order = 1
     def draw(self, ctx):
         p = S(); L = self.layout
         box = L.box(); box.label(text=p.status, icon="TIME" if p.busy else "INFO")
@@ -6682,7 +6730,6 @@ class SS_PT_main(bpy.types.Panel):
         col.operator("ss.voiceover_text", icon="SPEAKER")                       # timed voiceover text for your own recording
         if bpy.data.texts.get("SS_CREDITS"):
             L.operator("ss.open_text", text="Credits (description mein daalo)", icon="COPYRIGHT").name = "SS_CREDITS"
-        draw_shot_editor(L, p)
         # ---- optional AI
         L.prop(p, "show_ai", icon="TRIA_DOWN" if p.show_ai else "TRIA_RIGHT", emboss=False)
         if p.show_ai:
@@ -6715,7 +6762,7 @@ class SS_Prefs(bpy.types.AddonPreferences):
 
 CLASSES = (SS_Candidate, SS_Props, SS_Prefs, SS_OT_plan, SS_OT_new_script, SS_OT_read_script, SS_OT_find_assets,
            SS_OT_download_assets, SS_OT_mixamo, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
-           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_open_text, SS_OT_test_ai, SS_PT_main)
+           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_open_text, SS_OT_test_ai, SS_PT_edit, SS_PT_main)
 
 @bpy.app.handlers.persistent
 def _ss_lock_output(only_if_ss=True):

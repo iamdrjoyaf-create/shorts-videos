@@ -24,7 +24,7 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 5. Render ke liye **SS_EDIT** scene chuno, phir **Render > Render Animation** dabao (1080x1920, 30 fps, captions + sound).
 
 
-## Kuch pasand nahi? Badlo (panel ka section 6)
+## Kuch pasand nahi? Badlo (Shorts tab me sabse upar)
 
 1. **Shot** list se shot chuno, aankh wala button dabao. Wo shot camera view me khul jayega.
 2. Buttons se badlo:
@@ -34,6 +34,7 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
    - **Cheez:** 3D view me click karke chuno, phir "Is shot me hatao", Bada, Chhota
 3. Ya box me likho, jaise `shot 4 camera paas, thoda upar, chehra darr wala`, aur ▶ dabao.
 4. Galti ho to **Ctrl+Z**.
+5. Sab theek lage to **Ho gaya: save karo** dabao. File final view (SS_EDIT) pe save ho jayegi, render ke liye ready.
 
 ## Ready kits (`HOOK:` line)
 
