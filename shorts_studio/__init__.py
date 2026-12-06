@@ -154,7 +154,7 @@ def ai_chat(system, user, want_json=False, cfg=None):
 # --------------------------------------------------------------------------------------
 
 CAM_TYPES = ["macro_push", "macro_orbit", "side_track", "low_track", "focus_pull", "pull_back", "top_down", "whip_in"]
-ENVS = ["forest_floor", "dark_studio", "city_night", "desert", "indoor_room", "underwater", "blood_vessel", "skin_section", "sunny_street"]
+ENVS = ["forest_floor", "dark_studio", "city_night", "desert", "indoor_room", "underwater", "blood_vessel", "skin_section", "sunny_street", "valley"]
 
 PLAN_SYSTEM = """You are a YouTube Shorts producer who copies the Zack D Films formula exactly.
 Rules:
@@ -520,7 +520,7 @@ def block_render_setup(frames, fps=30):
 
 ENV_LOOK = {  # sun energy, sun colour, world strength, sun elevation deg
     "forest_floor": (4.2, (1.0, 0.86, 0.68), 0.55, 52), "desert": (6.0, (1.0, 0.9, 0.75), 0.8, 60),
-    "city_night": (0.0, (1, 1, 1), 0.25, 30), "dark_studio": (0.0, (1, 1, 1), 0.05, 45), "sunny_street": (4.5, (1.0, 0.92, 0.8), 0.8, 48),
+    "city_night": (0.0, (1, 1, 1), 0.25, 30), "dark_studio": (0.0, (1, 1, 1), 0.05, 45), "sunny_street": (4.5, (1.0, 0.92, 0.8), 0.8, 48), "valley": (0.0, (1.0, 0.8, 0.6), 0.75, 12),
     "indoor_room": (2.0, (1.0, 0.92, 0.8), 0.6, 35), "underwater": (2.5, (0.6, 0.85, 1.0), 0.4, 70),
     "blood_vessel": (0.0, (1, 1, 1), 0.35, 30), "skin_section": (2.6, (1.0, 0.95, 0.88), 1.0, 48)}
 
@@ -986,7 +986,7 @@ TEMPLATES = {
 ENV_ASSETS = {  # (hdri search, ground texture search) on Poly Haven, CC0
     "forest_floor": ("forest", "forest leaves ground"), "desert": ("desert", "sand"),
     "city_night": ("night street", "asphalt"), "dark_studio": ("studio", "concrete floor"), "blood_vessel": ("", ""), "skin_section": ("", ""),
-    "indoor_room": ("garage", "concrete floor"), "underwater": ("lake", "sand"), "sunny_street": ("partly cloudy", "asphalt"),
+    "indoor_room": ("garage", "concrete floor"), "underwater": ("lake", "sand"), "sunny_street": ("partly cloudy", "asphalt"), "valley": ("mountain sunset", "grass"),
 }
 
 FX_LIST = ["xray", "sparks", "smoke", "mist", "drops", "flash", "shake", "glow", "slither", "shed", "punch", "lightning", "rain",
@@ -1699,6 +1699,7 @@ def block_hook(hook, actor_root, actor_h, sf, frames):
     if (hook or {}).get("type") == "wheelie": return block_hook_wheelie(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "hair_lift": return block_hook_hair(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "quake": return block_hook_quake(hook, actor_root, actor_h, sf, frames)
+    if (hook or {}).get("type") == "lion_attack": return block_hook_lion(hook, actor_root, actor_h, sf, frames)
     O = Vector(HOOK_AT); H = actor_h or 1.8
     def fr(name):                                       # first shot with that hook fx -> (f0, f1)
         for f0, f1, fx in sf:
@@ -2035,6 +2036,11 @@ def _hook_face(meshes, f_pain, frames, sleep=True, f_grab=None, end=None):
 
 def hook_camera(i, fx, f0, f1):
     T = HOOK["T"]
+    if HOOK.get("type") == "lion_attack":
+        if not any(x in LION_FX for x in fx):
+            prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in LION_FX]
+            return lion_camera(i, prev[-1:] or ["lsit"], f0, f1, alt=True)
+        return lion_camera(i, fx, f0, f1)
     if HOOK.get("type") == "quake":
         if not any(x in QUAKE_FX for x in fx):
             prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in QUAKE_FX]
@@ -3264,6 +3270,318 @@ def quake_camera(i, fx, f0, f1, alt=False):
         cam.location = v; cam.keyframe_insert("location", frame=f)
     if x_ in ("qshake", "qfall", "qslip"):                                         # the camera operator gets shaken too
         for idx in range(3): _noise_on(cam, "location", idx, 0.06 if x_ != "qslip" else 0.12, 2.0, f0, f1, idx * 9.0 + i)
+    return cam
+
+# ---------------- ANIMAL KIT: real rigged animals from Sketchfab (CC-BY) + LION ATTACK hook (valley edge, stalk, leap, dodge, relief) ----------------
+LION_FX = ("lsit", "lwatch", "lstalk", "lturn", "lcharge", "lleap", "ldodge", "lmiss", "lstand", "lback", "lrelief")
+FX_LIST += [x for x in LION_FX if x not in FX_LIST]
+HOOK_FX = tuple(HOOK_FX) + tuple(x for x in LION_FX if x not in HOOK_FX)
+ANIMALS = {  # name -> (Sketchfab uid, title, author, actions we use, real length m)
+    "lion": ("e5adb6265b944c5990031a9aa93ee316", "Lion", "planeta-elefante", ("Idle", "Walk", "Runing", "Runing Fast", "Jumping", "Roarning", "Walk Back", "Attack Right Paw"), 2.9)}
+
+def animal_import(kind, C):
+    """Download once (cached in ~/ShortsStudio/library), import, and wrap in a controller empty:
+    controller origin = the animal's feet on the ground, local +X = the way it faces. Returns (ctrl, arm, actions)."""
+    from mathutils import Vector, Matrix
+    uid, title, author, acts_wanted, L = ANIMALS[kind]
+    folder = os.path.join(os.path.expanduser("~"), "ShortsStudio", "library", "%s_%s" % (kind, uid[:8])); os.makedirs(folder, exist_ok=True)
+    hits = glob.glob(os.path.join(folder, "**", "*.glb"), recursive=True)
+    if not hits:
+        tok = (prefs().sketchfab_token or "").strip()
+        if not tok: raise RuntimeError("Sher ke liye Sketchfab token chahiye: Preferences > Shorts Studio > Sketchfab token")
+        r = fetch_sketchfab({"uid": uid, "name": title}, folder, {"sketchfab_token": tok}); hits = [r["gltf"]]
+    add_credit({"name": title, "author": author, "url": "https://sketchfab.com/3d-models/" + uid, "license": "CC BY 4.0"})
+    before = set(D.objects); acts0 = set(D.actions)
+    w = bpy.context.window_manager.windows[0]; area = next((a for a in w.screen.areas if a.type == "VIEW_3D"), None)
+    kw = dict(window=w, scene=bpy.context.scene, view_layer=bpy.context.view_layer)
+    if area: kw.update(area=area, region=[r for r in area.regions if r.type == "WINDOW"][0])
+    with bpy.context.temp_override(**kw): bpy.ops.import_scene.gltf(filepath=hits[0])
+    new = [o for o in D.objects if o not in before]
+    for o in new:
+        for c in list(o.users_collection): c.objects.unlink(o)
+        C.objects.link(o)
+        if o.type == "MESH" and len(o.data.vertices) < 60 and not o.vertex_groups: o.hide_render = o.hide_viewport = True   # helper spheres
+    arm = next(o for o in new if o.type == "ARMATURE")
+    acts = {a.name: a for a in D.actions if a not in acts0}
+    if not arm.animation_data: arm.animation_data_create()
+    arm.animation_data.action = acts.get("Idle") or next(iter(acts.values()))
+    bpy.context.scene.frame_set(0); bpy.context.view_layer.update()
+    pb = arm.pose.bones
+    ground = arm.matrix_world @ next((b for b in pb if "rootmotion" in b.name.lower()), pb[0]).head
+    hip = arm.matrix_world @ next(b for b in pb if b.name.endswith("ROOTSHJnt_01") or "pelvis" in b.name.lower() or "hip" in b.name.lower()).head
+    head = arm.matrix_world @ next(b for b in pb if "head" in b.name.lower()).head
+    fwd = head - hip; fwd.z = 0; fwd.normalize()
+    Mc = Matrix.Translation(Vector((hip.x, hip.y, ground.z))) @ Matrix.Rotation(math.atan2(fwd.y, fwd.x), 4, "Z")
+    ctrl = D.objects.new("SS_A_%s" % kind, None); C.objects.link(ctrl); ctrl.matrix_world = Mc; ctrl.rotation_mode = "XYZ"
+    for o in [o for o in new if o.parent is None]:
+        o.parent = ctrl; o.matrix_parent_inverse = Mc.inverted()
+    ctrl.matrix_world = Matrix.Identity(4)
+    me = next(o for o in new if o.type == "MESH" and not o.hide_render)
+    for sl in me.material_slots:                                          # fur reads softer: rougher, a touch of sheen
+        m_ = sl.material
+        if m_ and m_.node_tree:
+            b_ = next((n for n in m_.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if b_:
+                b_.inputs["Roughness"].default_value = 0.85
+                _sock(b_, ["Sheen Weight", "Sheen"], 0.4)
+    arm.animation_data.action = None
+    return ctrl, arm, acts, me
+
+def animal_clip(arm, acts, name, f0, f1, speed=1.0, track=0, blend=5):
+    """Play an imported action between f0 and f1 (looped), on NLA tracks that alternate so clips cross-fade."""
+    a = acts.get(name)
+    if a is None: return None
+    ad = arm.animation_data or arm.animation_data_create()
+    while len(ad.nla_tracks) < 2: ad.nla_tracks.new()
+    tr = ad.nla_tracks[track % 2]
+    st = tr.strips.new("%s_%d" % (name, f0), int(f0), a)
+    st.scale = 1.0 / max(0.05, speed); clip = (a.frame_range[1] - a.frame_range[0]) * st.scale
+    st.repeat = max(1.0, (f1 - f0 + blend) / max(1.0, clip))
+    st.blend_in = st.blend_out = min(blend, (st.frame_end - st.frame_start) / 3); st.extend_mode = "NOTHING"
+    return st
+
+def block_hook_lion(hook, actor_root, actor_h, sf, frames):
+    from mathutils import Vector, Matrix
+    import bmesh
+    C = coll("SS_HOOK"); O = Vector(HOOK_AT); H = actor_h or 1.76; T = {}; rnd = random.Random(21)
+    def tgt(name, loc, parent=None):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.location = loc
+        if parent is not None: e.parent = parent; e.matrix_parent_inverse = parent.matrix_world.inverted()
+        T[name] = e; return e
+    # ================= the valley edge =================
+    rock = _hook_mat("SS_L_Rock", (0.16, 0.13, 0.11), 0.9, 1.2); grass_m = _hook_mat("SS_L_Grass", (0.1, 0.16, 0.035), 0.95, 0.4)
+    def lumpy(o, amt=0.35):
+        tx = D.textures.get("SS_L_RockTex") or D.textures.new("SS_L_RockTex", "CLOUDS")
+        tx.noise_scale = 0.35
+        sd = o.modifiers.new("Sub", "SUBSURF"); sd.levels = sd.render_levels = 2
+        dp = o.modifiers.new("Lumps", "DISPLACE"); dp.texture = tx; dp.strength = amt; dp.mid_level = 0.5; dp.texture_coords = "GLOBAL"
+    _box("SS_L_Cliff", C, O + Vector((-28, 0, -30.1)), (60, 60, 60), rock)
+    top = _grid("SS_L_Top", C, -58, 2.0, -30, 30, 120, 120, lambda x, y: 0.1 * math.sin(x * 0.35) * math.cos(y * 0.3) * min(1.0, abs(x) / 4.0), grass_m)
+    top.location = O
+    for k in range(9):                                                   # broken edge stones
+        st = D.objects.new("SS_L_Stone", D.meshes.get("SS_L_st") or _icosphere_mesh("SS_L_st", 2)); C.objects.link(st)
+        if not st.data.materials: st.data.materials.append(rock)
+        st.location = O + Vector((2.0 + rnd.uniform(-0.6, 0.2), -9 + k * 2.2 + rnd.uniform(-0.6, 0.6), rnd.uniform(-0.4, 0.0)))
+        st.scale = (rnd.uniform(0.4, 0.9), rnd.uniform(0.5, 1.1), rnd.uniform(0.3, 0.6)); st.rotation_euler = (rnd.uniform(0, 3), rnd.uniform(0, 3), rnd.uniform(0, 3)); lumpy(st)
+    seat = D.objects.new("SS_L_Seat", D.meshes.get("SS_L_seatm") or _icosphere_mesh("SS_L_seatm", 3)); C.objects.link(seat)
+    if not seat.data.materials: seat.data.materials.append(rock)
+    seat.location = O + Vector((0.45, 0, 0.18)); seat.scale = (0.45, 0.55, 0.3); lumpy(seat, 0.12)
+    blade = bmesh.new()                                                  # grass: instanced blades on the plateau
+    for j in range(5):
+        a = j * 1.25; v0 = blade.verts.new((0.012 * math.cos(a), 0.012 * math.sin(a), 0)); v1 = blade.verts.new((-0.012 * math.cos(a), -0.012 * math.sin(a), 0))
+        v0.co = (0, 0.012 * math.cos(a), 0.012 * math.sin(a)); v1.co = (0, -0.012 * math.cos(a), -0.012 * math.sin(a))
+        v2 = blade.verts.new((0.26 + 0.06 * (j % 3), 0.06 * math.cos(a + 0.4), 0.06 * math.sin(a + 0.4)))
+        blade.faces.new((v0, v1, v2))
+    bo = _bm_obj("SS_L_Blade", C, blade, [principled_mat("SS_L_BladeM", (0.18, 0.24, 0.06), rough=0.7)]); bo.hide_render = bo.hide_viewport = False
+    bo.location = O + Vector((0, 0, -50))
+    def field(name, center, dims, count, size, mat_col, length_rand=0.5):
+        gp = _box(name, C, O + center, dims, grass_m)
+        ob_ = bo if mat_col is None else D.objects.new(name + "_Blade", bo.data.copy())
+        if mat_col is not None:
+            C.objects.link(ob_); ob_.location = O + Vector((0, 0, -50)); ob_.data.materials.clear()
+            ob_.data.materials.append(principled_mat(name + "_M", mat_col, rough=0.75))
+        ps = gp.modifiers.new("Grass", "PARTICLE_SYSTEM").particle_system.settings
+        ps.type = "HAIR"; ps.count = count; ps.hair_length = 1.0; ps.render_type = "OBJECT"; ps.instance_object = ob_
+        ps.particle_size = size; ps.size_random = length_rand; ps.use_rotations = True; ps.rotation_mode = "NOR"
+        ps.phase_factor_random = 2.0; ps.rotation_factor_random = 0.12
+        gp.show_instancer_for_render = False; gp.show_instancer_for_viewport = False
+        try: ps.display_percentage = 20
+        except Exception: pass
+        return gp
+    field("SS_L_GrassField", Vector((-9, 0, 0.02)), (22, 20, 0.01), 45000, 0.8, None)
+    field("SS_L_TallGrass", Vector((-13.5, 1.5, 0.02)), (7, 12, 0.01), 9000, 3.4, (0.42, 0.33, 0.12), 0.35)   # dry savanna grass: the lion's cover
+    sun = D.lights.new("SS_L_Sun", "SUN"); sun.energy = 3.0; sun.color = (1.0, 0.72, 0.45); sun.angle = math.radians(3)
+    so = D.objects.new("SS_L_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(78), 0, math.radians(95))   # low sun over the valley
+    _set_light(C, "SS_L_Fill", O + Vector((-4, -6, 3)), O + Vector((0, 0, 1)), 250, 4, (0.6, 0.7, 1.0))
+    # ================= the man =================
+    arm = None; bm_ = {}; man = D.objects.new("SS_L_Man", None); C.objects.link(man); man.location = O + Vector((0.3, 0, 0)); man.rotation_mode = "XYZ"
+    if actor_root:
+        kids = [actor_root] + list(actor_root.children_recursive)
+        for o in kids:
+            for c in list(o.users_collection): c.objects.unlink(o)
+            C.objects.link(o)
+        arm = next((o for o in kids if o.type == "ARMATURE"), None); meshes = [o for o in kids if o.type == "MESH"]
+        bpy.context.view_layer.update()
+        pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+        k_ = H / max(1e-6, max(p.z for p in pts) - min(p.z for p in pts)); actor_root.scale = tuple(v * k_ for v in actor_root.scale)
+        bpy.context.view_layer.update(); bm_ = _bone_map(arm) if arm else {}
+        if arm and all(x in bm_ for x in ("head", "upperarml", "upperarmr", "thighl", "thighr", "shinl", "shinr", "forearml", "forearmr")):
+            up = (_wpos(arm, bm_["head"]) - (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2).normalized()
+            left = _wpos(arm, bm_["upperarml"]) - _wpos(arm, bm_["upperarmr"]); left = (left - up * left.dot(up)).normalized()
+            Rm = Matrix((left, up, left.cross(up))).transposed().inverted()
+            actor_root.matrix_world = (Matrix(((0, 0, 1), (1, 0, 0), (0, 1, 0))) @ Rm).to_4x4() @ actor_root.matrix_world
+            bpy.context.view_layer.update()
+            pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+            pel = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2
+            actor_root.location += Vector((man.location.x - pel.x, man.location.y - pel.y, man.location.z - min(p.z for p in pts)))
+            bpy.context.view_layer.update()
+            Mw = actor_root.matrix_world.copy(); actor_root.parent = man; actor_root.matrix_parent_inverse = man.matrix_world.inverted(); actor_root.matrix_world = Mw
+            pel = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2
+            HOOK.update(arm=arm, bm=bm_, pel_h=pel.z - O.z, actor=actor_root,
+                        ank={s_: man.matrix_world.inverted() @ _wpos(arm, bm_["shin" + s_], True) for s_ in "lr"})
+            def empty(nm):
+                e = D.objects.new(nm, None); C.objects.link(e); e.parent = man; e.empty_display_size = 0.05; return e
+            def ik(bone, target, pole):
+                c = arm.pose.bones[bone].constraints.new("IK"); c.target = target; c.pole_target = pole; c.chain_count = 2; c.pole_angle = math.radians(-90)
+            E = {}
+            for s_ in "lr":
+                E["foot" + s_] = empty("SS_L_Foot_" + s_); E["knee" + s_] = empty("SS_L_Knee_" + s_)
+                E["hand" + s_] = empty("SS_L_Hand_" + s_); E["elb" + s_] = empty("SS_L_Elbow_" + s_)
+                ik(bm_["shin" + s_], E["foot" + s_], E["knee" + s_]); ik(bm_["forearm" + s_], E["hand" + s_], E["elb" + s_])
+            HOOK["E"] = E
+    tgt("man", O + Vector((0.3, 0, 0.9)), man); tgt("face", O + Vector((0.35, 0, H * 0.62)), man)
+    if arm and "head" in bm_:                                             # camera targets ride on his bones (always on his face / chest)
+        for tn, bn, off in (("face", bm_["head"], Vector((0.07, 0, 0.06))), ("man", (bm_.get("spines") or [bm_["head"]])[-1], Vector((0, 0, 0)))):
+            e = T[tn]; p = arm.matrix_world @ arm.pose.bones[bn].head + off
+            e.parent = arm; e.parent_type = "BONE"; e.parent_bone = bn; bpy.context.view_layer.update(); e.matrix_world = Matrix.Translation(p)
+    tgt("duel", O + Vector((0.4, -1.45, 1.0)))
+    # ================= the lion =================
+    try:
+        lion, larm, lacts, lmesh = animal_import("lion", C)
+        HOOK.update(lion=lion, larm=larm, lacts=lacts)
+        tgt("lion", O + Vector((0.4, 0, 0.9))); T["lion"].parent = lion; T["lion"].location = (0.4, 0, 0.9)
+        tgt("lionhead", O); T["lionhead"].parent = lion; T["lionhead"].location = (1.85, 0, 1.0)
+    except Exception as e:
+        print("lion import failed", e); traceback.print_exc(); HOOK["lion"] = None
+        set_status("Sher download nahi hua: %s" % e)
+    tgt("edge", O + Vector((1.2, -0.6, 0.6))); tgt("mid", O + Vector((-0.8, 0.0, 0.9)))
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="lion_attack", man=man)
+    segs = []
+    for f0, f1, fx in sf:
+        x_ = next((x for x in fx if x in LION_FX), None)
+        if x_ is None and segs: segs[-1][2] = f1; continue
+        segs.append([x_ or "lsit", f0, f1])
+    HOOK["segs"] = segs
+    _lion_animate(segs, frames)
+
+def _lion_animate(segs, frames):
+    from mathutils import Vector
+    O = HOOK["O"]; man = HOOK["man"]; E = HOOK.get("E"); arm = HOOK.get("arm"); bm = HOOK.get("bm", {})
+    def seg(name): return next(((a, b) for x, a, b in segs if x == name), None)
+    def S(name, default):
+        return seg(name) or default
+    end = frames
+    # ---------- man: poses (local to SS_L_Man: +X = valley, +Y = his left) ----------
+    if E and arm:
+        ph = HOOK["pel_h"]; ank = HOOK["ank"]; act = HOOK["actor"]
+        sit_drop = ph - 0.5                                               # pelvis comes down onto the rock
+        POSE = {
+            "sit": dict(drop=sit_drop, foot=lambda s_: Vector((0.55, (0.16 if s_ == "l" else -0.16), 0.08)),
+                        knee=lambda s_: Vector((1.5, (0.3 if s_ == "l" else -0.3), 1.2)),
+                        hand=lambda s_: Vector((0.48, (0.19 if s_ == "l" else -0.19), 0.66)), elb=lambda s_: Vector((0.0, (0.7 if s_ == "l" else -0.7), 0.8))),
+            "crouch": dict(drop=0.35, foot=lambda s_: Vector((0.05, (0.25 if s_ == "l" else -0.25), 0.08)),
+                           knee=lambda s_: Vector((1.5, (0.4 if s_ == "l" else -0.4), 0.9)),
+                           hand=lambda s_: Vector((0.35, (0.45 if s_ == "l" else -0.45), 0.85)), elb=lambda s_: Vector((0.0, (0.9 if s_ == "l" else -0.9), 0.9))),
+            "big": dict(drop=0.0, foot=lambda s_: Vector((ank[s_].x, ank[s_].y * 1.6, ank[s_].z)),
+                        knee=lambda s_: Vector((1.5, (0.3 if s_ == "l" else -0.3), 0.6)),
+                        hand=lambda s_: Vector((0.08, (0.45 if s_ == "l" else -0.45), ph + 0.82)), elb=lambda s_: Vector((-0.3, (1.0 if s_ == "l" else -1.0), ph + 0.6))),
+            "relief": dict(drop=0.06, foot=lambda s_: Vector((ank[s_].x, ank[s_].y * 1.3, ank[s_].z)),
+                           knee=lambda s_: Vector((1.5, (0.2 if s_ == "l" else -0.2), 0.6)),
+                           hand=lambda s_: (Vector((0.2, 0.05, ph + 0.42)) if s_ == "l" else Vector((0.12, -0.28, ph - 0.1))),
+                           elb=lambda s_: Vector((0.2, (0.8 if s_ == "l" else -0.8), ph))),
+        }
+        def put(pose, f):
+            P = POSE[pose]
+            for s_ in "lr":
+                for key, fn in (("foot", "foot"), ("knee", "knee"), ("hand", "hand"), ("elb", "elb")):
+                    e = E[key + s_]; p = P[fn](s_) + Vector((0, 0, P["drop"]))     # pose heights are world heights; the body root is lowered by drop
+                    e.location = p; e.keyframe_insert("location", frame=int(f))
+        a_sit = 1; t = S("lturn", (90, 150)); c = S("lcharge", (150, 180)); lp = S("lleap", (180, 230)); dg = S("ldodge", (230, 270))
+        ms = S("lmiss", (270, 310)); stn = S("lstand", (310, 350)); bk = S("lback", (350, 400)); rl = S("lrelief", (400, end))
+        key_ = []
+        key_.append((1, "sit", Vector((0.3, 0, 0)), 0.0, 0.0))
+        key_.append((dg[0] + 1, "sit", Vector((0.3, 0, 0)), 0.0, 0.0))
+        key_.append((dg[0] + 7, "crouch", Vector((0.25, -1.0, 0)), math.radians(50), math.radians(-20)))    # throws himself to his right
+        key_.append((dg[0] + 14, "crouch", Vector((0.1, -1.9, 0)), math.radians(80), math.radians(-35)))
+        key_.append((ms[1] - 6, "crouch", Vector((-0.1, -2.2, 0)), math.radians(70), math.radians(-30)))
+        key_.append((stn[0] + 10, "big", Vector((-0.3, -2.3, 0)), 0.0, math.radians(50)))                  # up on his feet, facing the lion
+        key_.append((bk[1], "big", Vector((-0.3, -2.3, 0)), 0.0, math.radians(50)))
+        key_.append((rl[0] + 12, "relief", Vector((-0.3, -2.3, 0)), 0.0, math.radians(100)))              # watches it go, breathes out
+        key_.append((end, "relief", Vector((-0.3, -2.3, 0)), 0.0, math.radians(100)))
+        for f, pose, off, roll, yaw in key_:
+            put(pose, f)
+            man.location = O + off + Vector((0, 0, -POSE[pose]["drop"] + (0.25 if abs(roll) > 0.5 else 0.0)))
+            man.rotation_euler = (roll, 0, yaw); man.keyframe_insert("location", frame=f); man.keyframe_insert("rotation_euler", frame=f)
+        sp = [arm.pose.bones[n] for n in bm.get("spines", []) if n in arm.pose.bones]
+        hd = arm.pose.bones.get(bm.get("head")); nk = arm.pose.bones.get(bm.get("neck"))
+        for b in sp + [hd, nk]:
+            if b is not None: b.rotation_mode = "XYZ"
+        def look(f, yaw_deg, pitch=0.0):                                      # twist the head (and a bit of spine) to look around
+            for b, k in ((hd, 0.55), (nk, 0.3)):
+                if b is not None: b.rotation_euler = (math.radians(pitch * k), math.radians(yaw_deg * k), 0); b.keyframe_insert("rotation_euler", frame=int(f))
+            if sp: sp[-1].rotation_euler = (math.radians(6 if f < t[0] else 0), math.radians(yaw_deg * 0.15), 0); sp[-1].keyframe_insert("rotation_euler", frame=int(f))
+        look(1, 0, -5); look(t[0] - 4, 0, -5); look(t[0] + 6, 85, 5); look(c[1], 90, 5); look(dg[0] + 4, 30, 0); look(stn[0] + 10, 0, 8)
+        look(bk[1], 0, 8); look(rl[0] + 12, 0, -18); look(end, 0, -12)
+        for b in sp[:2] + [nk]:                                               # breathing: calm -> tense -> heaving -> slow relief
+            if b is None: continue
+            fc = next((cc for cc in fcurves(arm) if cc.data_path == 'pose.bones["%s"].rotation_euler' % b.name and cc.array_index == 0), None)
+            if fc:
+                for (fa, fb, st_, sc_) in ((1, t[0], 0.4, 40), (stn[0], bk[1], 1.2, 6), (rl[0], end, 2.0, 18)):
+                    md = fc.modifiers.new("NOISE"); md.strength = math.radians(st_); md.scale = sc_; md.use_restricted_range = True
+                    md.frame_start = fa; md.frame_end = fb; md.blend_in = md.blend_out = 6
+        body = next((cc for cc in arm.children_recursive if cc.type == "MESH" and cc.data.shape_keys and "eyeWideLeft" in cc.data.shape_keys.key_blocks), None)
+        if body:
+            kbs = body.data.shape_keys.key_blocks
+            def face(f, **kv):
+                for base, v in kv.items():
+                    for n in (base, base + "Left", base + "Right"):
+                        if n in kbs: kbs[n].value = v; kbs[n].keyframe_insert("value", frame=int(f))
+            calm = dict(eyeWide=0, browInnerUp=0, jawOpen=0, mouthStretch=0, mouthFunnel=0, eyeBlink=0, mouthSmile=0.15, browDown=0, eyeSquint=0)
+            face(1, **calm); face(t[0], **calm)
+            face(t[0] + 5, eyeWide=0.9, browInnerUp=1.0, jawOpen=0.25, mouthStretch=0.3, mouthSmile=0)
+            face(dg[0] + 6, eyeWide=0.4, browDown=0.6, eyeSquint=0.6, jawOpen=0.45, mouthStretch=0.7, browInnerUp=0.3)
+            face(stn[0] + 8, eyeWide=0.5, browDown=0.8, jawOpen=0.75, mouthStretch=0.6, browInnerUp=0.0, eyeSquint=0.2)      # shouting
+            face(bk[1], eyeWide=0.5, browDown=0.7, jawOpen=0.55, mouthStretch=0.5)
+            face(rl[0] + 10, eyeWide=0, browDown=0, jawOpen=0.2, mouthStretch=0, mouthFunnel=0.6, eyeBlink=0.85, browInnerUp=0.6, eyeSquint=0)   # long exhale
+            face(rl[0] + 40, mouthFunnel=0.1, jawOpen=0.05, eyeBlink=0.0, browInnerUp=0.3, mouthSmile=0.35)
+            face(end, mouthSmile=0.4, browInnerUp=0.2)
+            for fb in list(range(20, t[0] - 6, 70)) + list(range(rl[0] + 50, end - 6, 80)):
+                for n in ("eyeBlinkLeft", "eyeBlinkRight"):
+                    if n in kbs:
+                        v0 = kbs[n].value; kbs[n].keyframe_insert("value", frame=fb); kbs[n].value = 1; kbs[n].keyframe_insert("value", frame=fb + 3)
+                        kbs[n].value = v0; kbs[n].keyframe_insert("value", frame=fb + 6)
+    # ---------- lion: hidden -> stalk -> charge -> leap -> lands at the edge -> roar -> backs off -> runs ----------
+    lion = HOOK.get("lion"); la = HOOK.get("larm"); A = HOOK.get("lacts") or {}
+    if lion is None: return
+    w_ = S("lwatch", (40, 90)); st_ = S("lstalk", (90, 140)); t = S("lturn", (140, 170)); c = S("lcharge", (170, 200)); lp = S("lleap", (200, 250))
+    dg = S("ldodge", (250, 280)); ms = S("lmiss", (280, 320)); stn = S("lstand", (320, 360)); bk = S("lback", (360, 410)); rl = S("lrelief", (410, end))
+    path = [(1, (-12.5, 1.6, 0), 0), (st_[0], (-12.5, 1.6, 0), 0), (st_[1], (-8.0, 1.2, 0), 0), (t[1], (-6.6, 1.1, 0), 0),
+            (c[1] - 2, (-2.6, 0.5, 0), -8), (lp[1], (-1.4, 0.32, 1.0), -8), (dg[0] + 10, (0.2, 0.05, 1.25), -8), (dg[1] - 4, (1.2, -0.1, 0), -8),
+            (ms[0] + 10, (1.45, -0.15, 0), -40), (ms[1], (1.3, -0.4, 0), -110), (stn[1], (1.1, -0.6, 0), -130),
+            (bk[1], (1.6, 0.4, 0), -130), (rl[0] + 15, (0.2, 1.8, 0), 160), (end, (-7.0, 4.5, 0), 150)]
+    for f, (x, y, z), yaw in path:
+        lion.location = O + Vector((x, y, z)); lion.rotation_euler = (0, 0, math.radians(yaw))
+        lion.keyframe_insert("location", frame=int(f)); lion.keyframe_insert("rotation_euler", frame=int(f))
+    for fc in fcurves(lion):
+        if fc.data_path == "location" and fc.array_index == 2:
+            for kp in fc.keyframe_points: kp.interpolation = "BEZIER"
+    k = 0
+    def clip(n, a, b, sp=1.0):
+        nonlocal k
+        if b > a: animal_clip(la, A, n, a, b, sp, k); k += 1
+    clip("Idle", 1, st_[0]); clip("Walk", st_[0], t[1], 0.55)              # slow, careful stalk
+    clip("Runing Fast", t[1], c[1]); clip("Jumping", c[1], dg[1], 21.0 / max(8, dg[1] - c[1]))      # the leap in slow motion
+    clip("Attack Right Paw", dg[1], ms[0] + 12); clip("Roarning", ms[0] + 12, stn[1])
+    clip("Walk Back", stn[1], bk[1]); clip("Runing", bk[1], end)
+    HOOK["slowmo"] = (lp[0], dg[1])
+
+def lion_camera(i, fx, f0, f1, alt=False):
+    T = HOOK["T"]; x_ = next((x for x in fx if x in LION_FX), "lsit")
+    tab = {"lsit": ("man", 30, (-3.4, -2.4, 0.5), (-2.8, -2.0, 0.35)), "lwatch": ("lionhead", 85, (3.0, -0.8, -0.05), (2.6, -0.7, -0.05)),
+           "lstalk": ("lion", 40, (1.0, -4.2, -0.5), (0.6, -3.8, -0.5)), "lturn": ("face", 55, (1.1, 1.3, 0.05), (0.9, 1.05, 0.05)),
+           "lcharge": ("lion", 32, (5.0, -1.6, -0.45), (3.2, -1.2, -0.4)), "lleap": ("mid", 28, (0.4, -6.0, 0.3), (0.0, -5.6, 0.3)),
+           "ldodge": ("man", 32, (2.8, -3.0, 0.1), (2.4, -2.6, 0.0)), "lmiss": ("edge", 30, (2.6, 2.4, 0.2), (2.0, 2.0, 0.1)),
+           "lstand": ("duel", 28, (-2.4, -2.9, -0.2), (-2.0, -2.5, -0.25)), "lback": ("duel", 30, (-2.0, -3.2, 0.1), (-2.4, -3.6, 0.2)),
+           "lrelief": ("face", 50, (0.5, 1.6, 0.05), (0.3, 0.95, 0.02))}
+    tn, lens, a, b = tab.get(x_, tab["lsit"])
+    if tn not in T: tn = "man"
+    if alt: a, b = b, tuple(v * 1.12 for v in b)
+    cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
+    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.0 if x_ in ("lwatch", "lturn", "lrelief") else 4.0
+    for f, v in ((f0, a), (f1, b)):
+        cam.location = v; cam.keyframe_insert("location", frame=f)
+    if x_ in ("lcharge", "ldodge", "lmiss", "lstand"):
+        for idx in range(3): _noise_on(cam, "location", idx, 0.035, 2.0, f0, f1, idx * 7.0 + i)
     return cam
 
 # ---------------- TOUCH HOOK: actor standing at an old wooden fence, slides his hand, gets stabbed, pulls back ----------------
@@ -5234,7 +5552,9 @@ def _mask_covered_skin(body, clothes):
         ev.to_mesh_clear()
     evb = body.evaluated_get(dg); mb = evb.to_mesh(); Mw = evb.matrix_world
     covered = []
+    keep_g = {g.index for g in body.vertex_groups if re.search(r"head|neck|jaw|eye|lip|tongue|teeth|nose|ear|cheek|brow|hand|finger|thumb|index|middle|ring|pinky", g.name.lower())}
     for v in mb.vertices:
+        if any(g.group in keep_g and g.weight > 0.25 for g in body.data.vertices[v.index].groups if v.index < len(body.data.vertices)): continue   # never hide face / hands
         p = Mw @ v.co
         for t in trees:
             loc, nrm, idx, d = t.find_nearest(p, 0.035)
@@ -5670,7 +5990,7 @@ def build_scene(plan):
     s = bpy.context.scene; s.timeline_markers.clear(); cuts = []; cams = []; punch = []; events = []; xr = []
     for i, sh in enumerate(shots):
         f0, f1, fx = sf[i]
-        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake")):
+        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake", "lion_attack")):
             cam = hook_camera(i, fx, f0, f1); cams.append(cam)
             m = s.timeline_markers.new("%02d_hook" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
             for x in fx:

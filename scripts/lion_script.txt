@@ -1,0 +1,19 @@
+TOPIC: A lion attacks a man at the edge of a valley
+TEMPLATE: how_it_works
+ENV: valley
+HOOK: lion_attack
+ACTOR: mpfb man shoes | 1.76
+TITLE: He Had One Second to Escape a Lion
+# Story short. Safety facts (NPS / wildlife agencies): never run from a big cat; stand tall, look big, shout, back away slowly.
+
+He came all the way up here for the perfect view. {fx:lsit}
+But he is not alone. {fx:lwatch}
+A lion creeps closer, one silent step at a time. {fx:lstalk}
+A twig snaps, and he turns around. {fx:lturn}
+The lion charges. {fx:lcharge}
+It leaps. {fx:lleap}
+He throws himself to the side at the very last second. {fx:ldodge}
+The lion lands right at the edge of the cliff. {fx:lmiss}
+He stands up tall, makes himself big, and shouts. {fx:lstand}
+The lion backs away, and disappears into the grass. {fx:lback}
+He finally lets out the breath he was holding. {fx:lrelief}
