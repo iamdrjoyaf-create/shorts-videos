@@ -5,7 +5,7 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 ## Install (kisi bhi laptop pe)
 
 1. **Blender 5.3** install karo (kam se kam 4.2).
-2. Is repo se `release/shorts_studio-2.21.0.zip` download karo. Zip ko unzip **mat** karna.
+2. Is repo se `release/shorts_studio-2.22.0.zip` download karo. Zip ko unzip **mat** karna.
 3. Blender me **Edit > Preferences > Get Extensions** kholo. Upar right ke chhote arrow (⌄) pe click karke **Install from Disk** chuno, phir zip select karo.
 4. Insaan wale characters ke liye **Get Extensions** me "MPFB" search karke **Install** karo (free hai).
 5. **Edit > Preferences > Add-ons > Shorts Studio** kholo:
@@ -23,6 +23,18 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 4. **Voiceover text (time ke saath)** button dabao. Har line ka time milega, usi hisaab se apni awaaz record karo.
 5. Render ke liye **SS_EDIT** scene chuno, phir **Render > Render Animation** dabao (1080x1920, 30 fps, captions + sound).
 
+
+
+## Sirf title do (TOPIC SE POORI VIDEO)
+
+1. App khud dekhta hai ki title **asli topic** hai (facts) ya **kahani**.
+2. **Research:** Wikipedia se, aur Gemini key ho to Google Search se bhi. Sources `Research` me milte hain.
+3. **Script:** asli topic me sirf research ke facts, kahani me realistic details ke saath. Fit ho to ready kit (sher, earthquake, wheelie...) chunta hai.
+4. **Shot-list:** har shot, har second ka movie script: camera, action, chehra, haath, roshni, awaaz.
+5. **Animation:** Blender me banta hai. Shot-list ke chehre aur camera scene pe lagte hain, phir har frame check hota hai.
+6. **Voiceover:** timing ke saath text `Voiceover` me milta hai.
+
+Iske liye ek free AI chahiye: Gemini API key (Preferences > Shorts Studio), ya laptop pe Ollama.
 
 ## Kuch pasand nahi? Badlo (Shorts tab me sabse upar)
 

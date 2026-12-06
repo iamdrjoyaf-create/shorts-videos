@@ -4,7 +4,7 @@
 # -> cinematic 9:16 scene from tested building blocks -> AI custom code with auto-fix.
 # Never renders. You render yourself (Ctrl+F12).
 
-import bpy, os, json, re, math, random, threading, traceback, time, wave, zipfile, io, webbrowser, glob
+import bpy, os, json, re, math, random, threading, traceback, time, wave, zipfile, io, webbrowser, glob, hashlib
 import urllib.request, urllib.parse, urllib.error
 from bpy.props import (StringProperty, EnumProperty, IntProperty, FloatProperty,
                        BoolProperty, CollectionProperty, PointerProperty)
@@ -6149,6 +6149,8 @@ def build_scene(plan):
     if HOOK.get("bk"):
         try: hook_blanket_refit()
         except Exception as e: print("blanket refit failed", e)
+    try: n_sp = apply_screenplay(s, plan); print("shot-list applied:", n_sp)
+    except Exception as e: print("shot-list failed", e); traceback.print_exc()
     s.frame_set(1)
     bpy.ops.wm.save_mainfile()
     for w in bpy.context.window_manager.windows: w.scene = s
@@ -6309,8 +6311,9 @@ class SS_OT_topic_auto(bpy.types.Operator):
             self.report({"WARNING"}, "Sketchfab token nahi hai - hero model sirf Poly Haven se milega")
         holder = {}
         def work():
-            research, sources = research_topic(topic)
-            sysmsg, user = script_prompt(topic, research)
+            info = classify_topic(topic, cfg)
+            research, sources = research_deep(topic, info, cfg)
+            sysmsg, user = script_prompt(topic, research) if info["kind"] == "real" else story_prompt(topic, research, info["kit"])
             last_err, text = None, ""
             for attempt in range(3):
                 msg = user if not last_err else (user + "\n\nYour previous answer was rejected: %s\nPrevious answer:\n%s\nFix it." % (last_err, text))
@@ -6325,11 +6328,16 @@ class SS_OT_topic_auto(bpy.types.Operator):
                     last_err = str(e)
             if last_err: raise RuntimeError("AI ki script 3 baar galat aayi: " + last_err)
             src = "\n".join("# SOURCE: " + s for s in sources)
-            return text + "\n" + src + "\n", research, sources
+            plan_ = validate_script(text, holder["p"])
+            sp = make_screenplay(plan_, research, cfg)                  # director: every shot, every second
+            return text + "\n" + src + "\n", research, sources, sp, info
         holder["p"] = type("P", (), {"topic": p.topic, "template": p.template, "hero_search": p.hero_search, "hero_size": p.hero_size})
         def done(res):
-            text, research, sources = res
-            text_block("SS_RESEARCH", "TOPIC: %s\n\nSOURCES:\n%s\n\n%s" % (topic, "\n".join(sources), research))
+            if len(res) == 3: res = tuple(res) + (None, None)
+            text, research, sources, sp, info = res
+            text_block("SS_RESEARCH", "TOPIC: %s\nTYPE: %s\n\nSOURCES:\n%s\n\n%s" % (
+                topic, ("asli topic (facts)" if (info or {}).get("kind") == "real" else "kahani (realistic details ke saath)") if info else "-",
+                "\n".join(sources), research))
             if text is None:
                 facts = "\n".join("# " + ln[:160] for ln in research.splitlines() if ln.strip())[:4000]
                 text_block("SS_SCRIPT", "TOPIC: %s\nTEMPLATE: %s\nHERO: realistic ??? | 1.0\n\n# AI nahi mila (Ollama band / Gemini key nahi).\n"
@@ -6337,10 +6345,13 @@ class SS_OT_topic_auto(bpy.types.Operator):
                            % (topic, p.template, facts))
                 set_status("AI nahi mila: research ho gayi, SS_SCRIPT mein facts rakh diye. Lines likh ke SAB KHUD BANAO dabao.")
                 return
-            try: run_ui(start_auto, text)
+            try:
+                text_block("SS_SCRIPT", text)
+                if sp: store_screenplay(sp[0], sp[1])
+                run_ui(start_auto, text)
             except Exception as e:
                 traceback.print_exc(); set_status("Error: %s" % e)
-        run_async("Research + script likh raha hai (AI)", work, done)
+        run_async("Research + script + shot-list likh raha hai (AI)", work, done)
         return {"FINISHED"}
 
 class SS_OT_auto(bpy.types.Operator):
@@ -6662,6 +6673,314 @@ def draw_shot_editor(L, p):
     col.label(text="Galti ho to Ctrl+Z", icon="INFO")
     col.label(text="Kahani badalni ho to script badal ke dobara banao")
 
+# ---------------- DIRECTOR: title -> asli ya kahani? -> research -> script -> har second ki shot-list -> build pe lagao ----------------
+HOOK_KITS = {
+    "sleep_pain": "a person asleep in bed suddenly feels pain in one body part (add | leg/arm/chest/head)",
+    "touch_pain": "a person touches something and feels a sudden sharp pain",
+    "transfusion": "a patient in a hospital bed gets a blood transfusion through an IV",
+    "wheelie": "a person on a bicycle lifts the front wheel and rides a wheelie",
+    "hair_lift": "how much weight human hair can hold, a person lifted by their hair",
+    "quake": "how earthquakes happen: plates, fault, waves, a street shaking",
+    "lion_attack": "a lion stalks a man sitting at a valley edge, charges, he dives aside, relief",
+}
+STORY_HINT = re.compile(r"\b(a|the|an)\s+(man|woman|boy|girl|kid|child|person|guy|lion|tiger|dog|cat|shark|bear|snake)\b.*\b("
+                        r"attack|attacks|saves?|runs?|falls?|jumps?|chases?|fights?|escapes?|sits?|walks?|finds?|meets?|dodges?|bites?)",
+                        re.I)
+
+def classify_topic(topic, cfg=None):
+    """'real' = a fact question to research; 'story' = a little scene to invent (still researched for realistic details)."""
+    out = {"kind": "real", "queries": [], "kit": ""}
+    t = topic.strip()
+    if STORY_HINT.search(t) and "?" not in t and not re.match(r"^(how|what|why|does|do|can|is|are|when|which|where)\b", t, re.I):
+        out["kind"] = "story"
+    try:
+        sysmsg = ("Classify a YouTube Shorts title. kind=real when it asks a factual / science / history question to be "
+                  "explained with true facts; kind=story when it describes a little scene with characters to be acted out. "
+                  "queries = 3-5 short English Wikipedia search phrases for the REAL facts the video needs (for a story: the real "
+                  "behaviour of the animals, people, places, physics in it). kit = the ONE ready animation kit that clearly fits, "
+                  "else \"\". Kits: " + json.dumps(HOOK_KITS) + '. Return ONLY JSON {"kind":"real|story","queries":[],"kit":""}')
+        j = extract_json(ai_chat(sysmsg, "TITLE: " + t, want_json=True, cfg=cfg)) or {}
+        if j.get("kind") in ("real", "story"): out["kind"] = j["kind"]
+        out["queries"] = [str(q)[:80] for q in (j.get("queries") or []) if str(q).strip()][:5]
+        out["kit"] = j.get("kit") if j.get("kit") in HOOK_KITS else ""
+    except Exception as e:
+        print("classify (AI) failed, using rules:", e)
+    if not out["queries"]:
+        out["queries"] = rule_queries(t, out["kind"])
+    return out
+
+PREDATORS = {"lion", "tiger", "shark", "bear", "wolf", "crocodile", "alligator", "leopard", "cheetah", "jaguar", "hyena", "snake",
+             "python", "cobra", "eagle", "orca", "hippo", "elephant", "rhino", "buffalo", "gorilla", "octopus", "spider", "scorpion"}
+PLACES = {"valley", "cliff", "ocean", "sea", "forest", "jungle", "desert", "mountain", "river", "cave", "volcano", "savanna",
+          "beach", "lake", "glacier", "canyon", "swamp", "island", "space", "moon"}
+Q_STOP = {"what", "happens", "happen", "does", "with", "your", "this", "that", "into", "when", "how", "why", "from", "the", "you",
+          "and", "would", "could", "there", "their", "have", "about", "they", "them", "were", "will", "work", "works", "make",
+          "much", "many", "really", "like", "near", "very", "some", "after", "before", "while", "then", "just", "him", "her",
+          "his", "man", "woman", "person", "guy", "sitting", "watches", "watching", "attacks", "attack", "dodges", "survives", "saves"}
+
+def rule_queries(t, kind):
+    """No AI: Wikipedia search words from the title (main nouns first, plus the real behaviour of animals in a story)."""
+    def sing(w):
+        if w.endswith("ies") and len(w) > 5: return w[:-3] + "y"
+        if w.endswith("es") and len(w) >= 5 and w[-3] in "sxz": return w[:-2]
+        return w[:-1] if w.endswith("s") and not w.endswith("ss") and len(w) > 4 else w
+    words = [sing(w) for w in re.findall(r"[a-z]+", t.lower()) if len(w) > 2]
+    keys = [w for w in dict.fromkeys(words) if w not in Q_STOP and w not in ("can", "are", "for", "get", "did", "its", "our", "was")]
+    q = []
+    for w in keys:
+        if w in PREDATORS: q += [w, w + " hunting behavior"]
+    for w in keys:
+        if w in PLACES: q.append(w)
+    if kind == "real":
+        q = [" ".join(keys[:4])] + keys[:3] + q
+    return [x for x in dict.fromkeys(q) if x.strip()][:5] or [t]
+
+def gemini_web_research(topic, queries, cfg):
+    """Google Search through Gemini (free key): detailed facts + real web sources. Returns (text, sources) or None."""
+    if cfg.get("provider") != "GEMINI" or not cfg.get("gemini_key", "").strip(): return None
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
+           % (cfg["gemini_model"], urllib.parse.quote(cfg["gemini_key"])))
+    ask = ("Research this for a 30-second educational YouTube Short: %s\nAlso look up: %s\n"
+           "Give 12-20 short, precise, checkable facts (numbers with units, how it looks, how it moves, what happens step by step, "
+           "common myths and the truth). Only facts you found in the search results. Plain lines, no markdown."
+           % (topic, "; ".join(queries)))
+    body = {"contents": [{"role": "user", "parts": [{"text": ask}]}], "tools": [{"google_search": {}}],
+            "generationConfig": {"temperature": 0.2}}
+    try:
+        r = http_json(url, body, timeout=240)
+        cand = r["candidates"][0]
+        text = "".join(p.get("text", "") for p in cand["content"]["parts"]).strip()
+        src = []
+        for ch in (cand.get("groundingMetadata") or {}).get("groundingChunks", []):
+            w = ch.get("web") or {}
+            if w.get("uri"): src.append("%s  (%s)" % (w["uri"], w.get("title", "")))
+        return (text, src) if len(text) > 200 else None
+    except Exception as e:
+        print("web research failed, Wikipedia only:", e); return None
+
+def research_deep(topic, info, cfg):
+    """Wikipedia (always free) + Google Search via Gemini when a key is set. A story never fails for lack of research."""
+    texts, sources = [], []
+    for q in [q for q in info["queries"] if q.lower() != topic.lower()] + [topic]:
+        try:
+            tx, src = research_topic(q, max_chars=3500)
+            new = [s for s in src if s not in sources]
+            if new: texts.append(tx); sources += new
+        except Exception as e:
+            print("wiki research '%s':" % q, e)
+        if sum(len(x) for x in texts) > 9000: break
+    web = gemini_web_research(topic, info["queries"], cfg)
+    if web:
+        texts.insert(0, "[Google search facts]\n" + web[0]); sources = web[1] + sources
+    text = "\n\n".join(texts)[:12000]
+    if not text.strip() and info["kind"] == "real":
+        raise RuntimeError("Is topic par internet pe kuch pakka nahi mila - title thoda saaf likho")
+    return text, sources
+
+STORY_SYSTEM = """You write a short STORY Short in the exact style of Zack D Films, in a strict text format for a Blender add-on.
+STYLE: 25-35 seconds, 70-100 words, 10-14 short lines, narrated in third person, present tense.
+Line 1 is the hook: the danger or the strange moment, right away. Build tension line by line, one clear action per line,
+the climax, then a short relief / punchline ending. Simple words. Every line must be something we can SHOW.
+REALISM: animals, people and physics behave exactly as in RESEARCH (how they move, hunt, react). No fantasy.
+KIT: KITLINE
+FORMAT (nothing else, no markdown, no explanations):
+TOPIC: <the title>
+TEMPLATE: <one of: TEMPLATES>
+ENV: <one of: ENVS>
+HOOKLINES
+HERO: <search words for ONE free realistic 3D model> | <its real length in meters>
+PROP: <optional second model> | <meters>          (0-2 PROP lines)
+<blank line>
+<script lines, one sentence per line, each may end with tags>
+TAGS: {fx:a,b} with a,b from: FXLIST  ;  {cam:x} with x from: CAMS"""
+
+def story_prompt(topic, research, kit):
+    if kit:
+        kl = ("this story uses the ready animation kit '%s' (%s). Keep the story to exactly what that kit shows." % (kit, HOOK_KITS[kit]))
+        hl = "HOOK: %s\nACTOR: mpfb man shoes | 1.78" % kit
+    else:
+        kl = "no ready kit fits, so tell it with ONE hero model and camera moves; do not need humans acting."
+        hl = ""
+    sysmsg = (STORY_SYSTEM.replace("KITLINE", kl).replace("HOOKLINES", hl).replace("TEMPLATES", ", ".join(TEMPLATES))
+              .replace("ENVS", ", ".join(ENVS)).replace("FXLIST", " ".join(FX_LIST)).replace("CAMS", " ".join(CAM_PRESETS)))
+    user = "TITLE: %s\n\nRESEARCH (real-world details to keep it believable):\n%s\n\nWrite the script now." % (topic, research or "(none)")
+    return sysmsg, user
+
+# ---- the shot-list: every shot like a movie script, second by second ----
+SP_FACES = list(ED_FACES)
+SP_FRAMING = ["extreme_close", "close", "medium", "wide"]
+SP_ANGLE = ["eye", "low", "high", "top"]
+SP_MOVE = ["push_in", "pull_out", "orbit", "track", "handheld", "static", "whip"]
+CAM_TO_FRAME = {"macro_push": ("extreme_close", "eye", "push_in"), "macro_orbit": ("extreme_close", "eye", "orbit"),
+                "side_track": ("medium", "eye", "track"), "low_track": ("medium", "low", "track"),
+                "focus_pull": ("close", "eye", "static"), "pull_back": ("wide", "high", "pull_out"),
+                "top_down": ("wide", "top", "static"), "whip_in": ("close", "eye", "whip"), "hook": ("close", "eye", "handheld")}
+MOOD_WORDS = [("dard", r"\b(pain|hurts?|ouch|agony|cramp|aches?|burns?)\b"),
+              ("darr", r"\b(scared|fear|afraid|alone|creeps?|snaps?|danger|panic|terrif|stalk|watching|hunts?)\b"),
+              ("hairani", r"\b(suddenly|shock|surpris|realizes?|what\b|wow|turns around)\b"),
+              ("rahat", r"\b(relief|safe|breath|survives?|alive|calm|finally)\b"),
+              ("khushi", r"\b(happy|smile|laughs?|enjoy|perfect|beautiful|loves?)\b"),
+              ("gussa", r"\b(angry|furious|rage)\b")]
+FX_SOUND = {"xray": "deep whoosh into the body", "sparks": "electric crackle", "smoke": "hiss", "mist": "soft spray", "drops": "drips",
+            "flash": "camera-flash pop", "shake": "low rumble", "glow": "warm hum", "slither": "scales on ground", "punch": "snap-zoom whoosh",
+            "lightning": "thunder crack", "rain": "rain", "pain": "sharp sting + gasp", "sleep": "slow breathing", "grab": "cloth rustle"}
+
+SCREENPLAY_SYSTEM = """You are the director and storyboard artist of a Zack D Films style vertical 3D Short.
+For EVERY shot write a precise movie-script description so an animator knows exactly what each second looks like.
+Zack rules: camera almost always moving, something happens every second, faces show strong clear emotion,
+close-ups for feelings, wide only to show scale or danger, low angles for threat, slow motion on the key moment.
+Return ONLY JSON {"shots":[...]} with exactly N items, in order, each:
+{"framing": one of FRAMING, "angle": one of ANGLES, "move": one of MOVES, "lens_mm": 18-135, "blur": true/false,
+ "subject": "what is in frame", "beats": [{"t": seconds from the start of the shot, "what": "exact action at that moment"}],
+ "face": one of FACES (the human's expression, "normal" if no human), "hands": "what the hands do",
+ "light": "light and colour mood", "sound": ["sound effects"], "feel": "what the viewer must feel"}
+Beats: 2-4 per shot, covering the whole shot length."""
+
+def rule_screenplay(plan):
+    out = []
+    for sh in plan["shots"]:
+        txt = sh.get("narration", ""); low = txt.lower(); d = max(0.5, sh["end"] - sh["start"])
+        fr, an, mv = CAM_TO_FRAME.get(sh.get("camera"), ("medium", "eye", "push_in"))
+        face = next((m for m, rx in MOOD_WORDS if re.search(rx, low)), "normal")
+        if any(x in sh.get("fx", []) for x in ("pain", "ouch")): face = "dard"
+        out.append({"framing": fr, "angle": an, "move": mv, "lens_mm": 85 if fr == "extreme_close" else 50 if fr == "close" else 35,
+                    "blur": fr in ("extreme_close", "close"), "subject": sh.get("subject") or "hero",
+                    "beats": [{"t": 0.0, "what": txt}, {"t": round(d * 0.6, 1), "what": "reaction / result of: " + txt[:60]}],
+                    "face": face, "hands": "natural, following the action", "light": "",
+                    "sound": [FX_SOUND[f] for f in sh.get("fx", []) if f in FX_SOUND] or ["ambience"], "feel": ""})
+    return out
+
+def _sp_clean(sp, plan):
+    base = rule_screenplay(plan)
+    if not isinstance(sp, list): return base
+    out = []
+    for i, b in enumerate(base):
+        a = sp[i] if i < len(sp) and isinstance(sp[i], dict) else {}
+        c = dict(b)
+        for k in ("subject", "hands", "light", "feel"):
+            if isinstance(a.get(k), str) and a[k].strip(): c[k] = a[k].strip()[:200]
+        if a.get("framing") in SP_FRAMING: c["framing"] = a["framing"]
+        if a.get("angle") in SP_ANGLE: c["angle"] = a["angle"]
+        if a.get("move") in SP_MOVE: c["move"] = a["move"]
+        if a.get("face") in SP_FACES: c["face"] = a["face"]
+        if isinstance(a.get("blur"), bool): c["blur"] = a["blur"]
+        try: c["lens_mm"] = max(14, min(200, int(a.get("lens_mm", c["lens_mm"]))))
+        except Exception: pass
+        if isinstance(a.get("beats"), list) and a["beats"]:
+            c["beats"] = [{"t": round(float(x.get("t", 0)), 1), "what": str(x.get("what", ""))[:160]} for x in a["beats"][:5] if isinstance(x, dict)] or c["beats"]
+        if isinstance(a.get("sound"), list) and a["sound"]: c["sound"] = [str(x)[:50] for x in a["sound"][:5]]
+        out.append(c)
+    return out
+
+def make_screenplay(plan, research="", cfg=None):
+    """AI director when an AI is set, otherwise rules from the script words. Always returns one entry per shot."""
+    shots = plan["shots"]
+    try:
+        sysmsg = (SCREENPLAY_SYSTEM.replace("FRAMING", str(SP_FRAMING)).replace("ANGLES", str(SP_ANGLE))
+                  .replace("MOVES", str(SP_MOVE)).replace("FACES", str(SP_FACES)).replace("exactly N", "exactly %d" % len(shots)))
+        lst = "\n".join("%d) %.1fs-%.1fs (%.1fs) [%s] %s" % (i + 1, sh["start"], sh["end"], sh["end"] - sh["start"],
+                        ",".join(sh.get("fx", [])), sh.get("narration", "")) for i, sh in enumerate(shots))
+        user = ("TOPIC: %s\nSETTING: %s\nHUMAN ON SCREEN: %s\n\nSHOTS (voiceover line of each):\n%s\n\nFACTS:\n%s"
+                % (plan.get("titles", [""])[0], plan.get("environment", ""), "yes" if plan.get("hook") else "no", lst, (research or "")[:4000]))
+        j = extract_json(ai_chat(sysmsg, user, want_json=True, cfg=cfg)) or {}
+        return _sp_clean(j.get("shots"), plan), "AI"
+    except Exception as e:
+        print("screenplay AI failed, using rules:", e)
+        return rule_screenplay(plan), "rules"
+
+def _script_md5():
+    t = D.texts.get("SS_SCRIPT")
+    return hashlib.md5((t.as_string() if t else "").encode("utf-8")).hexdigest()
+
+def store_screenplay(sp, how):
+    text_block("SS_SHOTLIST_DATA", json.dumps({"script_md5": _script_md5(), "how": how, "shots": sp}, indent=1))
+
+def load_screenplay(plan):
+    t = D.texts.get("SS_SHOTLIST_DATA")
+    if t:
+        try:
+            j = json.loads(t.as_string())
+            if j.get("script_md5") == _script_md5(): return _sp_clean(j.get("shots"), plan), j.get("how", "AI")
+        except Exception as e: print("shot-list data:", e)
+    return rule_screenplay(plan), "rules"
+
+def write_shotlist_text(s, plan, sp, how, applied):
+    fps = s.render.fps or 30; shots = _ed_shots(s); lines = _ed_lines()
+    out = ["SHOT-LIST (movie script) - %s" % (plan.get("titles", [""])[0]),
+           "Har shot, har second: camera, kya ho raha hai, chehra, haath, roshni, awaaz. (%s se bana)" % ("AI director" if how == "AI" else "rules"),
+           "* = ye cheez Blender scene pe khud lag gayi. Baaki likha hua guide hai.", ""]
+    for k, (i, f0, f1, cam, nm) in enumerate(shots):
+        d = sp[min(k, len(sp) - 1)] if sp else {}
+        t0, t1 = (f0 - 1) / fps, f1 / fps
+        a = applied.get(k, set())
+        out += ["SHOT %02d   %.1fs - %.1fs   (%.1fs)   camera: %s" % (k + 1, t0, t1, t1 - t0, cam.name),
+                "  VO      : %s" % (lines.get(k + 1) or (plan["shots"][k]["narration"] if k < len(plan["shots"]) else "")),
+                "  CAMERA  : %s%s, %s angle%s, %s, %dmm, background blur %s%s" % (
+                    d.get("framing", ""), "*" if "framing" in a else "", d.get("angle", ""), "*" if "angle" in a else "",
+                    d.get("move", ""), d.get("lens_mm", 35), "on" if d.get("blur") else "off", "*" if "blur" in a else ""),
+                "  FRAME   : %s" % d.get("subject", "")]
+        for b in d.get("beats", []):
+            out.append("  %5.1fs  : %s" % (t0 + float(b.get("t", 0)), b.get("what", "")))
+        out += ["  CHEHRA  : %s%s" % (d.get("face", "normal"), "*" if "face" in a else ""),
+                "  HAATH   : %s" % d.get("hands", ""),
+                "  ROSHNI  : %s" % (d.get("light") or "scene ki roshni"),
+                "  AWAAZ   : %s" % ", ".join(d.get("sound", [])),
+                "  FEEL    : %s" % (d.get("feel") or "-"), ""]
+    text_block("SS_SHOTLIST", "\n".join(out))
+
+def _shot_has_face_keys(f0, f1):
+    names = {b + s_ for d_ in ED_FACES.values() for b in d_ for s_ in ("", "Left", "Right")}
+    for arm, body, clothes in _actor_parts():
+        for fc in fcurves(body.data.shape_keys):
+            m_ = re.match(r'key_blocks\["(.+)"\]\.value', fc.data_path)
+            if m_ and m_.group(1) in names and any(f0 <= kp.co.x <= f1 for kp in fc.keyframe_points): return True
+    return False
+
+def apply_screenplay(s, plan):
+    """Put the director's choices on the built scene (before the final checks run): faces where the kit did not act,
+    camera distance / height / blur on normal shots. Ready kits keep their hand-tuned cameras."""
+    sp, how = load_screenplay(plan); applied = {}
+    shots = _ed_shots(s); kit = bool(plan.get("hook")); actors = bool(_actor_parts())
+    for k, f0, f1, cam, nm in shots:
+        d = sp[min(k, len(sp) - 1)] if sp else {}; a = applied.setdefault(k, set())
+        try:
+            if actors and d.get("face", "normal") != "normal" and not _shot_has_face_keys(f0, f1):
+                if _ed_face(s, f0, f1, d["face"]): a.add("face")
+            if not kit and cam.animation_data:
+                if d.get("framing") == "extreme_close": _scale_cam(cam, 0.85); a.add("framing")
+                elif d.get("framing") == "wide": _scale_cam(cam, 1.2); a.add("framing")
+                if d.get("angle") == "low": _raise_cam(cam, -0.25); a.add("angle")
+                elif d.get("angle") == "high": _raise_cam(cam, 0.3); a.add("angle")
+            if not kit and "blur" in d and cam.data.dof.use_dof != bool(d["blur"]):
+                cam.data.dof.use_dof = bool(d["blur"]); a.add("blur")
+        except Exception as e: print("screenplay shot %d:" % (k + 1), e)
+    write_shotlist_text(s, plan, sp, how, applied)
+    return sum(len(v) for v in applied.values())
+
+class SS_OT_screenplay(bpy.types.Operator):
+    bl_idname = "ss.screenplay"; bl_label = "Shot-list banao (har second)"
+    bl_description = "Script se movie jaisi shot-list: har shot ka camera, har second ka action, chehra, haath, roshni, awaaz (AI ho to AI director)"
+    def execute(self, ctx):
+        try: plan = read_script_to_plan()
+        except Exception as e: self.report({"ERROR"}, str(e)); return {"CANCELLED"}
+        cfg = ai_cfg(); research = (D.texts.get("SS_RESEARCH").as_string() if D.texts.get("SS_RESEARCH") else "")
+        def work(): return make_screenplay(plan, research, cfg)
+        def done(res):
+            sp, how = res; store_screenplay(sp, how)
+            s = _ed_main()
+            if _ed_shots(s): write_shotlist_text(s, plan, sp, how, {})
+            else:
+                lines = ["SHOT-LIST (%s) - video banne ke baad asli time ke saath dobara likhi jayegi" % how, ""]
+                for i, (sh, d) in enumerate(zip(plan["shots"], sp)):
+                    lines += ["SHOT %02d  %.1fs-%.1fs  %s" % (i + 1, sh["start"], sh["end"], sh["narration"]),
+                              "  CAMERA: %s, %s angle, %s | CHEHRA: %s" % (d["framing"], d["angle"], d["move"], d["face"])]
+                    lines += ["  %5.1fs: %s" % (sh["start"] + b["t"], b["what"]) for b in d["beats"]]
+                    lines.append("")
+                text_block("SS_SHOTLIST", "\n".join(lines))
+            set_status("Shot-list ready (%s). 'Shot-list' button se kholo." % how)
+        run_async("Shot-list likh raha hai", work, done)
+        return {"FINISHED"}
+
 class SS_Props(bpy.types.PropertyGroup):
     ed_shot: EnumProperty(name="Shot", items=_ed_items, description="Kaunsa shot badalna hai")
     ed_say: StringProperty(name="Kya badalna hai", description="Jaise: camera paas karo, thoda upar, chehra darr wala, shot 4")
@@ -6693,7 +7012,10 @@ class SS_PT_main(bpy.types.Panel):
         tb = L.box(); tb.label(text="1 CLICK: sirf topic do", icon="LIGHT")
         tb.prop(p, "topic", text="")
         r = tb.row(); r.scale_y = 1.8; r.enabled = not p.busy; r.operator("ss.topic_auto", icon="SHADERFX")
-        if bpy.data.texts.get("SS_RESEARCH"): tb.operator("ss.open_text", text="Research + sources dekho").name = "SS_RESEARCH"
+        r = tb.row(align=True)
+        if bpy.data.texts.get("SS_RESEARCH"): r.operator("ss.open_text", text="Research", icon="WORLD").name = "SS_RESEARCH"
+        if bpy.data.texts.get("SS_SHOTLIST"): r.operator("ss.open_text", text="Shot-list", icon="SEQUENCE").name = "SS_SHOTLIST"
+        if bpy.data.texts.get("SS_VOICEOVER"): r.operator("ss.open_text", text="Voiceover", icon="SPEAKER").name = "SS_VOICEOVER"
         box = L.box(); box.label(text="Ya apni script se (bina AI)", icon="PLAY")
         col = box.column(align=True)
         col.prop(p, "template", text="")
@@ -6728,6 +7050,7 @@ class SS_PT_main(bpy.types.Panel):
         if bpy.data.texts.get("SS_CHECK_ALL"): r.operator("ss.open_text", text="", icon="TEXT").name = "SS_CHECK_ALL"
         if bpy.data.texts.get("SS_CHECK"): r.operator("ss.open_text", text="Report").name = "SS_CHECK"
         col.operator("ss.voiceover_text", icon="SPEAKER")                       # timed voiceover text for your own recording
+        col.operator("ss.screenplay", icon="SEQUENCE")
         if bpy.data.texts.get("SS_CREDITS"):
             L.operator("ss.open_text", text="Credits (description mein daalo)", icon="COPYRIGHT").name = "SS_CREDITS"
         # ---- optional AI
@@ -6762,7 +7085,7 @@ class SS_Prefs(bpy.types.AddonPreferences):
 
 CLASSES = (SS_Candidate, SS_Props, SS_Prefs, SS_OT_plan, SS_OT_new_script, SS_OT_read_script, SS_OT_find_assets,
            SS_OT_download_assets, SS_OT_mixamo, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
-           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_open_text, SS_OT_test_ai, SS_PT_edit, SS_PT_main)
+           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_screenplay, SS_OT_open_text, SS_OT_test_ai, SS_PT_edit, SS_PT_main)
 
 @bpy.app.handlers.persistent
 def _ss_lock_output(only_if_ss=True):
