@@ -1,0 +1,21 @@
+TOPIC: What happens if you never pull out a splinter?
+TEMPLATE: how_it_works
+ENV: skin_section
+HOOK: touch_pain | finger
+ACTOR: mpfb man | 1.78
+HERO: splinter | 1.0
+TITLE: What Happens If You Never Pull Out a Splinter
+# Facts: small splinters can be pushed out by the body (inflammation, pus, skin growth); deep ones may need a doctor (Cleveland Clinic, Mayo Clinic)
+
+This guy just slid his hand along an old wooden fence. {fx:touch}
+Suddenly, something sharp stabs into his finger. {fx:ouch}
+A tiny sliver of wood is now buried under his skin. {fx:zoomin}
+He tries to pull it out, but the end snaps right off. {fx:tweezers}
+Now his body has to deal with it on its own. {fx:}
+The wood is covered in bacteria, and they start multiplying. {fx:germs}
+White blood cells rush in to fight them. {fx:immune}
+His finger swells up and turns red. {fx:swell}
+Dead cells and bacteria pile up into pus. {fx:pus}
+That pressure slowly pushes the splinter back toward the surface. {fx:push}
+Until one day, it slides right out on its own. {fx:popout}
+And the skin heals like nothing ever happened. {fx:heal}

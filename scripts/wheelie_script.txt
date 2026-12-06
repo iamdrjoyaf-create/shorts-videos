@@ -1,0 +1,20 @@
+TOPIC: How to do a wheelie
+TEMPLATE: how_it_works
+ENV: forest_floor
+HOOK: wheelie
+ACTOR: mpfb indian man rider | 1.76
+TITLE: How to Do a Wheelie
+# Bicycle wheelie basics: low gear, crouch, pedal stroke + pull, find the balance point, cover the rear brake.
+
+This is how you ride on one wheel. {fx:wheelie}
+First, ride slowly in an easy gear. {fx:ride}
+Bend your arms and lean over the handlebars. {fx:crouch}
+Now push the pedal hard and pull back. {fx:pull}
+The front wheel lifts off the ground. {fx:lift}
+Lean back until your weight is over the back wheel. {fx:balance}
+This is the balance point. {fx:xbalance}
+Keep pedaling gently to stay there. {fx:hold}
+Lean too far back, and you flip over. {fx:danger}
+So always keep a finger on the back brake. {fx:brake}
+A tiny squeeze brings the front wheel down. {fx:land}
+Wear a helmet and practice on grass. {fx:wheelie} {cam:pull_back}

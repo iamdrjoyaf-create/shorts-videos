@@ -1,0 +1,18 @@
+TOPIC: What happens if lightning strikes your car?
+TEMPLATE: what_happens_if
+ENV: city_night
+HERO: realistic sedan car | 4.7
+# Facts: US National Weather Service (weather.gov/safety/lightning-cars)
+
+This is what happens when lightning hits your car while you're driving. {fx:lightning,shake,rain,drive}
+Most people think the rubber tires save you. {cam:low_track}
+That's a myth. {fx:punch}
+The bolt usually hits the antenna or the roof first. {fx:lightning,sparks}
+Then the current races across the outer metal shell, {fx:xray,glow}
+around you, not through you. {fx:xray}
+The metal body acts like a cage. {cam:macro_orbit}
+It jumps through the tires into the ground, {fx:sparks,smoke}
+and can even blow one out. {fx:flash,shake,stop}
+The antenna can melt in a shower of sparks. {fx:sparks}
+Electronics fry, and the rear glass can crack. {fx:glow}
+But the people inside? Usually fine. {cam:pull_back}

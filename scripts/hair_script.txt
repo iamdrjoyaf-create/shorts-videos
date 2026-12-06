@@ -1,0 +1,21 @@
+TOPIC: How much weight can your hair lift?
+TEMPLATE: how_it_works
+ENV: dark_studio
+HOOK: hair_lift
+ACTOR: mpfb indian woman ponytail shoes | 1.65
+TITLE: How Much Weight Can Your Hair Lift
+# Facts: one healthy hair ~80-100 g (J. Cosmet. Sci.; Sci. American), 100,000-150,000 hairs per head,
+# full head theoretically ~12 tonnes (Imperial College), roots pull out before hair snaps (Science News Explores).
+
+She is about to lift this heavy crate using only her hair. {fx:hairlift}
+And it actually works. {fx:hairrise}
+One single hair can hold about 100 grams. {fx:onehair}
+That's like hanging a chocolate bar from it. {fx:onehair2}
+Inside, it's made of keratin, twisted together like a tiny rope. {fx:keratin}
+Tie 100 hairs together, and they can hold about 10 kilograms. {fx:hundred}
+And your head has more than 100,000 hairs. {fx:wholehead}
+Together, they could hold around 12 tonnes, as heavy as two elephants. {fx:wholehead2}
+But your scalp gives up long before your hair does. {fx:root}
+The roots get ripped out of the skin first. {fx:root2}
+That's why hair hangers tie all their hair together, so every strand shares the weight. {fx:hairshare}
+Please don't try this at home. {fx:hairend}

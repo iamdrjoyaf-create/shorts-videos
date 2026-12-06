@@ -1,0 +1,23 @@
+TOPIC: What happens if you get the wrong blood type?
+TEMPLATE: how_it_works
+ENV: blood_vessel
+HOOK: transfusion | chest
+ACTOR: mpfb man | 1.78
+HERO: red blood cell | 1.0
+TITLE: What Happens If You Get the Wrong Blood Type
+# Facts: ABO-incompatible transfusion -> acute hemolytic transfusion reaction: recipient anti-A/anti-B antibodies bind donor RBC antigens,
+# agglutination + complement lysis, free hemoglobin -> kidney injury, fever/chills/back-chest pain, hypotension/shock (NHLBI, Mayo Clinic, StatPearls)
+
+He's getting blood. {fx:sleep}
+Then his body starts shaking with a burning fever. {fx:pain}
+He grabs his chest. {fx:grab}
+He was given the wrong blood type. {fx:zoomin}
+Type A blood is now pouring into a type B body. {fx:transfuse}
+Every one of these new cells carries a tag his body has never seen. {fx:}
+His blood is already full of antibodies built to attack that tag. {fx:antibodies}
+They latch onto the new cells and glue them into clumps. {fx:clump}
+These clumps can block tiny blood vessels. {fx:}
+Then his immune system punches holes in the cells, and they burst. {fx:burst}
+Their contents flood his blood and slam into his kidneys. {fx:}
+His blood pressure crashes and he can go into shock. {fx:}
+That's why every bag of blood is checked twice before it goes in. {cam:pull_back} {fx:}

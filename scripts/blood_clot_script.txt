@@ -1,0 +1,23 @@
+TOPIC: How does a blood clot form?
+TEMPLATE: how_it_works
+ENV: blood_vessel
+HOOK: sleep_pain | leg
+ACTOR: mpfb man | 1.78
+HERO: red blood cell | 1.0
+TITLE: What Happens Inside You When a Blood Clot Forms
+# Facts: platelet plug + coagulation cascade (fibrinogen -> fibrin); DVT = clot in a deep leg vein, can travel to the lungs (NHLBI)
+
+This man is fast asleep. {fx:sleep}
+Suddenly, a deep throbbing pain wakes him up. {fx:pain}
+He grabs his leg. {fx:grab}
+But the real problem is deep inside his vein. {fx:zoomin}
+Whenever a vessel wall gets damaged, your body rushes to seal it. {fx:cut,shake}
+First, the vessel squeezes tight. {fx:squeeze}
+Then tiny cells called platelets rush to the spot. {fx:platelets}
+They stick to the torn wall and grow spiky arms. {fx:}
+Next, your blood turns a protein called fibrinogen into sticky threads of fibrin. {fx:fibrin}
+The threads weave a net over the damage. {fx:}
+And red blood cells get trapped inside it. {fx:trap}
+That's a blood clot. {fx:}
+But inside his leg, it's now blocking the flow of blood. {fx:}
+And if a piece breaks off, it can travel all the way to his lungs. {cam:pull_back} {fx:breakoff}

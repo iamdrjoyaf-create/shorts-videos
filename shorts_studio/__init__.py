@@ -1,0 +1,5933 @@
+# Shorts Studio v2 - Blender add-on
+# AUTO mode (no AI): your script -> template shots, free assets, FX blocks, Zack-style polish, auto check + fix.
+# Topic -> AI plan (titles, hook, script, shots, assets) -> free asset download
+# -> cinematic 9:16 scene from tested building blocks -> AI custom code with auto-fix.
+# Never renders. You render yourself (Ctrl+F12).
+
+import bpy, os, json, re, math, random, threading, traceback, time, wave, zipfile, io, webbrowser, glob
+import urllib.request, urllib.parse, urllib.error
+from bpy.props import (StringProperty, EnumProperty, IntProperty, FloatProperty,
+                       BoolProperty, CollectionProperty, PointerProperty)
+
+ADDON_ID = __package__ or __name__
+UA = "ShortsStudio-Blender/2.0"
+
+# --------------------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------------------
+
+def prefs():
+    return bpy.context.preferences.addons[ADDON_ID].preferences
+
+def S():
+    sc = bpy.context.scene
+    if sc.name == "SS_EDIT":                 # the edit scene is only for the final render; settings live in the 3D scene
+        st = next((x.strips if hasattr(x, "strips") else x.sequences for x in [sc.sequence_editor] if x), [])
+        main = next((getattr(t, "scene", None) for t in st if getattr(t, "scene", None)), None)
+        if main is not None: return main.ss
+    return sc.ss
+
+def text_block(name, content=None):
+    t = bpy.data.texts.get(name) or bpy.data.texts.new(name)
+    if content is not None:
+        t.clear(); t.write(content)
+    return t
+
+def slug(s):
+    s = s or "Short"
+    if re.search(r"[^A-Za-z0-9]", s): s = s.title()
+    s = re.sub(r"[^A-Za-z0-9]+", "", s)
+    return s[:60] or "Short"
+
+def project_dir():
+    p = S()
+    root = os.path.expanduser(prefs().project_root)
+    d = os.path.join(root, slug(p.project_name or p.topic))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def http(url, data=None, headers=None, timeout=180):
+    h = {"User-Agent": UA}
+    if headers: h.update(headers)
+    if isinstance(data, (dict, list)):
+        data = json.dumps(data).encode("utf-8"); h.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def http_json(url, data=None, headers=None, timeout=180):
+    return json.loads(http(url, data, headers, timeout).decode("utf-8"))
+
+def download(url, path, headers=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    raw = http(url, headers=headers, timeout=600)
+    with open(path, "wb") as f: f.write(raw)
+    return path
+
+def extract_json(txt):
+    txt = (txt or "").strip()
+    txt = re.sub(r"^```(?:json)?", "", txt).strip(); txt = re.sub(r"```$", "", txt).strip()
+    try:
+        return json.loads(txt)
+    except Exception:
+        a, b = txt.find("{"), txt.rfind("}")
+        if a >= 0 and b > a:
+            return json.loads(txt[a:b + 1])
+        raise
+
+def extract_code(txt):
+    m = re.search(r"```(?:python)?\s*(.*?)```", txt or "", re.S)
+    return (m.group(1) if m else txt or "").strip()
+
+# --------------------------------------------------------------------------------------
+# async runner (network work off the UI thread, results applied on the main thread)
+# --------------------------------------------------------------------------------------
+
+_JOBS = []
+
+def set_status(msg):
+    try:
+        S().status = msg[:240]
+        for w in bpy.context.window_manager.windows:
+            for a in w.screen.areas:
+                if a.type == "VIEW_3D": a.tag_redraw()
+    except Exception:
+        pass
+
+def run_async(label, work, done):
+    box = {"res": None, "err": None, "fin": False}
+    def runner():
+        try: box["res"] = work()
+        except Exception as e: box["err"] = "%s: %s" % (type(e).__name__, e); box["tb"] = traceback.format_exc()
+        box["fin"] = True
+    S().busy = True; set_status(label + " ...")
+    threading.Thread(target=runner, daemon=True).start()
+    def poll():
+        if not box["fin"]: return 0.5
+        try:
+            S().busy = False
+            if box["err"]:
+                set_status("Error: " + box["err"]); print(box.get("tb", ""))
+            else:
+                done(box["res"])
+        except Exception as e:
+            set_status("Error: %s" % e); traceback.print_exc()
+        return None
+    bpy.app.timers.register(poll, first_interval=0.5)
+
+# --------------------------------------------------------------------------------------
+# AI providers (local Ollama or Gemini free tier)
+# --------------------------------------------------------------------------------------
+
+def ai_cfg():
+    pr = prefs()
+    return {"provider": pr.ai_provider, "ollama_url": pr.ollama_url, "ollama_model": pr.ollama_model,
+            "gemini_key": pr.gemini_key, "gemini_model": pr.gemini_model,
+            "sketchfab_token": pr.sketchfab_token, "tex_res": pr.tex_res}
+
+def ai_chat(system, user, want_json=False, cfg=None):
+    pr = type("C", (), cfg or ai_cfg())
+    pr.ai_provider = pr.provider
+    if pr.ai_provider == "OLLAMA":
+        url = pr.ollama_url.rstrip("/") + "/api/chat"
+        body = {"model": pr.ollama_model, "stream": False,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "options": {"temperature": 0.7, "num_ctx": 16384}}
+        if want_json: body["format"] = "json"
+        r = http_json(url, body, timeout=900)
+        return r["message"]["content"]
+    else:
+        if not pr.gemini_key: raise RuntimeError("Preferences mein Gemini API key daalo")
+        url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
+               % (pr.gemini_model, urllib.parse.quote(pr.gemini_key)))
+        body = {"systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": {"temperature": 0.7}}
+        if want_json: body["generationConfig"]["responseMimeType"] = "application/json"
+        r = http_json(url, body, timeout=300)
+        return "".join(p.get("text", "") for p in r["candidates"][0]["content"]["parts"])
+
+# --------------------------------------------------------------------------------------
+# 1) PLAN: titles, hooks, voiceover script, shots, assets, YouTube package
+# --------------------------------------------------------------------------------------
+
+CAM_TYPES = ["macro_push", "macro_orbit", "side_track", "low_track", "focus_pull", "pull_back", "top_down", "whip_in"]
+ENVS = ["forest_floor", "dark_studio", "city_night", "desert", "indoor_room", "underwater", "blood_vessel", "skin_section"]
+
+PLAN_SYSTEM = """You are a YouTube Shorts producer who copies the Zack D Films formula exactly.
+Rules:
+- Vertical 9:16, 25-35 seconds. Retention first: frame 1 must already show something strange, risky or surprising, ideally with a reacting face.
+- Narration starts with "If you..." or "When you..." or "What happens if...". About 2.8 words per second, no pauses longer than 0.4 s.
+- Fast cuts: every shot 1.5-3 seconds. Mix macro close-ups, tracking shots and a cutaway / X-ray / cross-section explanation in the middle.
+- No on-screen text in the animation. Facts must be scientifically correct and not exaggerated.
+- Titles: short, curiosity gap, max 60 characters, no clickbait lies.
+Return ONLY valid JSON."""
+
+PLAN_SCHEMA = """{
+ "project_name": "CamelCaseNameForFolder",
+ "titles": ["5 title options, best first"],
+ "hooks": ["3 alternative first-2-second openings"],
+ "environment": "one of %s",
+ "subjects": [{"name": "snake", "search": "realistic snake", "kind": "model", "size_m": 1.3, "role": "hero"}],
+ "assets": [{"search": "forest ground leaves", "kind": "texture"}, {"search": "forest", "kind": "hdri"}],
+ "shots": [{"start": 0.0, "end": 2.5, "camera": "one of %s", "subject": "snake", "action": "what happens", "narration": "words spoken in this shot", "fx": ["zero or more of xray sparks smoke mist drops flash shake glow slither shed punch"]}],
+ "voiceover": "full narration text, matched to shots",
+ "description": "YouTube description, 2-3 lines",
+ "hashtags": ["#shorts", "..."],
+ "tags": ["..."],
+ "sound": ["sound effect ideas per shot"],
+ "facts_to_verify": ["claims the creator should double-check"]
+}""" % (ENVS, CAM_TYPES)
+
+class SS_OT_plan(bpy.types.Operator):
+    bl_idname = "ss.plan"; bl_label = "1. Script + Title banao"
+    bl_description = "AI se titles, hook, voiceover, shot list, assets aur YouTube package banwao"
+    def execute(self, ctx):
+        p = S()
+        if not p.topic.strip():
+            self.report({"ERROR"}, "Pehle topic likho"); return {"CANCELLED"}
+        topic, dur, lang = p.topic, p.duration, p.language
+        cfg = ai_cfg()
+        def work():
+            user = ("Topic: %s\nDuration: %d seconds\nNarration language: %s\nJSON schema:\n%s"
+                    % (topic, dur, lang, PLAN_SCHEMA))
+            raw = ai_chat(PLAN_SYSTEM, user, want_json=True, cfg=cfg)
+            return extract_json(raw)
+        def done(plan):
+            text_block("SS_PLAN", json.dumps(plan, indent=2, ensure_ascii=False))
+            p.project_name = plan.get("project_name") or slug(topic)
+            titles = plan.get("titles") or []
+            p.title = titles[0] if titles else topic
+            write_package(plan)
+            set_status("Plan ready: %d shots, %d assets. Text editor mein SS_PACKAGE dekho."
+                       % (len(plan.get("shots", [])), len(plan.get("assets", [])) + len(plan.get("subjects", []))))
+        run_async("AI script likh raha hai", work, done)
+        return {"FINISHED"}
+
+def write_package(plan):
+    L = []
+    L.append("TITLE OPTIONS:"); L += ["  %d. %s" % (i + 1, t) for i, t in enumerate(plan.get("titles", []))]
+    L.append("\nHOOK OPTIONS (pehle 2 second):"); L += ["  - " + h for h in plan.get("hooks", [])]
+    L.append("\nVOICEOVER SCRIPT:\n" + plan.get("voiceover", ""))
+    L.append("\nSHOT LIST:")
+    for i, sh in enumerate(plan.get("shots", [])):
+        L.append("  %02d  %4.1f-%4.1fs  [%s]  %s\n        VO: %s" % (i + 1, sh.get("start", 0), sh.get("end", 0),
+                 sh.get("camera", ""), sh.get("action", ""), sh.get("narration", "")))
+    L.append("\nDESCRIPTION:\n" + plan.get("description", ""))
+    L.append("\nHASHTAGS: " + " ".join(plan.get("hashtags", [])))
+    L.append("TAGS: " + ", ".join(plan.get("tags", [])))
+    L.append("\nSOUND IDEAS:"); L += ["  - " + s for s in plan.get("sound", [])]
+    L.append("\nFACTS TO VERIFY:"); L += ["  - " + s for s in plan.get("facts_to_verify", [])]
+    cr = bpy.data.texts.get("SS_CREDITS")
+    if cr and cr.as_string().strip():
+        L.append("\nCREDITS (description mein paste karo):\n" + cr.as_string())
+    txt = "\n".join(L)
+    text_block("SS_PACKAGE", txt)
+    try:
+        with open(os.path.join(project_dir(), "youtube_package.txt"), "w", encoding="utf-8") as f: f.write(txt)
+    except Exception:
+        pass
+
+# --------------------------------------------------------------------------------------
+# 2) ASSETS: Poly Haven (CC0, no login), Sketchfab (token), Mixamo (semi-auto)
+# --------------------------------------------------------------------------------------
+
+_PH_CACHE = {}
+
+def ph_index(kind):
+    t = {"model": "models", "hdri": "hdris", "texture": "textures"}[kind]
+    if t not in _PH_CACHE:
+        _PH_CACHE[t] = http_json("https://api.polyhaven.com/assets?t=" + t)
+    return _PH_CACHE[t]
+
+def score(words, name, extra):
+    hay = (name + " " + " ".join(extra)).lower()
+    return sum(3 if w in name.lower() else (1 if w in hay else 0) for w in words)
+
+def search_polyhaven(query, kind, n=6):
+    stop = {"realistic", "model", "the", "and", "with", "old", "new", "high", "low", "poly", "detailed", "photoreal", "scan"}
+    words = [w for w in re.findall(r"[a-z]+", query.lower()) if len(w) > 2 and w not in stop]
+    out = []
+    for aid, a in ph_index(kind).items():
+        sc = score(words, a.get("name", aid), a.get("tags", []) + a.get("categories", []))
+        if sc > 0:
+            out.append({"source": "polyhaven", "uid": aid, "name": a.get("name", aid), "score": sc,
+                        "faces": int(a.get("polycount", 0) or 0), "license": "CC0",
+                        "author": ", ".join(a.get("authors", {}).keys()),
+                        "thumb": "https://cdn.polyhaven.com/asset_img/thumbs/%s.png?height=256" % aid,
+                        "kind": kind, "url": "https://polyhaven.com/a/" + aid})
+    out.sort(key=lambda x: (-x["score"], x["faces"]))
+    return out[:n]
+
+def search_sketchfab(query, n=6, max_faces=300000):
+    q = urllib.parse.urlencode({"type": "models", "downloadable": "true", "q": query, "count": 24,
+                                "sort_by": "-likeCount", "max_face_count": max_faces})
+    r = http_json("https://api.sketchfab.com/v3/search?" + q)
+    out = []
+    ql = query.lower()
+    stop = {"realistic", "model", "the", "and", "with", "high", "low", "poly", "detailed", "photoreal", "scan", "old", "new"}
+    words = [w for w in re.findall(r"[a-z]+", ql) if len(w) > 2 and w not in stop]
+    junk = ["plant", "pot", "sword", "katana", "logo", "keychain", "toy", "pendant", "ring", "statue", "emoji", "icon", "cartoon",
+            "stylized", "stylised", "toon", "lowpoly", "low poly", "chibi", "anime", "alien", "game ready lowpoly"]
+    ranked = []
+    for m in r.get("results", []):
+        nm = (m.get("name") or "").lower(); tags = [t.get("name", "") for t in (m.get("tags") or [])]
+        sc = score(words, nm, tags) if words else 1
+        if words and not any(w in nm or w in " ".join(tags).lower() for w in words[:1]): continue
+        sc -= sum(4 for j in junk if j in nm and j not in ql)
+        ranked.append((sc, m.get("likeCount", 0), m))
+    ranked.sort(key=lambda x: (-x[0], -x[1]))
+    for sc, _, m in ranked:
+        if sc <= 0: continue
+        lic = (m.get("license") or {}).get("label", "")
+        if "NonCommercial" in lic or "NoDerivs" in lic:   # monetised channel -> skip NC/ND
+            continue
+        th = sorted((m.get("thumbnails") or {}).get("images", []), key=lambda i: abs(i.get("width", 0) - 256))
+        out.append({"source": "sketchfab", "uid": m["uid"], "name": m.get("name", ""), "score": m.get("likeCount", 0),
+                    "faces": m.get("faceCount", 0), "license": lic, "author": (m.get("user") or {}).get("username", ""),
+                    "thumb": th[0]["url"] if th else "", "kind": "model",
+                    "url": "https://sketchfab.com/3d-models/" + m["uid"]})
+        if len(out) >= n: break
+    return out
+
+def fetch_polyhaven(c, folder, cfg):
+    files = http_json("https://api.polyhaven.com/files/" + c["uid"])
+    res = cfg["tex_res"]
+    if c["kind"] == "hdri":
+        f = files["hdri"].get(res) or files["hdri"]["1k"]
+        info = f.get("hdr") or f.get("exr")
+        return {"hdri": download(info["url"], os.path.join(folder, os.path.basename(info["url"])))}
+    if c["kind"] == "texture":
+        maps = {}
+        for key, names in (("diff", ["Diffuse", "diff_png"]), ("nor", ["nor_gl"]), ("rough", ["Rough", "rough"])):
+            for nm in names:
+                if nm in files:
+                    blk = files[nm].get(res) or files[nm].get("1k")
+                    info = blk.get("jpg") or blk.get("png") or blk.get("exr")
+                    maps[key] = download(info["url"], os.path.join(folder, os.path.basename(info["url"]))); break
+        return maps
+    blk = files["blend"].get(res) or files["blend"].get("1k")
+    info = blk["blend"]
+    path = download(info["url"], os.path.join(folder, os.path.basename(info["url"])))
+    for rel, inc in (info.get("include") or {}).items():
+        download(inc["url"], os.path.join(folder, rel))
+    return {"blend": path}
+
+def fetch_sketchfab(c, folder, cfg):
+    tok = cfg["sketchfab_token"].strip()
+    if not tok: raise RuntimeError("Preferences mein Sketchfab API token daalo (sketchfab.com/settings/password)")
+    r = http_json("https://api.sketchfab.com/v3/models/%s/download" % c["uid"], headers={"Authorization": "Token " + tok})
+    fmt = "glb" if "glb" in r else "gltf"
+    raw = http(r[fmt]["url"], timeout=900)
+    d = os.path.join(folder, slug(c["name"]))
+    os.makedirs(d, exist_ok=True)
+    if raw[:2] == b"PK":
+        zipfile.ZipFile(io.BytesIO(raw)).extractall(d)
+    else:
+        with open(os.path.join(d, "model.glb"), "wb") as f: f.write(raw)
+    hits = glob.glob(os.path.join(d, "**", "*.glb"), recursive=True) + glob.glob(os.path.join(d, "**", "*.gltf"), recursive=True)
+    return {"gltf": hits[0] if hits else None}
+
+def add_credit(c):
+    if c["license"] == "CC0": return
+    t = text_block("SS_CREDITS"); cur = t.as_string()
+    line = '"%s" by %s (%s) - %s' % (c["name"], c["author"], c["url"], c["license"])
+    if line not in cur: t.write(("" if cur.endswith("\n") or not cur else "\n") + line + "\n")
+
+class SS_Candidate(bpy.types.PropertyGroup):
+    need: StringProperty(); kind: StringProperty(); role: StringProperty(); size_m: FloatProperty(default=1.0)
+    source: StringProperty(); uid: StringProperty(); title: StringProperty(); faces: IntProperty()
+    license: StringProperty(); author: StringProperty(); url: StringProperty(); thumb: StringProperty()
+    use: BoolProperty(default=False, name="Use"); local: StringProperty()
+
+_PREVIEWS = None
+
+def thumb_icon(c):
+    global _PREVIEWS
+    if not c.thumb or _PREVIEWS is None: return 0
+    key = c.source + c.uid
+    if key in _PREVIEWS: return _PREVIEWS[key].icon_id
+    return 0
+
+def plan_needs(plan):
+    needs = [dict(s, kind=s.get("kind", "model"), role=s.get("role", "prop")) for s in plan.get("subjects", [])
+             if not procedural_kind(s.get("search") or s.get("name"))]          # app builds these itself
+    needs += [dict(a, role="env") for a in plan.get("assets", [])]
+    return needs
+
+def start_find(plan, then=None):
+    """Search every need. Best option is auto-ticked: hero -> Sketchfab first (if token), props -> Poly Haven first."""
+    needs = plan_needs(plan)
+    folder = os.path.join(project_dir(), "assets", "_thumbs")
+    has_tok = bool(ai_cfg()["sketchfab_token"].strip())
+    def work():
+        rows = []
+        for nd in needs:
+            q, kind, role = nd.get("search") or nd.get("name", ""), nd.get("kind", "model"), nd.get("role", "prop")
+            cands = []
+            try:
+                if kind in ("hdri", "texture"):
+                    cands = search_polyhaven(q, kind, 4)
+                else:
+                    ph = search_polyhaven(q, "model", 2)
+                    sf = []
+                    try: sf = search_sketchfab(q, 5)
+                    except Exception as e: print("sketchfab search failed", e)
+                    cands = (sf + ph) if (role in ("hero", "inside") and has_tok) else (ph + sf)
+                    if role == "actor": cands = sf                 # Poly Haven has no people
+            except Exception as e:
+                print("search failed", q, e)
+            pick = None
+            for i, c in enumerate(cands):
+                if pick is None and (c["source"] == "polyhaven" or has_tok): pick = i
+            for i, c in enumerate(cands):
+                tp = ""
+                if c["thumb"]:
+                    try: tp = download(c["thumb"], os.path.join(folder, "%s_%s.img" % (c["source"], c["uid"])))
+                    except Exception: tp = ""
+                rows.append(dict(c, need=q, role=role, size_m=float(nd.get("size_m", 1.0) or 1.0),
+                                 thumb_local=tp, first=(i == pick)))
+        return rows
+    def done(rows):
+        global _PREVIEWS
+        p = S(); p.candidates.clear()
+        for r in rows:
+            c = p.candidates.add()
+            c.need, c.kind, c.role, c.size_m = r["need"], r["kind"], r["role"], r["size_m"]
+            c.source, c.uid, c.title, c.faces = r["source"], r["uid"], r["name"], int(r["faces"])
+            c.license, c.author, c.url, c.thumb = r["license"], r["author"], r["url"], r["thumb_local"]
+            c.use = r["first"]
+            if _PREVIEWS is not None and r["thumb_local"] and (c.source + c.uid) not in _PREVIEWS:
+                try: _PREVIEWS.load(c.source + c.uid, r["thumb_local"], "IMAGE")
+                except Exception: pass
+        set_status("%d options mile. Har need ka best pehle se tick hai." % len(rows))
+        if then: then()
+    run_async("Assets search ho rahe hain", work, done)
+
+def start_download(then=None):
+    picks = [dict(source=c.source, uid=c.uid, name=c.title, kind=c.kind, license=c.license, author=c.author,
+                  url=c.url, idx=i) for i, c in enumerate(S().candidates) if c.use and not c.local]
+    folder = os.path.join(project_dir(), "assets"); cfg = ai_cfg()
+    def work():
+        out = []
+        for c in picks:
+            try:
+                got = fetch_polyhaven(c, os.path.join(folder, c["uid"]), cfg) if c["source"] == "polyhaven" else fetch_sketchfab(c, folder, cfg)
+                out.append((c, got, None))
+            except Exception as e:
+                out.append((c, None, str(e)))
+        return out
+    def done(out):
+        ok = 0; fails = []
+        for c, got, err in out:
+            cand = S().candidates[c["idx"]]
+            if err: print("download failed", c["name"], err); fails.append(c["name"]); continue
+            cand.local = json.dumps(got); add_credit(c); ok += 1
+        for cand in S().candidates:                     # assets that were already on disk still need their credit line
+            if cand.use and cand.local:
+                add_credit(dict(name=cand.title, author=cand.author, url=cand.url, license=cand.license))
+        t = bpy.data.texts.get("SS_PLAN")
+        if t: write_package(json.loads(t.as_string()))
+        set_status("%d/%d assets download ho gaye.%s" % (ok, len(out), (" Fail: " + ", ".join(fails)[:80]) if fails else ""))
+        if then: then(ok)
+    run_async("Assets download ho rahe hain", work, done)
+
+def current_plan():
+    t = bpy.data.texts.get("SS_PLAN")
+    return json.loads(t.as_string()) if t and t.as_string().strip() else None
+
+class SS_OT_find_assets(bpy.types.Operator):
+    bl_idname = "ss.find_assets"; bl_label = "2. Assets dhoondo"
+    bl_description = "Plan ke hisaab se Poly Haven aur Sketchfab par free assets dhoondho (thumbnails ke saath)"
+    def execute(self, ctx):
+        plan = current_plan()
+        if not plan: self.report({"ERROR"}, "Pehle script padhwao (step 1)"); return {"CANCELLED"}
+        start_find(plan); return {"FINISHED"}
+
+class SS_OT_download_assets(bpy.types.Operator):
+    bl_idname = "ss.download_assets"; bl_label = "3. Tick wale download karo"
+    bl_description = "Tick kiye assets download karke project ke assets folder mein rakho, credits likho"
+    def execute(self, ctx):
+        if not any(c.use for c in S().candidates): self.report({"ERROR"}, "Kuch tick nahi hai"); return {"CANCELLED"}
+        start_download(); return {"FINISHED"}
+
+class SS_OT_mixamo(bpy.types.Operator):
+    bl_idname = "ss.mixamo"; bl_label = "Mixamo search kholo"
+    bl_description = "Mixamo par animation search kholta hai (aapke logged-in browser mein). Download ke baad 'Import latest FBX' dabao"
+    query: StringProperty(default="walking")
+    def execute(self, ctx):
+        webbrowser.open("https://www.mixamo.com/#/?page=1&query=%s&type=Motion%%2CMotionPack" % urllib.parse.quote(self.query))
+        return {"FINISHED"}
+
+class SS_OT_import_latest_fbx(bpy.types.Operator):
+    bl_idname = "ss.import_latest_fbx"; bl_label = "Downloads se latest FBX import"
+    def execute(self, ctx):
+        files = sorted(glob.glob(os.path.join(os.path.expanduser("~"), "Downloads", "*.fbx")), key=os.path.getmtime)
+        if not files: self.report({"ERROR"}, "Downloads mein FBX nahi mila"); return {"CANCELLED"}
+        bpy.ops.wm.save_mainfile() if bpy.data.filepath else None
+        bpy.ops.import_scene.fbx(filepath=files[-1], automatic_bone_orientation=True)
+        self.report({"INFO"}, "Imported " + os.path.basename(files[-1])); return {"FINISHED"}
+
+# --------------------------------------------------------------------------------------
+# 3) BUILDING BLOCKS (tested in real Shorts): render setup, world, lights, ground,
+#    scatter, dust, cameras, markers, compositor, sound
+# --------------------------------------------------------------------------------------
+
+class _DataProxy:
+    def __getattr__(self, k): return getattr(bpy.data, k)
+D = _DataProxy()
+
+def coll(name, parent=None):
+    c = D.collections.get(name) or D.collections.new(name)
+    par = parent or bpy.context.scene.collection
+    if c.name not in [x.name for x in par.children]: par.children.link(c)
+    return c
+
+def fcurves(idb):
+    ad = getattr(idb, "animation_data", None)
+    if not ad or not ad.action: return []
+    try:
+        return [fc for l in ad.action.layers for st in l.strips for cb in st.channelbags for fc in cb.fcurves]
+    except Exception:
+        return list(getattr(ad.action, "fcurves", []))
+
+def set_interp(idb, mode):
+    for fc in fcurves(idb):
+        for kp in fc.keyframe_points: kp.interpolation = mode
+
+def block_render_setup(frames, fps=30):
+    s = bpy.context.scene; r = s.render
+    s.frame_start, s.frame_end = 1, frames
+    r.fps, r.fps_base = fps, 1
+    r.resolution_x, r.resolution_y, r.resolution_percentage = 1080, 1920, 100  # final Shorts size, 9:16
+    r.engine = "BLENDER_EEVEE"
+    s.eevee.taa_render_samples = 32
+    try: s.eevee.use_raytracing = True
+    except Exception: pass
+    r.use_motion_blur = True; r.motion_blur_shutter = 0.4
+    s.view_settings.view_transform = "AgX"
+    try: s.view_settings.look = "AgX - Medium High Contrast"
+    except Exception: pass
+    try: r.image_settings.media_type = "VIDEO"
+    except Exception: pass
+    r.image_settings.file_format = "FFMPEG"
+    r.ffmpeg.format, r.ffmpeg.codec, r.ffmpeg.constant_rate_factor = "MPEG4", "H264", "HIGH"
+    r.ffmpeg.audio_codec, r.ffmpeg.audio_channels, r.ffmpeg.audio_bitrate = "AAC", "STEREO", 192
+    r.filepath = "//render/%s_" % slug(S().project_name)
+    r.use_sequencer = False
+
+ENV_LOOK = {  # sun energy, sun colour, world strength, sun elevation deg
+    "forest_floor": (4.2, (1.0, 0.86, 0.68), 0.55, 52), "desert": (6.0, (1.0, 0.9, 0.75), 0.8, 60),
+    "city_night": (0.0, (1, 1, 1), 0.25, 30), "dark_studio": (0.0, (1, 1, 1), 0.05, 45),
+    "indoor_room": (2.0, (1.0, 0.92, 0.8), 0.6, 35), "underwater": (2.5, (0.6, 0.85, 1.0), 0.4, 70),
+    "blood_vessel": (0.0, (1, 1, 1), 0.35, 30), "skin_section": (2.6, (1.0, 0.95, 0.88), 1.0, 48)}
+
+def block_world(env, hdri_path=None):
+    s = bpy.context.scene
+    w = s.world or D.worlds.new("World"); s.world = w; w.use_nodes = True
+    nt = w.node_tree; nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputWorld"); bg = nt.nodes.new("ShaderNodeBackground")
+    sun_e, sun_c, strength, elev = ENV_LOOK.get(env, ENV_LOOK["forest_floor"])
+    bg.inputs["Strength"].default_value = strength
+    if hdri_path:
+        et = nt.nodes.new("ShaderNodeTexEnvironment"); et.image = D.images.load(hdri_path, check_existing=True)
+        nt.links.new(et.outputs[0], bg.inputs["Color"])
+    else:
+        col = {"city_night": (0.01, 0.012, 0.025), "dark_studio": (0.003, 0.003, 0.004),
+               "underwater": (0.01, 0.06, 0.09), "blood_vessel": (0.08, 0.004, 0.006),
+               "skin_section": (0.02, 0.22, 1.0)}.get(env, (0.35, 0.45, 0.6))
+        bg.inputs["Color"].default_value = (*col, 1)
+    nt.links.new(bg.outputs[0], out.inputs["Surface"])
+    if env == "skin_section" and not hdri_path:       # Zack-blue backdrop for the camera, neutral warm fill for the lighting
+        lp = nt.nodes.new("ShaderNodeLightPath"); b2 = nt.nodes.new("ShaderNodeBackground"); mx_ = nt.nodes.new("ShaderNodeMixShader")
+        b2.inputs["Color"].default_value = (1.0, 0.92, 0.85, 1); b2.inputs["Strength"].default_value = 0.35
+        nt.links.new(lp.outputs["Is Camera Ray"], mx_.inputs[0]); nt.links.new(b2.outputs[0], mx_.inputs[1]); nt.links.new(bg.outputs[0], mx_.inputs[2])
+        nt.links.new(mx_.outputs[0], out.inputs["Surface"])
+    L = coll("SS_LIGHTS")
+    if sun_e > 0:
+        ld = D.lights.get("SS_SUN") or D.lights.new("SS_SUN", "SUN"); ld.energy = sun_e; ld.color = sun_c; ld.angle = math.radians(1.2)
+        o = D.objects.get("SS_SUN") or D.objects.new("SS_SUN", ld)
+        if o.name not in L.objects: L.objects.link(o)
+        o.rotation_euler = (math.radians(90 - elev), 0, math.radians(-35))
+    if env in ("forest_floor", "underwater"):
+        block_canopy(L)
+    if env == "blood_vessel":
+        for nm, loc, e, c in (("SS_KEY", (1.5, -2.5, 2.0), 900, (1.0, 0.55, 0.45)), ("SS_RIM", (-2.0, 2.5, 1.5), 600, (1.0, 0.3, 0.35))):
+            ld = D.lights.get(nm) or D.lights.new(nm, "POINT"); ld.energy = e; ld.color = c
+            try: ld.shadow_soft_size = 1.0
+            except Exception: pass
+            o = D.objects.get(nm) or D.objects.new(nm, ld)
+            if o.name not in L.objects: L.objects.link(o)
+            o.location = loc
+    if env in ("dark_studio", "city_night"):
+        for nm, loc, e, c in (("SS_KEY", (1.2, -1.5, 1.6), 120, (1, 0.92, 0.82)), ("SS_RIM", (-1.4, 1.2, 1.4), 90, (0.6, 0.75, 1.0))):
+            ld = D.lights.get(nm) or D.lights.new(nm, "AREA"); ld.energy = e; ld.color = c; ld.size = 1.0
+            o = D.objects.get(nm) or D.objects.new(nm, ld)
+            if o.name not in L.objects: L.objects.link(o)
+            o.location = loc; o.rotation_euler = (0, 0, 0)
+            tr = o.constraints.get("aim") or o.constraints.new("TRACK_TO"); tr.name = "aim"; tr.target = hero_empty(); tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+
+def block_canopy(L):
+    gm = D.materials.get("SS_Canopy") or D.materials.new("SS_Canopy"); gm.use_nodes = True
+    gt = gm.node_tree; gt.nodes.clear(); lk = gt.links.new
+    go = gt.nodes.new("ShaderNodeOutputMaterial"); tr = gt.nodes.new("ShaderNodeBsdfTransparent")
+    df = gt.nodes.new("ShaderNodeBsdfDiffuse"); df.inputs["Color"].default_value = (0.02, 0.04, 0.01, 1)
+    mx = gt.nodes.new("ShaderNodeMixShader"); vn = gt.nodes.new("ShaderNodeTexVoronoi"); vn.inputs["Scale"].default_value = 7.0
+    nz = gt.nodes.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 3.0; tc = gt.nodes.new("ShaderNodeTexCoord")
+    lk(tc.outputs["Object"], vn.inputs["Vector"]); lk(tc.outputs["Object"], nz.inputs["Vector"])
+    ad = gt.nodes.new("ShaderNodeMath"); ad.operation = "ADD"; lk(vn.outputs["Distance"], ad.inputs[0]); lk(nz.outputs["Fac"], ad.inputs[1])
+    th = gt.nodes.new("ShaderNodeMath"); th.operation = "GREATER_THAN"; th.inputs[1].default_value = 0.78; lk(ad.outputs[0], th.inputs[0])
+    lk(th.outputs[0], mx.inputs[0]); lk(df.outputs[0], mx.inputs[1]); lk(tr.outputs[0], mx.inputs[2]); lk(mx.outputs[0], go.inputs[0])
+    gm.surface_render_method = "DITHERED"
+    cp = D.objects.get("SS_CANOPY")
+    if cp is None:
+        me = D.meshes.new("SS_CANOPY"); me.from_pydata([(-5, -5, 0), (5, -5, 0), (5, 5, 0), (-5, 5, 0)], [], [(0, 1, 2, 3)])
+        me.materials.append(gm); cp = D.objects.new("SS_CANOPY", me); L.objects.link(cp)
+    cp.location = (0, 0, 2.4); cp.visible_camera = False; cp.visible_glossy = False
+    cp.animation_data_clear()
+    cp.keyframe_insert("location", frame=1); cp.location = (0.06, 0.03, 2.4)
+    cp.keyframe_insert("location", frame=bpy.context.scene.frame_end); set_interp(cp, "LINEAR")
+
+def pbr_material(name, maps, scale=1.0):
+    m = D.materials.get(name) or D.materials.new(name); m.use_nodes = True
+    nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    o = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled"); lk(b.outputs[0], o.inputs[0])
+    tc = nt.nodes.new("ShaderNodeTexCoord"); mp = nt.nodes.new("ShaderNodeMapping"); mp.inputs["Scale"].default_value = (scale,) * 3
+    lk(tc.outputs["Object"], mp.inputs["Vector"])
+    for key, sock, cs in (("diff", "Base Color", "sRGB"), ("rough", "Roughness", "Non-Color"), ("nor", None, "Non-Color")):
+        if key not in maps: continue
+        ti = nt.nodes.new("ShaderNodeTexImage"); ti.image = D.images.load(maps[key], check_existing=True)
+        try: ti.image.colorspace_settings.name = cs
+        except Exception: pass
+        lk(mp.outputs[0], ti.inputs[0])
+        if sock: lk(ti.outputs[0], b.inputs[sock])
+        else:
+            nm = nt.nodes.new("ShaderNodeNormalMap"); lk(ti.outputs[0], nm.inputs["Color"]); lk(nm.outputs[0], b.inputs["Normal"])
+    if "rough" not in maps: b.inputs["Roughness"].default_value = 0.8
+    return m
+
+def block_ground(maps=None, env="forest_floor", size=8.0, tex_scale=1.6, wet=False):
+    E = coll("SS_ENV")
+    g = D.objects.get("SS_GROUND")
+    if g is None:
+        import bmesh
+        bm = bmesh.new(); bmesh.ops.create_grid(bm, x_segments=120, y_segments=120, size=size / 2)
+        for v in bm.verts: v.co.z = 0.01 * math.sin(v.co.x * 3.1) * math.cos(v.co.y * 2.3)
+        me = D.meshes.new("SS_GROUND"); bm.to_mesh(me); bm.free(); me.shade_smooth()
+        g = D.objects.new("SS_GROUND", me); E.objects.link(g)
+    if maps:
+        m = pbr_material("SS_GroundMat", maps, tex_scale)
+        if wet:                                    # wet night street: shiny reflections (rough * 0.3)
+            nt = m.node_tree; b = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+            ln = [l for l in nt.links if l.to_socket == b.inputs["Roughness"]]
+            mul = nt.nodes.new("ShaderNodeMath"); mul.operation = "MULTIPLY"; mul.inputs[1].default_value = 0.3
+            if ln: nt.links.new(ln[0].from_socket, mul.inputs[0]); nt.links.remove(ln[0])
+            else: mul.inputs[0].default_value = 0.8
+            nt.links.new(mul.outputs[0], b.inputs["Roughness"])
+    else:
+        m = D.materials.get("SS_GroundMat") or D.materials.new("SS_GroundMat"); m.use_nodes = True
+        col = {"desert": (0.6, 0.45, 0.28), "city_night": (0.04, 0.04, 0.045), "dark_studio": (0.02, 0.02, 0.022),
+               "indoor_room": (0.35, 0.25, 0.17), "underwater": (0.5, 0.45, 0.32)}.get(env, (0.18, 0.12, 0.07))
+        m.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (*col, 1)
+    g.data.materials.clear(); g.data.materials.append(m)
+    return g
+
+def block_dust(count=600, box=((-1.5, -1.2, 0.02), (1.5, 1.2, 0.6))):
+    name = "SS_Dust"
+    if name in D.node_groups: D.node_groups.remove(D.node_groups[name])
+    ng = D.node_groups.new(name, "GeometryNodeTree"); I = ng.interface
+    I.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry"); I.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    N = ng.nodes; lk = ng.links.new; go = N.new("NodeGroupOutput")
+    pts = N.new("GeometryNodePoints"); pts.inputs["Count"].default_value = count
+    rv = N.new("FunctionNodeRandomValue"); rv.data_type = "FLOAT_VECTOR"; rv.inputs["Min"].default_value = box[0]; rv.inputs["Max"].default_value = box[1]
+    lk(rv.outputs[0], pts.inputs["Position"])
+    st = N.new("GeometryNodeInputSceneTime"); pos = N.new("GeometryNodeInputPosition")
+    mt = N.new("ShaderNodeMath"); mt.operation = "MULTIPLY"; mt.inputs[1].default_value = 0.0025; lk(st.outputs["Frame"], mt.inputs[0])
+    cmb = N.new("ShaderNodeCombineXYZ"); lk(mt.outputs[0], cmb.inputs[0]); lk(mt.outputs[0], cmb.inputs[2])
+    va = N.new("ShaderNodeVectorMath"); va.operation = "ADD"; lk(pos.outputs[0], va.inputs[0]); lk(cmb.outputs[0], va.inputs[1])
+    nz = N.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 1.5; lk(va.outputs[0], nz.inputs["Vector"])
+    sb = N.new("ShaderNodeVectorMath"); sb.operation = "SUBTRACT"; lk(nz.outputs["Color"], sb.inputs[0]); sb.inputs[1].default_value = (0.5, 0.5, 0.5)
+    sc = N.new("ShaderNodeVectorMath"); sc.operation = "SCALE"; lk(sb.outputs[0], sc.inputs[0]); sc.inputs["Scale"].default_value = 0.12
+    dr = N.new("ShaderNodeVectorMath"); dr.operation = "ADD"; lk(sc.outputs[0], dr.inputs[0]); lk(cmb.outputs[0], dr.inputs[1])
+    sp = N.new("GeometryNodeSetPosition"); lk(pts.outputs[0], sp.inputs["Geometry"]); lk(dr.outputs[0], sp.inputs["Offset"])
+    ico = N.new("GeometryNodeMeshIcoSphere"); ico.inputs["Radius"].default_value = 0.0008; ico.inputs["Subdivisions"].default_value = 1
+    iop = N.new("GeometryNodeInstanceOnPoints"); lk(sp.outputs[0], iop.inputs["Points"]); lk(ico.outputs[0], iop.inputs["Instance"])
+    mat = D.materials.get("SS_Dust") or D.materials.new("SS_Dust"); mat.use_nodes = True
+    b = mat.node_tree.nodes["Principled BSDF"]; b.inputs["Emission Color"].default_value = (1, 0.82, 0.55, 1); b.inputs["Emission Strength"].default_value = 2.0; b.inputs["Alpha"].default_value = 0.55
+    mat.surface_render_method = "BLENDED"
+    sm = N.new("GeometryNodeSetMaterial"); sm.inputs["Material"].default_value = mat; lk(iop.outputs[0], sm.inputs["Geometry"]); lk(sm.outputs[0], go.inputs[0])
+    me = D.meshes.get("SS_DUST") or D.meshes.new("SS_DUST")
+    o = D.objects.get("SS_DUST") or D.objects.new("SS_DUST", me)
+    if o.name not in coll("SS_ENV").objects: coll("SS_ENV").objects.link(o)
+    for m in list(o.modifiers): o.modifiers.remove(m)
+    o.modifiers.new("Dust", "NODES").node_group = ng
+
+def hero_empty():
+    o = D.objects.get("SS_HERO")
+    if o is None:
+        o = D.objects.new("SS_HERO", None); coll("SS_CAMERAS").objects.link(o); o.empty_display_size = 0.05
+    return o
+
+def import_model(path_info, size_m, name):
+    """Import a downloaded model, scale its longest side to size_m, rest it on the ground at the origin."""
+    if bpy.data.filepath: bpy.ops.wm.save_mainfile()     # crash safety before heavy imports
+    before = set(D.objects)
+    if path_info.get("blend"):
+        with D.libraries.load(path_info["blend"], link=False) as (src, dst):
+            dst.objects = [n for n in src.objects]
+        for o in dst.objects:
+            if o and o.type in ("MESH", "EMPTY", "ARMATURE", "CURVE"): bpy.context.scene.collection.objects.link(o)
+    elif path_info.get("gltf"):
+        bpy.ops.import_scene.gltf(filepath=path_info["gltf"])
+    new = [o for o in D.objects if o not in before]
+    if not new: return None
+    C = coll("SS_ASSETS")
+    root = D.objects.new("ROOT_" + slug(name), None); C.objects.link(root)
+    for o in new:
+        for c in list(o.users_collection): c.objects.unlink(o)
+        C.objects.link(o)
+        if o.parent is None: o.parent = root
+    bpy.context.view_layer.update()
+    from mathutils import Vector
+    pts = [o.matrix_world @ Vector(c) for o in new if o.type == "MESH" for c in o.bound_box]
+    if pts:
+        mn = Vector([min(p[i] for p in pts) for i in range(3)]); mx = Vector([max(p[i] for p in pts) for i in range(3)])
+        longest = max(mx - mn) or 1.0
+        k = size_m / longest
+        root.scale = (k, k, k); bpy.context.view_layer.update()
+        ctr = (mn + mx) / 2
+        root.location = (-ctr.x * k, -ctr.y * k, -mn.z * k)
+    return root
+
+# ---- cameras (Copy Location to subject + Track To, horizon always level) ----
+
+CAM_PRESETS = {  # lens, fstop, start offset, end offset  (offsets in subject-size units)
+    "macro_push":  (100, 4.0, (0.9, -1.6, 0.35), (0.6, -1.1, 0.25)),
+    "macro_orbit": (100, 4.0, None, None),
+    "side_track":  (60, 4.0, (-0.2, -2.6, 0.45), (0.2, -2.4, 0.4)),
+    "low_track":   (40, 4.0, (0.6, -2.2, -0.05), (0.3, -2.0, -0.04)),
+    "focus_pull":  (50, 2.0, (-1.5, -1.2, 0.2), (-1.4, -1.15, 0.22)),
+    "pull_back":   (35, 5.6, (0.4, -1.0, 0.3), (1.2, -4.5, 1.6)),
+    "top_down":    (50, 5.6, (0.0, -0.3, 3.0), (0.0, -0.25, 2.4)),
+    "whip_in":     (35, 4.0, (2.5, -3.0, 0.8), (0.8, -1.4, 0.3)),
+}
+
+def make_camera(name, kind, f0, f1, subject, size):
+    cd = D.cameras.get(name) or D.cameras.new(name)
+    o = D.objects.get(name)
+    if o is None: o = D.objects.new(name, cd); coll("SS_CAMERAS").objects.link(o)
+    o.animation_data_clear(); o.constraints.clear()
+    lens, fstop, a, b = CAM_PRESETS.get(kind, CAM_PRESETS["side_track"])
+    cd.lens = lens; cd.sensor_width = 36; cd.sensor_fit = "AUTO"; cd.clip_start = 0.002; cd.clip_end = 200
+    cd.dof.use_dof = True; cd.dof.aperture_fstop = fstop; cd.dof.focus_object = subject
+    cl = o.constraints.new("COPY_LOCATION"); cl.target = subject; cl.use_offset = True
+    sz = max(size, 0.05)
+    if kind == "macro_orbit":
+        for i in range(9):
+            t = i / 8; f = int(f0 + (f1 - f0) * t)
+            az = math.radians(-150 + 110 * t); el = math.radians(8 + 14 * t); r = 1.7 * sz
+            o.location = (r * math.cos(az) * math.cos(el), r * math.sin(az) * math.cos(el), r * math.sin(el))
+            o.keyframe_insert("location", frame=f)
+        set_interp(o, "LINEAR")
+    else:
+        for f, v in ((f0, a), (f1, b)):
+            o.location = tuple(x * sz for x in v); o.keyframe_insert("location", frame=f)
+        set_interp(o, "BEZIER")
+    tr = o.constraints.new("TRACK_TO"); tr.target = subject; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+    if kind == "focus_pull":
+        cd.dof.focus_object = None
+        cd.dof.focus_distance = 0.6 * sz; cd.dof.keyframe_insert("focus_distance", frame=f0 + 2)
+        cd.dof.focus_distance = 2.0 * sz; cd.dof.keyframe_insert("focus_distance", frame=int((f0 + f1) / 2))
+    return o
+
+def block_compositor():
+    s = bpy.context.scene
+    try:
+        ng = D.node_groups.get("SS_Comp") or D.node_groups.new("SS_Comp", "CompositorNodeTree")
+        s.compositing_node_group = ng
+    except Exception:
+        s.use_nodes = True; ng = s.node_tree
+    N = ng.nodes; N.clear(); lk = ng.links.new
+    if hasattr(ng, "interface") and not any(getattr(i, "in_out", None) == "OUTPUT" for i in ng.interface.items_tree):
+        ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    rl = N.new("CompositorNodeRLayers")
+    try: out = N.new("NodeGroupOutput")
+    except Exception: out = N.new("CompositorNodeComposite")
+    gl = N.new("CompositorNodeGlare")
+    for k, v in (("Threshold", 1.5), ("Strength", 0.22)):          # glow only on real highlights (no milky haze)
+        try: gl.inputs[k].default_value = v
+        except Exception: pass
+    lk(rl.outputs["Image"], gl.inputs["Image"])
+    cb = N.new("CompositorNodeColorBalance")
+    rg = [i for i in cb.inputs if i.type == "RGBA" and i.name in ("Lift", "Gain")]
+    if len(rg) >= 2: rg[0].default_value = (1.0, 0.975, 1.01, 1); rg[1].default_value = (1.05, 1.01, 0.93, 1)
+    hs = N.new("CompositorNodeHueSat")
+    try: hs.inputs["Saturation"].default_value = 1.1
+    except Exception: pass
+    lk(gl.outputs[0], cb.inputs["Image"]); lk(cb.outputs[0], hs.inputs["Image"]); lk(hs.outputs[0], out.inputs[0])
+    s.render.use_compositing = True
+
+def sfx_track(frames, events, fps=30, SR=48000):
+    """Procedural SFX per FX event: (frame, kind, length_frames)."""
+    import numpy as np
+    N = int(SR * frames / fps); buf = np.zeros(N); rng = np.random.default_rng(11)
+    def sm(x, k): k = max(1, int(k)); return np.convolve(x, np.ones(k) / k, mode="same")
+    def add(i0, sig, g):
+        i0 = max(0, i0); e = min(N, i0 + len(sig))
+        if e > i0: buf[i0:e] += sig[:e - i0] * g
+    for f, kind, ln in events:
+        i0 = int((f - 1) / fps * SR); n = int(max(ln, 6) / fps * SR); tt = np.arange(n) / SR
+        env_ = np.clip(tt / 0.02, 0, 1) * np.clip((n / SR - tt) / 0.15, 0, 1)
+        if kind == "sparks":
+            x = np.zeros(n)
+            for _ in range(int(40 * n / SR) + 8):
+                k = int(rng.uniform(0, n - 200)); x[k:k + 120] += rng.standard_normal(120) * np.exp(-np.arange(120) / 25)
+            add(i0, x * env_, 0.5)
+        elif kind == "flash":
+            b = int(1.6 * SR); bt = np.arange(b) / SR
+            boom = np.sin(2 * np.pi * (60 - 25 * bt) * bt) * np.exp(-bt / 0.5) + sm(rng.standard_normal(b), 6) * np.exp(-bt / 0.12)
+            add(i0, boom, 0.9)
+        elif kind in ("smoke", "mist"):
+            hp = rng.standard_normal(n) - sm(rng.standard_normal(n), 3 if kind == "mist" else 12)
+            add(i0, hp * env_, 0.18 if kind == "mist" else 0.12)
+        elif kind == "drops":
+            for _ in range(int(6 * n / SR) + 3):
+                k = int(rng.uniform(0, max(1, n - 4000))); d = np.arange(4000) / SR; fr = rng.uniform(900, 1800)
+                add(i0 + k, np.sin(2 * np.pi * fr * (1 + 2 * d) * d) * np.exp(-d / 0.03), 0.25)
+        elif kind == "shake":
+            add(i0, sm(rng.standard_normal(n), 60) * np.exp(-tt / 0.4) * 3.0, 0.6)
+        elif kind in ("slither", "shed"):
+            add(i0, sm(rng.standard_normal(n), 8) * (0.5 + 0.5 * np.sin(2 * np.pi * 1.3 * tt)) ** 2 * env_, 0.22)
+        elif kind == "lightning":
+            b = int(2.2 * SR); bt = np.arange(b) / SR
+            crack = sm(rng.standard_normal(b), 2) * np.exp(-bt / 0.05)
+            roll = sm(rng.standard_normal(b), 90) * np.exp(-bt / 0.8) * 6.0 + np.sin(2 * np.pi * (45 - 15 * bt) * bt) * np.exp(-bt / 0.7)
+            add(i0, crack * 1.2 + roll, 1.0)
+        elif kind == "rain":
+            add(i0, (rng.standard_normal(n) - sm(rng.standard_normal(n), 4)) * env_, 0.08)
+        elif kind == "sleep":                       # quiet room: soft clock tick
+            for k in range(0, n, int(SR * 0.5)):
+                d = np.arange(600) / SR; add(i0 + k, rng.standard_normal(600) * np.exp(-d / 0.002), 0.12)
+        elif kind in ("pain", "ouch"):                        # heavy heartbeat thump-thump + low hit
+            for k0 in (0, int(0.28 * SR), int(0.9 * SR), int(1.18 * SR)):
+                b = int(0.35 * SR); bt = np.arange(b) / SR
+                add(i0 + k0, np.sin(2 * np.pi * (55 - 20 * bt) * bt) * np.exp(-bt / 0.09), 1.0)
+        elif kind == "zoomin":                      # rising whoosh into the body
+            w = sm(rng.standard_normal(n), 40) * 4.0; ramp = (tt / max(tt[-1], 1e-6)) ** 2
+            add(i0, w * ramp * env_, 0.5)
+        elif kind == "burst":                       # wet little pops
+            for k0 in range(10):
+                j0 = int(rng.uniform(0, max(1, n - 3000))); bl_ = np.arange(2400) / SR
+                add(i0 + j0, rng.standard_normal(2400) * np.exp(-bl_ / 0.012) * np.sin(2 * np.pi * 180 * bl_), 0.35)
+        elif kind == "glow":
+            add(i0, np.sin(2 * np.pi * 110 * tt) * 0.3 * env_ + sm(rng.standard_normal(n), 30) * env_ * 0.3, 0.3)
+        elif kind == "xray":
+            sw = np.sin(2 * np.pi * (300 + 900 * tt / max(tt[-1], 1e-3)) * tt) * np.exp(-tt / 0.5)
+            add(i0, sw, 0.12)
+    return buf
+
+def block_sound(frames, cuts, env, fps=30, events=None, scene=None):
+    """Ambience + whoosh at every cut + rising tension bed + final hit + FX sfx. Writes WAVs and adds them to the sequencer."""
+    import numpy as np
+    SR = 48000; N = int(SR * frames / fps); t = np.arange(N) / SR; rng = np.random.default_rng(7)
+    def sm(x, k): k = max(1, int(k)); return np.convolve(x, np.ones(k) / k, mode="same")
+    def at(f): return int((f - 1) / fps * SR)
+    def add(buf, i0, sig, g):
+        i0 = max(0, i0); e = min(len(buf), i0 + len(sig)); buf[i0:e] += sig[:e - i0] * g
+    amb = sm(rng.standard_normal(N), 400) * (0.6 + 0.4 * np.sin(2 * np.pi * 0.07 * t))
+    if env == "forest_floor":
+        for _ in range(8):
+            n = int(0.3 * SR); tt = np.arange(n) / SR; f0 = rng.uniform(2600, 4200)
+            add(amb, int(rng.uniform(0.5, frames / fps - 1) * SR), np.sin(2 * np.pi * (f0 + 1500 * np.sin(2 * np.pi * 9 * tt)) * tt) * np.exp(-tt / 0.12), 0.06)
+    if env == "city_night": amb += sm(rng.standard_normal(N), 40) * 0.15
+    mus = np.zeros(N); tens = np.clip(t / (frames / fps * 0.75), 0, 1)
+    mus += (np.sin(2 * np.pi * 55 * t) + 0.5 * np.sin(2 * np.pi * 82.4 * t)) * (0.3 + 0.5 * tens) * 0.5
+    mus += np.sin(2 * np.pi * 48 * t) * np.exp(-((t * 1.6) % 1.0) * 7) * np.clip((t - 3) / 3, 0, 1) * 0.5
+    for f in cuts[1:]:
+        n = int(0.45 * SR); w = sm(rng.standard_normal(n), 30) * np.linspace(0, 1, n) ** 2
+        add(mus, at(f) - n + int(0.05 * SR), w, 0.35)
+    n = int(1.0 * SR); ht = np.arange(n) / SR
+    add(mus, at(frames - 4), np.sin(2 * np.pi * 65 * ht) * np.exp(-ht / 0.35) + sm(rng.standard_normal(n), 8) * np.exp(-ht / 0.06) * 0.6, 0.9)
+    d = os.path.join(project_dir(), "audio"); os.makedirs(d, exist_ok=True)
+    s = scene or bpy.context.scene; sed = s.sequence_editor_create()
+    strips = sed.strips if hasattr(sed, "strips") else sed.sequences
+    for st in list(strips):
+        if st.name.startswith("SS_"): strips.remove(st)
+    tracks = [("SS_ambience", amb, 0.35, 0.6), ("SS_music", mus, 0.7, 0.8)]
+    if events:
+        tracks.append(("SS_sfx", sfx_track(frames, events, fps, SR), 0.8, 0.9))
+    for ch, (nm, x, peak, vol) in enumerate(tracks, start=1):
+        if not np.any(x): continue
+        x = x / (np.max(np.abs(x)) + 1e-9) * peak; p = os.path.join(d, nm + ".wav")
+        with wave.open(p, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes((x * 32767).astype(np.int16).tobytes())
+        st = strips.new_sound(nm, p, ch, 1); st.volume = vol
+
+# ---------------- VOICEOVER: free offline neural TTS (Piper, MIT) -> one clip per sentence, fitted to its shots ----------------
+PIPER_ZIP = "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip"
+PIPER_VOICE = ("https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/high/", "en_US-ryan-high")
+
+def tts_dir():
+    # a plain user folder: the Store build of Blender virtualises AppData, and Windows can't load piper's DLLs from there
+    d = os.path.join(os.path.expanduser("~"), "ShortsStudio", "tts"); os.makedirs(d, exist_ok=True); return d
+
+def ensure_piper():
+    d = tts_dir(); exe = os.path.join(d, "piper", "piper.exe"); model = os.path.join(d, PIPER_VOICE[1] + ".onnx")
+    def get(u):
+        req = urllib.request.Request(u, headers={"User-Agent": "ShortsStudio"})
+        with urllib.request.urlopen(req, timeout=180) as r: return r.read()
+    if not os.path.exists(exe):
+        zipfile.ZipFile(io.BytesIO(get(PIPER_ZIP))).extractall(d)
+    for ext in (".onnx", ".onnx.json"):
+        p = os.path.join(d, PIPER_VOICE[1] + ext)
+        if not os.path.exists(p) or os.path.getsize(p) < 1000: open(p, "wb").write(get(PIPER_VOICE[0] + PIPER_VOICE[1] + ext))
+    return exe, model
+
+def tts_say(text, path, length_scale=0.92):
+    import subprocess
+    exe, model = ensure_piper()
+    r = subprocess.run([exe, "--model", model, "--output_file", path, "--length_scale", "%.3f" % length_scale, "--sentence_silence", "0.05"],
+                       input=text.encode("utf-8"), capture_output=True, timeout=120, cwd=os.path.dirname(exe),
+                       creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0x08000000))
+    if r.returncode != 0 or not os.path.exists(path): raise RuntimeError("piper failed %s %s" % (r.returncode, r.stderr[-200:]))
+    with wave.open(path) as w: return w.getnframes() / float(w.getframerate())
+
+VO_SCENE = {"wheelie": "rider pops a wheelie past camera", "ride": "rides slowly along the park path", "crouch": "crouches over the handlebars",
+            "pull": "blue arrows: push pedal + pull bars", "lift": "close-up: front wheel lifts", "balance": "green balance line + yellow weight dot",
+            "xbalance": "wide: holding the balance point", "hold": "from behind, pedaling on one wheel", "danger": "dot slides back, line turns RED, bike tips",
+            "brake": "close-up: brake lever glows red", "land": "front wheel comes down", "sleep": "he is asleep in bed", "pain": "his face: sudden pain",
+            "grab": "hand grabs the spot", "zoomin": "camera dives into the body", "touch": "hand slides along", "ouch": "he pulls his hand back",
+            "transfuse": "foreign cells pour in", "antibodies": "Y-shaped antibodies latch on", "clump": "cells glue into a clump", "burst": "cells burst"}
+
+def _vo_lines(shots, sf, fps):
+    lines = []                                                       # [text, f0, f_next, fx]
+    for i, sh in enumerate(shots):
+        txt = TAG_RE.sub("", sh.get("narration") or "").strip()
+        if not txt: continue
+        if lines and txt[:1].islower(): lines[-1][0] += " " + txt; continue
+        lines.append([txt, sf[i][0], None, sf[i][2]])
+    for k, ln in enumerate(lines): ln[2] = lines[k + 1][1] if k + 1 < len(lines) else sf[-1][1] + 1
+    return lines
+
+def write_voiceover_text(shots, sf, fps):
+    """voiceover.txt (project folder) + SS_VOICEOVER text block: each line with its exact start/end time, length,
+    a words-per-second pace hint and what is on screen, so a recorded voice lands on the animation."""
+    lines = _vo_lines(shots, sf, fps)
+    out = ["VOICEOVER - %s" % (S().project_name or "Short"), "Har line apne time pe shuru karo. (sec = video ka time)", ""]
+    for k, (txt, f0, f1, fx) in enumerate(lines):
+        a, b = (f0 - 1) / fps, (f1 - 1) / fps; w = len(txt.split())
+        scene_ = next((VO_SCENE[x] for x in fx if x in VO_SCENE), "")
+        out.append("%2d) %5.1fs - %5.1fs  (%.1fs, %d words)%s" % (k + 1, a, b, b - a, w, "   [" + scene_ + "]" if scene_ else ""))
+        out.append("    " + txt); out.append("")
+    out.append("Poora text ek saath:"); out.append(" ".join(l[0] for l in lines))
+    body = "\n".join(out)
+    with open(os.path.join(project_dir(), "voiceover.txt"), "w", encoding="utf-8") as f: f.write(body)
+    text_block("SS_VOICEOVER", body)
+    return body
+
+def block_voiceover(shots, sf, fps, scenes):
+    """Speak every sentence and drop it on the timeline where its shot starts. A line that is longer than its shots
+    is re-spoken a bit faster so voice and animation stay in sync. Music ducks under the voice."""
+    lines = []                                                       # (text, f0, f_next)
+    for i, sh in enumerate(shots):
+        txt = TAG_RE.sub("", sh.get("narration") or "").strip()
+        if not txt: continue
+        cont = lines and txt[:1].islower()                           # continuation chunk of the same sentence
+        if cont: lines[-1][0] += " " + txt
+        else: lines.append([txt, sf[i][0], None])
+    for k, ln in enumerate(lines): ln[2] = lines[k + 1][1] if k + 1 < len(lines) else sf[-1][1] + 1
+    d = os.path.join(project_dir(), "audio", "voiceover"); os.makedirs(d, exist_ok=True)
+    clips = []
+    for k, (txt, f0, f1) in enumerate(lines):
+        p = os.path.join(d, "vo_%02d.wav" % k); win = (f1 - f0 - 4) / fps
+        ls = 0.92; dur = tts_say(txt, p, ls)
+        if dur > win * 0.96:
+            ls = max(0.68, ls * win * 0.94 / dur); dur = tts_say(txt, p, ls)
+        clips.append((p, f0 + 2, dur))
+    for sc in scenes:
+        sed = sc.sequence_editor_create(); strips = sed.strips if hasattr(sed, "strips") else sed.sequences
+        for st in list(strips):
+            if st.name.startswith("SS_vo_"): strips.remove(st)
+        for k, (p, f, dur) in enumerate(clips):
+            st = strips.new_sound("SS_vo_%02d" % k, p, 12 + (k % 2), f); st.volume = 1.0
+        mu = strips.get("SS_music") if hasattr(strips, "get") else None
+        if mu: mu.volume = 0.32                                      # music sits under the voice
+        am = strips.get("SS_ambience") if hasattr(strips, "get") else None
+        if am: am.volume = 0.3
+    txtp = os.path.join(project_dir(), "voiceover.txt")
+    with open(txtp, "w", encoding="utf-8") as f:
+        for k, (txt, f0, f1) in enumerate(lines): f.write("%5.1fs  %s\n" % ((f0 - 1) / fps, txt))
+    return len(clips)
+
+# --------------------------------------------------------------------------------------
+# 4) NO-AI TEMPLATES: your script -> shot plan (cameras, timing, FX) automatically
+# --------------------------------------------------------------------------------------
+
+TEMPLATES = {
+    "how_it_works":    dict(label="How does X work (snake style)", env="forest_floor", hook="macro_push",
+                            cams=["side_track", "focus_pull", "macro_push", "low_track", "macro_orbit", "top_down"],
+                            end="pull_back", xray_mid=False),
+    "what_happens_if": dict(label="What happens if (diesel style)", env="indoor_room", hook="whip_in",
+                            cams=["macro_push", "side_track", "low_track", "macro_orbit", "top_down", "focus_pull"],
+                            end="pull_back", xray_mid=True),
+    "animal_life":     dict(label="Animal / nature", env="forest_floor", hook="low_track",
+                            cams=["side_track", "macro_push", "low_track", "focus_pull", "macro_orbit"],
+                            end="pull_back", xray_mid=False),
+    "inside_body":     dict(label="Inside the body / object (X-ray heavy)", env="dark_studio", hook="macro_push",
+                            cams=["macro_orbit", "focus_pull", "side_track", "macro_push"],
+                            end="pull_back", xray_mid=True),
+    "machine":         dict(label="Machine / engine close-up", env="dark_studio", hook="whip_in",
+                            cams=["macro_orbit", "macro_push", "side_track", "top_down", "low_track"],
+                            end="pull_back", xray_mid=True),
+}
+
+ENV_ASSETS = {  # (hdri search, ground texture search) on Poly Haven, CC0
+    "forest_floor": ("forest", "forest leaves ground"), "desert": ("desert", "sand"),
+    "city_night": ("night street", "asphalt"), "dark_studio": ("studio", "concrete floor"), "blood_vessel": ("", ""), "skin_section": ("", ""),
+    "indoor_room": ("garage", "concrete floor"), "underwater": ("lake", "sand"),
+}
+
+FX_LIST = ["xray", "sparks", "smoke", "mist", "drops", "flash", "shake", "glow", "slither", "shed", "punch", "lightning", "rain",
+           "drive", "stop", "cut", "squeeze", "platelets", "fibrin", "trap", "breakoff", "sleep", "pain", "grab", "zoomin",
+           "touch", "ouch", "splinter_in", "tweezers", "germs", "immune", "swell", "pus", "push", "popout", "heal",
+           "transfuse", "antibodies", "clump", "burst"]
+HOOK_FX = ("sleep", "pain", "grab", "zoomin", "touch", "ouch")
+PROCEDURAL = {"red blood cell": "rbc", "blood cell": "rbc", "erythrocyte": "rbc", "rbc": "rbc", "platelet": "platelet",
+              "mpfb": "human", "makehuman": "human", "splinter": "splinter"}
+
+def procedural_kind(search):
+    s = (search or "").lower()
+    for k, v in PROCEDURAL.items():
+        if k in s: return v
+    return None
+FX_WORDS = {
+    "xray":    ["inside", "x-ray", "xray", "internal", "beneath", "under the skin", "cross section", "cross-section",
+                "cylinder", "chamber", "organ", "andar"],
+    "sparks":  ["spark", "ignit", "electric", "short circuit", "weld", "chingari"],
+    "smoke":   ["smoke", "burn", "exhaust", "soot", "dhuan", "dhuaan"],
+    "mist":    ["spray", "mist", "vapor", "vapour", "steam", "fog", "inject", "atomi"],
+    "drops":   ["drip", "drop", "pour", "liquid", "leak", "fuel", "water", "oil", "blood"],
+    "flash":   ["explod", "explosion", "bang", "blast", "boom", "dhamaka", "fire"],
+    "shake":   ["shake", "shaking", "knock", "crash", "vibrat", "rattl", "impact", "slam", "jolt"],
+    "glow":    ["glow", "heat", "hot", "red-hot", "light up"],
+    "slither": ["slither", "crawl", "glide", "wriggl", "rub", "rubs", "rubbing", "slide"],
+    "shed":    ["shed", "peel", "old skin", "molt", "moult", "ecdysis"],
+    "lightning": ["lightning", "thunderbolt", "bolt", "struck", "zap", "bijli"],
+    "rain":    ["rain", "storm", "downpour", "baarish"],
+    "cut":     ["cut", "wound", "torn", "tear", "injur", "bleed"],
+    "squeeze": ["squeez", "constrict", "tighten", "narrow", "clamp"],
+    "platelets": ["platelet"],
+    "fibrin":  ["fibrin", "thread", "mesh", "net", "web", "strand"],
+    "trap":    ["trap", "caught", "stuck", "tangle"],
+    "breakoff": ["breaks off", "break off", "broke off", "piece of", "a piece", "embol"],
+    "drive":   ["driving", "drives", "drive", "speeding", "cruising", "on the highway", "chal rahi"],
+    "stop":    ["stops", "stopped", "stall", "stalls", "brake", "brakes", "halt", "pull over", "ruk"],
+}
+
+SCRIPT_HELP = """# SHORTS STUDIO SCRIPT  (# wali lines ignore hoti hain)
+# Upar ki lines setting hain, neeche apni voiceover script likho. Har sentence = ek shot.
+TOPIC: How does a snake shed its skin?
+TEMPLATE: how_it_works
+HERO: realistic snake | 1.3
+PROP: fallen tree log | 1.6
+# INSIDE: snake skeleton | 1.3        <- sirf X-ray shot mein dikhega
+# ENV: forest_floor                   <- khali chhodo toh template wala (blood_vessel = body ke andar)
+# HOOK: sleep_pain | leg              <- insaan wala hook: so raha -> dard -> haath rakhta -> camera body ke andar
+# ACTOR: mpfb man | 1.78              <- free MakeHuman insaan (woman / old man / indian man bhi likh sakte ho)
+#   real human motion (free CMU mocap, auto-download) on a hook shot: {fx:mocap_scared} mocap_crying mocap_fall mocap_hurt_stomach mocap_limp ...
+#   hook fx: {fx:sleep} {fx:pain} {fx:grab} {fx:zoomin}   body fx: {fx:cut} {fx:squeeze} {fx:platelets} {fx:fibrin} {fx:trap}
+# Tags (optional, sentence mein kahin bhi):  {cam:low_track}  {fx:sparks,shake}  {t:2.5}
+#   cameras: macro_push macro_orbit side_track low_track focus_pull pull_back top_down whip_in
+#   fx: xray sparks smoke mist drops flash shake glow slither shed punch
+# FX khud bhi pakde jaate hain words se (spray->mist, explode->flash, inside->xray, shed->shed ...)
+
+When a snake's skin gets too tight, it doesn't tear it off. It rubs its nose on something rough.
+The old skin splits right at the lips. Then the snake slowly crawls forward.
+Inside, a thin layer of fluid separates the old skin from the new one.
+The skin peels back inside out, like pulling off a sock.
+Even the clear scale over its eyes comes off.
+And the snake leaves behind a perfect ghost of itself.
+"""
+
+TAG_RE = re.compile(r"\{([^}]*)\}")
+
+def _num(v, default):
+    try: return float(v)
+    except Exception: return default
+
+def parse_script(text, p):
+    meta = {"topic": p.topic, "template": p.template, "env": "", "hero": None, "props": [], "inside": [], "title": "",
+            "hook": None, "actor": None}
+    body = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"): continue
+        m = re.match(r"^(TOPIC|TEMPLATE|ENV|HERO|PROP|INSIDE|TITLE|HOOK|ACTOR)\s*:\s*(.*)$", line, re.I)
+        if m:
+            k, v = m.group(1).upper(), m.group(2).strip()
+            if k == "TOPIC": meta["topic"] = v
+            elif k == "TEMPLATE": meta["template"] = v if v in TEMPLATES else meta["template"]
+            elif k == "ENV": meta["env"] = v if v in ENVS else ""
+            elif k == "TITLE": meta["title"] = v
+            elif k == "HOOK" and v:
+                parts = [x.strip().lower() for x in v.split("|")]
+                meta["hook"] = {"type": parts[0] or "sleep_pain", "part": parts[1] if len(parts) > 1 and parts[1] else "leg"}
+            elif k == "ACTOR" and v:
+                parts = [x.strip() for x in v.split("|")]
+                meta["actor"] = {"search": parts[0], "size": _num(parts[1], 1.8) if len(parts) > 1 else 1.8}
+            elif v:
+                parts = [x.strip() for x in v.split("|")]
+                item = {"search": parts[0], "size": _num(parts[1], 1.0) if len(parts) > 1 else 1.0}
+                if k == "HERO": meta["hero"] = item
+                elif k == "PROP": meta["props"].append(item)
+                else: meta["inside"].append(item)
+            continue
+        body.append(line)
+    return meta, body
+
+def _words(s): return len(TAG_RE.sub("", s).split())
+
+SHOT_WORDS = 6     # Zack pacing: a new shot every ~1.5-2.2 s of narration
+WEAK_END = {"a", "an", "the", "its", "of", "from", "to", "over", "in", "on", "at", "and", "his", "her", "their",
+            "your", "my", "with", "into", "like", "by", "for", "that", "this", "is", "was", "it"}
+
+def _split_long(s, maxw=SHOT_WORDS):
+    if _words(s) <= maxw + 1: return [s]
+    tags = TAG_RE.findall(s)
+    if tags:                       # a sentence's tags fire at its FIRST chunk; other chunks get no auto-FX
+        parts = _split_long(re.sub(r"\s+", " ", TAG_RE.sub("", s)).strip(), maxw)
+        has_fx = any(t.strip().lower().startswith("fx") or ":" not in t for t in tags)
+        parts[0] = parts[0] + " " + " ".join("{%s}" % t for t in tags)
+        return [parts[0]] + [q + (" {fx:}" if has_fx else "") for q in parts[1:]]
+    out, buf = [], ""
+    for c in re.split(r"(?<=[,;:])\s+", s):
+        if buf and _words(buf) >= 3 and _words(buf + " " + c) > maxw: out.append(buf); buf = c
+        else: buf = (buf + " " + c).strip()
+    if buf: out.append(buf)
+    res = []
+    for b in out:
+        w = b.split()
+        while sum(1 for x in w if not x.startswith("{")) > maxw + 1:
+            k = maxw if len(w) - maxw >= 3 else max(3, len(w) - 3)
+            while k > 3 and w[k - 1].lower().strip(",.") in WEAK_END: k -= 1     # never cut after "a / the / its ..."
+            res.append(" ".join(w[:k])); w = w[k:]
+        res.append(" ".join(w))
+    if len(res) > 1 and _words(res[-1]) < 3:
+        last = res.pop(); res[-1] = res[-1] + " " + last
+    return res
+
+def split_sentences(lines):
+    """Per line: sentence ends at . ! ?  A {tag} right after a sentence belongs to that sentence;
+    a {tag} at the very start of a line belongs to the first sentence of that line."""
+    if isinstance(lines, str): lines = [lines]
+    out = []
+    for line in lines:
+        frags = [f.strip() for f in re.split(r"(?<=[.!?\u2026])\s+(?=\S)", line) if f.strip()]
+        sents = []
+        for j, f in enumerate(frags):
+            lead = re.match(r"^((?:\{[^}]*\}\s*)+)(.*)$", f)
+            if lead and j > 0 and sents:
+                sents[-1] = sents[-1] + " " + lead.group(1).strip(); f = lead.group(2).strip()
+            if not f: continue
+            if _words(f) == 0 and sents: sents[-1] += " " + f; continue
+            sents.append(f)
+        for s in sents:
+            if _words(s) == 0:
+                if out: out[-1] += " " + s
+                continue
+            out += _split_long(s)
+    return out
+
+def detect_fx(text):
+    low = text.lower()
+    def hit(w):   # short words must match whole ("rub" != "rubber"), long ones may be prefixes ("explod" -> exploded)
+        return re.search(r"\b" + re.escape(w) + (r"\b" if len(w) <= 4 else ""), low)
+    return [fx for fx, words in FX_WORDS.items() if any(hit(w) for w in words)]
+
+def make_titles(topic, given=""):
+    t = re.sub(r"\s+", " ", topic or "").strip().rstrip("?.! ")
+    if not t: t = "This"
+    T = t[:1].upper() + t[1:]; lc = t[:1].lower() + t[1:]
+    ever = ["Ever Wondered " + lc + "?"] if lc.startswith(("what happens", "what if")) else []
+    opts = ([given] if given else []) + [T + "?"] + ever + ["Watch This: " + T + "?",
+                                          T + "? \U0001F92F", "Nobody Tells You This: " + T + "?"]
+    out = []
+    for o in opts:
+        o = o.strip()
+        if len(o) > 60: continue
+        if o and o not in out: out.append(o)
+    return (out or [T[:59] + "?"])[:5]
+
+def plan_from_script(text, p):
+    meta, body = parse_script(text, p)
+    tpl = TEMPLATES.get(meta["template"]) or TEMPLATES["how_it_works"]
+    sents = split_sentences(body)
+    if not sents: raise RuntimeError("Script khali hai - SS_SCRIPT mein voiceover likho")
+    hero = meta["hero"] or ({"search": p.hero_search.strip(), "size": p.hero_size} if p.hero_search.strip() else None)
+    shots, t, prev, cyc = [], 0.0, None, 0
+    for i, s in enumerate(sents):
+        tags = {}
+        for tg in TAG_RE.findall(s):
+            for part in tg.split(";"):
+                if ":" in part:
+                    k, v = part.split(":", 1); tags[k.strip().lower()] = v.strip()
+                elif part.strip():
+                    tags["fx"] = (tags.get("fx", "") + "," + part.strip()).strip(",")
+        clean = TAG_RE.sub("", s).strip()
+        dur = _num(tags.get("t"), None) or max(1.2, len(clean.split()) / 2.8)
+        fx = [x.strip().lower() for x in tags["fx"].split(",")] if "fx" in tags else detect_fx(clean)
+        fx = [x for x in fx if x in FX_LIST]
+        cam = tags.get("cam")
+        if cam not in CAM_PRESETS:
+            if i == 0: cam = tpl["hook"]
+            elif i == len(sents) - 1 and len(sents) > 2: cam = tpl["end"]
+            elif "xray" in fx: cam = "macro_orbit" if prev != "macro_orbit" else "focus_pull"
+            else:
+                cam = tpl["cams"][cyc % len(tpl["cams"])]; cyc += 1
+                if cam == prev: cam = tpl["cams"][cyc % len(tpl["cams"])]; cyc += 1
+        if shots and any(x in HOOK_FX for x in shots[-1]["fx"]) and not fx and clean[:1].islower():
+            shots[-1]["end"] = round(t + dur, 2); shots[-1]["narration"] += " " + clean; shots[-1]["action"] = shots[-1]["narration"]
+            t += dur; continue                       # keep the rest of a hook sentence on the same (human) shot
+        shots.append({"start": round(t, 2), "end": round(t + dur, 2), "camera": cam,
+                      "subject": hero["search"] if hero else "", "action": clean, "narration": clean, "fx": fx})
+        t += dur; prev = cam
+    if tpl.get("xray_mid") and len(shots) >= 4 and not any("xray" in sh["fx"] for sh in shots):
+        mid = shots[len(shots) // 2]; mid["fx"].append("xray"); mid["camera"] = "macro_orbit"
+    hook = meta.get("hook")
+    if hook:                                     # human hook: sleep -> pain -> grab -> zoom into the body
+        if not any(x in HOOK_FX for sh in shots for x in sh["fx"]):
+            seq = ("touch", "ouch", "zoomin") if hook.get("type") == "touch_pain" else ("sleep", "pain", "grab", "zoomin")
+            for j, x in enumerate(seq):
+                if j < len(shots) - 2: shots[j]["fx"] = [x]
+        for sh in shots:
+            if "pain" in sh["fx"] or "ouch" in sh["fx"]:
+                for x in ("shake", "punch"):
+                    if x not in sh["fx"]: sh["fx"].append(x)
+            if any(x in HOOK_FX for x in sh["fx"]): sh["camera"] = "hook"
+    elif "punch" not in shots[0]["fx"]: shots[0]["fx"].append("punch")          # Zack-style snap zoom on the hook
+    env = meta["env"] or tpl["env"]
+    hq, tq = ENV_ASSETS.get(env, ENV_ASSETS["forest_floor"])
+    subjects = []
+    if hero: subjects.append({"name": hero["search"], "search": hero["search"], "kind": "model", "size_m": hero["size"], "role": "hero"})
+    for it in meta["props"]: subjects.append({"name": it["search"], "search": it["search"], "kind": "model", "size_m": it["size"], "role": "prop"})
+    for it in meta["inside"]: subjects.append({"name": it["search"], "search": it["search"], "kind": "model", "size_m": it["size"], "role": "inside"})
+    if hook:
+        act = meta.get("actor") or {"search": "mpfb man", "size": 1.78}
+        subjects.append({"name": act["search"], "search": act["search"], "kind": "model", "size_m": act["size"], "role": "actor"})
+    topic = meta["topic"] or sents[0][:60]
+    stop = {"what", "happens", "does", "with", "your", "this", "that", "into", "when", "how", "why", "from"}
+    words = [w for w in re.findall(r"[a-z]+", topic.lower()) if len(w) > 3 and w not in stop]
+    used = sorted({f for sh in shots for f in sh["fx"]})
+    return {
+        "project_name": slug(topic), "template": meta["template"], "titles": make_titles(topic, meta["title"]),
+        "hooks": [TAG_RE.sub("", sents[0]).strip(), "Open on an extreme macro of the %s" % (hero["search"] if hero else "subject"),
+                  "Start mid-action with fast camera push-in"],
+        "environment": env, "subjects": subjects, "hook": hook,
+        "assets": [a for a in ({"search": hq, "kind": "hdri"}, {"search": tq, "kind": "texture"}) if a["search"]],
+        "shots": shots, "voiceover": " ".join(TAG_RE.sub("", s).strip() for s in sents),
+        "description": "%s? Watch till the end. 3D animation explained. #shorts" % topic.rstrip("?"),
+        "hashtags": ["#shorts", "#3danimation", "#science"] + ["#" + w for w in words[:4]],
+        "tags": words + ["3d animation", "explained", "shorts"],
+        "sound": ["FX sound auto: " + ", ".join(used)] if used else [],
+        "facts_to_verify": ["Har fact ek baar Google par confirm kar lo before upload"],
+    }
+
+class SS_OT_new_script(bpy.types.Operator):
+    bl_idname = "ss.new_script"; bl_label = "Script likho / kholo"
+    bl_description = "SS_SCRIPT text kholta hai (pehli baar example ke saath). Apni voiceover yahan paste karo"
+    def execute(self, ctx):
+        if not bpy.data.texts.get("SS_SCRIPT"): text_block("SS_SCRIPT", SCRIPT_HELP)
+        return bpy.ops.ss.open_text(name="SS_SCRIPT")
+
+def read_script_to_plan():
+    t = bpy.data.texts.get("SS_SCRIPT")
+    if not t: raise RuntimeError("Pehle 'Script likho / kholo' dabao aur script paste karo")
+    plan = plan_from_script(t.as_string(), S())
+    p = S(); p.project_name = plan["project_name"]; p.title = plan["titles"][0] if plan["titles"] else ""
+    text_block("SS_PLAN", json.dumps(plan, indent=2, ensure_ascii=False)); write_package(plan)
+    return plan
+
+class SS_OT_read_script(bpy.types.Operator):
+    bl_idname = "ss.read_script"; bl_label = "1. Script padho (bina AI)"
+    bl_description = "Aapki script se shots, timing, cameras, FX, titles, hashtags banata hai - AI ke bina"
+    def execute(self, ctx):
+        try: plan = read_script_to_plan()
+        except Exception as e: self.report({"ERROR"}, str(e)); return {"CANCELLED"}
+        fx = sorted({f for sh in plan["shots"] for f in sh["fx"]})
+        set_status("Plan ready: %d shots, %.1fs, FX: %s" % (len(plan["shots"]), plan["shots"][-1]["end"], ", ".join(fx) or "none"))
+        return {"FINISHED"}
+
+# --------------------------------------------------------------------------------------
+# 5) FX BLOCKS (x-ray, particles, lights, camera shake, slither along a path, skin shed)
+# --------------------------------------------------------------------------------------
+
+def body_meshes(root):
+    if not root: return []
+    return [o for o in root.children_recursive if o.type == "MESH" and not o.name.startswith(("XR_", "OLD_"))
+            and not o.get("ss_inside")]
+
+def inside_objects(root):
+    return [o for o in root.children_recursive if o.get("ss_inside")] if root else []
+
+def bbox_world(objs, evaluated=False):
+    from mathutils import Vector
+    dg = bpy.context.evaluated_depsgraph_get() if evaluated else None
+    pts = []
+    for o in objs:
+        oe = o.evaluated_get(dg) if dg else o
+        mw = oe.matrix_world
+        pts += [mw @ Vector(c) for c in oe.bound_box]
+    if not pts: return None, None
+    return (Vector([min(q[i] for q in pts) for i in range(3)]), Vector([max(q[i] for q in pts) for i in range(3)]))
+
+def _sock(node, names, val):
+    for n in names:
+        if n in node.inputs:
+            try: node.inputs[n].default_value = val; return True
+            except Exception: pass
+    return False
+
+def principled_mat(name, col, rough=0.5, alpha=1.0, emit=None, emit_strength=0.0, transmission=0.0, ior=1.45):
+    m = D.materials.get(name) or D.materials.new(name)
+    try: m.use_nodes = True
+    except Exception: pass
+    nt = m.node_tree; nt.nodes.clear()
+    o = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(b.outputs[0], o.inputs["Surface"])
+    b.inputs["Base Color"].default_value = (*col, 1); b.inputs["Roughness"].default_value = rough
+    b.inputs["Alpha"].default_value = alpha
+    _sock(b, ["IOR"], ior)
+    if transmission: _sock(b, ["Transmission Weight", "Transmission"], transmission)
+    if emit:
+        _sock(b, ["Emission Color", "Emission"], (*emit, 1)); _sock(b, ["Emission Strength"], emit_strength)
+    if alpha < 1 or transmission:
+        try: m.surface_render_method = "BLENDED"
+        except Exception:
+            try: m.blend_method = "BLEND"
+            except Exception: pass
+    return m
+
+def _cyl_obj(name, C, radius, depth, verts=16):
+    import bmesh
+    bm = bmesh.new(); bmesh.ops.create_cone(bm, cap_ends=True, segments=verts, radius1=radius, radius2=radius, depth=depth)
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    for p in me.polygons: p.use_smooth = True
+    o = D.objects.new(name, me); C.objects.link(o); return o
+
+def _icosphere_mesh(name, subdiv=2):
+    import bmesh
+    me = D.meshes.get(name)
+    if me: return me
+    bm = bmesh.new(); bmesh.ops.create_icosphere(bm, subdivisions=subdiv, radius=1.0)
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    for f in me.polygons: f.use_smooth = True
+    return me
+
+def particle_fx(name, loc, radius, f0, f_emit_end, count, speed, rand, gravity, life, mat, inst_r,
+                size_rand=0.5, brownian=0.0, drag=0.0, up=0.0):
+    lib = coll("SS_LIB"); F = coll("SS_FX")
+    src = D.objects.get(name + "_SRC")
+    if src is None:
+        src = D.objects.new(name + "_SRC", _icosphere_mesh("SS_FX_ico", 2)); lib.objects.link(src)
+    src.data = src.data if src.data.name == name + "_SRCME" else src.data.copy()
+    src.data.name = name + "_SRCME"; src.data.materials.clear(); src.data.materials.append(mat)
+    src.location = (0, 0, -60)                       # source lives far under the ground, only instances are seen
+    em = D.objects.get(name)
+    if em is None:
+        em = D.objects.new(name, _icosphere_mesh("SS_FX_emitter", 1)); F.objects.link(em)
+    em.location = loc; em.scale = (radius,) * 3
+    for md in list(em.modifiers): em.modifiers.remove(md)
+    pmd = em.modifiers.new("P", "PARTICLE_SYSTEM")
+    st = D.particles.new(name + "_PS"); pmd.particle_system.settings = st
+    st.count = int(count)
+    st.frame_end = float(max(f_emit_end, f0 + 1)); st.frame_start = float(f0)
+    st.lifetime = life; st.lifetime_random = 0.4
+    st.emit_from = "FACE"; st.normal_factor = speed; st.factor_random = rand
+    if up: st.object_align_factor = (0, 0, up)
+    st.effector_weights.gravity = gravity
+    st.brownian_factor = brownian; st.drag_factor = drag
+    st.render_type = "OBJECT"; st.instance_object = src
+    st.particle_size = inst_r; st.size_random = size_rand
+    try: st.use_render_emitter = False
+    except Exception: pass
+    for a in ("show_instancer_for_render", "show_instancer_for_viewport"):
+        try: setattr(em, a, False)
+        except Exception: pass
+    try: st.display_percentage = 40
+    except Exception: pass
+    return em
+
+def fx_sparks(f0, f1, c, s):
+    m = principled_mat("SS_Spark", (1.0, 0.5, 0.1), emit=(1.0, 0.55, 0.15), emit_strength=60.0)
+    particle_fx("SS_FX_Sparks_%d" % f0, c, 0.03 * s, f0, min(f1, f0 + 12), 260, 1.6 * s, 1.2 * s, 1.0, 14, m, 0.0035 * s, 0.6, drag=0.1)
+
+def fx_smoke(f0, f1, c, s):
+    m = principled_mat("SS_Smoke", (0.08, 0.08, 0.08), rough=1.0, alpha=0.12)
+    particle_fx("SS_FX_Smoke_%d" % f0, c, 0.05 * s, f0, f1, 160, 0.1 * s, 0.1 * s, -0.03, 55, m, 0.07 * s, 0.7,
+                brownian=0.15 * s, drag=0.3, up=0.25 * s)
+
+def fx_mist(f0, f1, c, s):
+    m = principled_mat("SS_Mist", (0.9, 0.92, 0.95), rough=1.0, alpha=0.07)
+    particle_fx("SS_FX_Mist_%d" % f0, c, 0.03 * s, f0, f1, 220, 0.6 * s, 0.4 * s, 0.05, 35, m, 0.025 * s, 0.7,
+                brownian=0.05 * s, drag=0.6)
+
+def fx_drops(f0, f1, c, s):
+    m = principled_mat("SS_Liquid", (0.85, 0.9, 1.0), rough=0.05, transmission=1.0, ior=1.33)
+    top = (c[0], c[1], c[2] + 0.25 * s)
+    particle_fx("SS_FX_Drops_%d" % f0, top, 0.04 * s, f0, f1, max(20, int((f1 - f0) * 0.9)), 0.05 * s, 0.05 * s, 1.0, 30, m, 0.008 * s, 0.3)
+
+def _light(name, kind, loc, color, soft):
+    ld = D.lights.get(name) or D.lights.new(name, kind); ld.color = color
+    try: ld.shadow_soft_size = soft
+    except Exception: pass
+    o = D.objects.get(name) or D.objects.new(name, ld)
+    if o.name not in coll("SS_FX").objects: coll("SS_FX").objects.link(o)
+    o.location = loc
+    return ld, o
+
+def fx_flash(f0, f1, c, s):
+    ld, o = _light("SS_FX_Flash_%d" % f0, "POINT", c, (1.0, 0.6, 0.25), 0.2 * s)
+    ld.animation_data_clear(); peak = 3000.0 * max(s, 0.1) ** 2
+    for fr, e in ((1, 0), (max(1, f0 - 1), 0), (f0, peak), (f0 + 3, peak * 0.5), (f0 + 12, 0)):
+        ld.energy = e; ld.keyframe_insert("energy", frame=fr)
+    fx_sparks(f0, f1, c, s); fx_smoke(f0 + 2, min(f1, f0 + 40), c, s)
+
+def fx_lightning(f0, f1, c, s):
+    """Jagged emissive bolt (main + branches) from the sky to point c, 3-frame strike + re-strike flicker, flash, sparks, smoke."""
+    from mathutils import Vector
+    rnd = random.Random(f0 * 7 + 1)
+    end = Vector(c); H = 14.0 * s
+    start = end + Vector((rnd.uniform(-0.25, 0.25) * H, rnd.uniform(-0.1, 0.25) * H, H))
+    name = "SS_FX_Bolt_%d" % f0
+    cu = D.curves.get(name) or D.curves.new(name, "CURVE"); cu.splines.clear(); cu.dimensions = "3D"
+    cu.bevel_depth = 0.015 * s + 0.004; cu.bevel_resolution = 1
+    def bolt(a, b, segs, jit, taper=1.0):
+        sp = cu.splines.new("POLY"); sp.points.add(segs); pts = []
+        for i in range(segs + 1):
+            t = i / segs; off = 0 if i in (0, segs) else jit * (1.0 - 0.6 * t)
+            p = a.lerp(b, t) + Vector((rnd.uniform(-1, 1) * off, rnd.uniform(-1, 1) * off, rnd.uniform(-0.3, 0.3) * off))
+            sp.points[i].co = (p.x, p.y, p.z, 1.0); sp.points[i].radius = taper * (1.0 - 0.5 * t); pts.append(p)
+        return pts
+    main = bolt(start, end, 46, 0.035 * H)
+    for _ in range(4):
+        k = rnd.randint(6, 30); a = main[k]
+        b = a + Vector((rnd.uniform(-0.25, 0.25) * H, rnd.uniform(-0.25, 0.25) * H, -rnd.uniform(0.1, 0.3) * H))
+        bolt(a, b, 14, 0.02 * H, 0.45)
+    o = D.objects.get(name) or D.objects.new(name, cu)
+    if o.name not in coll("SS_FX").objects: coll("SS_FX").objects.link(o)
+    m = principled_mat("SS_Bolt", (0.75, 0.85, 1.0), emit=(0.75, 0.85, 1.0), emit_strength=120.0)
+    cu.materials.clear(); cu.materials.append(m)
+    o.animation_data_clear()
+    def vis(f, v):
+        o.hide_render = not v; o.hide_viewport = not v
+        o.keyframe_insert("hide_render", frame=f); o.keyframe_insert("hide_viewport", frame=f)
+    vis(1, False); vis(f0, True); vis(f0 + 3, False); vis(f0 + 5, True); vis(f0 + 7, False)
+    ld, lo = _light(name + "_L", "POINT", tuple(end + Vector((0, 0, 0.6 * s))), (0.75, 0.85, 1.0), 0.5 * s)
+    ld.animation_data_clear(); peak = 9000.0 * max(s, 0.1) ** 2
+    for fr, e in ((1, 0), (max(1, f0 - 1), 0), (f0, peak), (f0 + 3, 0), (f0 + 5, peak * 0.7), (f0 + 7, 0)):
+        ld.energy = e; ld.keyframe_insert("energy", frame=fr)
+    fx_sparks(f0, f1, c, s * 0.6); fx_smoke(f0 + 2, min(f1, f0 + 45), c, s * 0.5)
+
+def fx_rain(frames, c, s):
+    """Whole-shot rain: thin stretched drops falling over the subject."""
+    m = principled_mat("SS_Rain", (0.85, 0.9, 1.0), rough=0.1, alpha=0.25)
+    src = D.objects.get("SS_FX_RainDrop")
+    if src is None:
+        src = D.objects.new("SS_FX_RainDrop", _icosphere_mesh("SS_FX_ico", 2)); coll("SS_LIB").objects.link(src)
+        src.data = src.data.copy(); src.data.materials.clear(); src.data.materials.append(m)
+    src.location = (0, 0, -60); src.scale = (1, 1, 14)
+    em = particle_fx("SS_FX_Rain", (c[0], c[1], c[2] + 4.0 * s), 1.0, 1, frames, int(900 * frames / 30), 0.0, 0.0, 1.0, 40, m, 0.0012 * s + 0.0008, 0.3, up=-7.0 * s)
+    em.scale = (3.0 * s, 3.0 * s, 0.01)
+    ps = em.particle_systems[0].settings; ps.instance_object = src
+    try: ps.use_rotations = True; ps.rotation_mode = "VEL"
+    except Exception: pass
+
+DRIVE_SPEED = 8.0          # m/s (~29 km/h): fast enough to read as driving, slow enough for close shots
+
+def _front_sign(root):
+    """+1 if the subject faces +X, -1 if it faces -X (looks for 'front'/'head' vs 'rear'/'tail'/'boot' parts)."""
+    fr, rr = [], []
+    for o in body_meshes(root):
+        n = o.name.lower()
+        c = sum((o.matrix_world @ __import__("mathutils").Vector(b) for b in o.bound_box), __import__("mathutils").Vector()) / 8
+        if "front" in n or "head" in n or "bonnet" in n or "hood" in n: fr.append(c.x)
+        elif "rear" in n or "tail" in n or "boot" in n or "trunk" in n: rr.append(c.x)
+    if fr and rr: return 1.0 if sum(fr) / len(fr) > sum(rr) / len(rr) else -1.0
+    return 1.0
+
+def _wheels(root):
+    """Wheel pivots: objects/empties named wheel/tire/tyre whose children (or itself) are meshes; not body panels."""
+    out = []
+    for o in [root] + list(root.children_recursive):
+        n = o.name.lower()
+        if o.name.startswith(("XR_", "OLD_")) or "dummy" in n: continue
+        if re.match(r"^(wheel|tire|tyre)(\b|[._ ]|_?(lf|rf|lr|rr|fl|fr|rl|bl|br)|\d)", n):
+            if o.type == "EMPTY" and not any(c.type == "MESH" for c in o.children_recursive): continue
+            par, chain = o.parent, []
+            while par is not None: chain.append(par); par = par.parent
+            if any(p in out for p in chain): continue
+            out.append(o)
+    return out
+
+def _spin_axis_and_radius(w):
+    """Local axis index with the smallest extent (the axle) and the wheel radius, measured in the pivot's own space."""
+    from mathutils import Vector
+    inv = w.matrix_world.inverted(); pts = []
+    for m in [w] + list(w.children_recursive):
+        if m.type != "MESH" or m.name.startswith("XR_"): continue
+        M = inv @ m.matrix_world
+        pts += [M @ Vector(b) for b in m.bound_box]
+    if not pts: return None, 0
+    ext = [max(p[i] for p in pts) - min(p[i] for p in pts) for i in range(3)]
+    ax = ext.index(min(ext)); r = max(ext) / 2
+    sc = w.matrix_world.to_scale()
+    return ax, r * max(abs(sc[0]), abs(sc[1]), abs(sc[2]))
+
+def fx_drive(root, hero, f_go, f_stop, frames, fps=30, speed=DRIVE_SPEED):
+    """Hero drives along its facing direction from f_go, brakes smoothly at f_stop. Wheels spin to match the road speed."""
+    sgn = _front_sign(root); brake = int(1.2 * fps)
+    def x_at(f):
+        if f <= f_go: return 0.0
+        t = (min(f, f_stop) - f_go) / fps if f_stop else (f - f_go) / fps
+        x = speed * t
+        if f_stop and f > f_stop:
+            tau = min(f - f_stop, brake) / fps; T = brake / fps
+            x += speed * tau - speed * tau * tau / (2 * T)
+        return x
+    total = x_at(frames + 1)
+    base = root.location.copy(); hb = hero.location.copy()
+    for f in list(range(1, frames + 1, 3)) + [frames]:
+        d = sgn * x_at(f)
+        root.location.x = base.x + d; root.keyframe_insert("location", index=0, frame=f)
+        hero.location.x = hb.x + d; hero.keyframe_insert("location", index=0, frame=f)
+    root.location = base; hero.location = hb
+    for ob in (root, hero):
+        for fc in fcurves(ob):
+            if fc.data_path == "location":
+                for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+    spun = 0
+    for w in _wheels(root):
+        ax, r = _spin_axis_and_radius(w)
+        if ax is None or r <= 0: continue
+        mode = {0: "XYZ", 1: "YXZ", 2: "ZXY"}[ax]               # make the axle the innermost (local) rotation
+        mat = w.matrix_basis.to_3x3(); w.rotation_mode = mode; w.rotation_euler = mat.to_euler(mode)
+        a0 = w.rotation_euler[ax]
+        from mathutils import Vector
+        e = Vector((0, 0, 0)); e[ax] = 1.0
+        ay = (w.matrix_world.to_3x3() @ e).normalized().y      # rolling toward +X = positive turn about world +Y
+        turn = 1.0 if ay >= 0 else -1.0
+        for f in list(range(1, frames + 1, 3)) + [frames]:
+            w.rotation_euler[ax] = a0 + turn * sgn * x_at(f) / r; w.keyframe_insert("rotation_euler", index=ax, frame=f)
+        w.rotation_euler[ax] = a0
+        for fc in fcurves(w):
+            for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+        spun += 1
+    return total, spun
+
+def stick_to(root, objs):
+    """Things that belong to the moving hero (focus points, FX emitters, bolts, lights) travel with it."""
+    sc = bpy.context.scene; keep = sc.frame_current; sc.frame_set(1); bpy.context.view_layer.update()
+    inv = root.matrix_world.inverted()
+    for o in objs:
+        if o is None or o.parent is not None: continue
+        o.parent = root; o.matrix_parent_inverse = inv
+    sc.frame_set(keep)
+
+def _box(name, loc, dims, mat, coll_):
+    import bmesh
+    me = D.meshes.new(name); bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=dims, verts=bm.verts)          # real metres in the mesh -> textures keep their size
+    bm.to_mesh(me); bm.free()
+    o = D.objects.new(name, me); coll_.objects.link(o); o.location = loc
+    me.materials.append(mat); return o
+
+def city_materials():
+    road = D.materials.get("SS_GroundMat")
+    side = principled_mat("SS_Sidewalk", (0.09, 0.09, 0.095), rough=0.55)
+    line = principled_mat("SS_RoadLine", (0.8, 0.78, 0.7), rough=0.4)
+    pole = principled_mat("SS_Pole", (0.03, 0.03, 0.035), rough=0.4)
+    lamp = principled_mat("SS_Lamp", (1.0, 0.75, 0.45), emit=(1.0, 0.72, 0.42), emit_strength=25.0)
+    m = D.materials.get("SS_Facade") or D.materials.new("SS_Facade")
+    try: m.use_nodes = True
+    except Exception: pass
+    nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    b.inputs["Base Color"].default_value = (0.035, 0.035, 0.04, 1); b.inputs["Roughness"].default_value = 0.7
+    tc = nt.nodes.new("ShaderNodeTexCoord"); br = nt.nodes.new("ShaderNodeTexBrick")
+    for k, v in (("Scale", 1.0), ("Mortar Size", 0.75), ("Brick Width", 2.4), ("Row Height", 3.2), ("Mortar Smooth", 0.0)):
+        if k in br.inputs: br.inputs[k].default_value = v
+    br.inputs["Color1"].default_value = (1, 1, 1, 1); br.inputs["Color2"].default_value = (1, 1, 1, 1)
+    br.inputs["Mortar"].default_value = (0, 0, 0, 1)
+    try: br.offset = 0.0; br.squash = 1.0
+    except Exception: pass
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ"); lk(tc.outputs["Object"], sep.inputs[0])
+    uu = nt.nodes.new("ShaderNodeMath"); uu.operation = "ADD"; lk(sep.outputs[0], uu.inputs[0]); lk(sep.outputs[1], uu.inputs[1])
+    cmb = nt.nodes.new("ShaderNodeCombineXYZ"); lk(uu.outputs[0], cmb.inputs[0]); lk(sep.outputs[2], cmb.inputs[1])
+    lk(cmb.outputs[0], br.inputs["Vector"])          # facades are vertical: windows run along (x+y, z), not (x, y)
+    nz = nt.nodes.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 1.7; lk(tc.outputs["Object"], nz.inputs["Vector"])
+    gt = nt.nodes.new("ShaderNodeMath"); gt.operation = "GREATER_THAN"; gt.inputs[1].default_value = 0.52; lk(nz.outputs["Fac"], gt.inputs[0])
+    mul = nt.nodes.new("ShaderNodeMath"); mul.operation = "MULTIPLY"; lk(br.outputs["Color"], mul.inputs[0]); lk(gt.outputs[0], mul.inputs[1])
+    mul2 = nt.nodes.new("ShaderNodeMath"); mul2.operation = "MULTIPLY"; mul2.inputs[1].default_value = 6.0; lk(mul.outputs[0], mul2.inputs[0])
+    lk(mul2.outputs[0], b.inputs["Emission Strength"])
+    try: b.inputs["Emission Color"].default_value = (1.0, 0.78, 0.5, 1)
+    except Exception: pass
+    lk(b.outputs[0], out.inputs["Surface"])
+    return road, side, line, pole, lamp, m
+
+def block_city(x0, x1, half_road=4.5, seed=7):
+    """Night street along X from x0 to x1: sidewalks + curbs, dashed centre line, lamp posts with warm lights,
+    and rows of buildings with randomly lit windows on both sides. Real-world metres."""
+    C = coll("SS_CITY"); rnd = random.Random(seed)
+    for o in list(C.objects): D.objects.remove(o, do_unlink=True)
+    road, side, line, pole, lamp, fac = city_materials()
+    L = x1 - x0; cx = (x0 + x1) / 2
+    for sgn in (-1, 1):
+        _box("SS_Sidewalk_%d" % sgn, (cx, sgn * (half_road + 1.75), 0.075), (L, 3.5, 0.15), side, C)
+    x = x0
+    while x < x1:
+        _box("SS_Line_%d" % int(x * 10), (x + 1.5, 0, 0.004), (3.0, 0.15, 0.005), line, C); x += 9.0
+    x = x0 + 4; k = 0
+    while x < x1:
+        for sgn in (-1, 1):
+            y = sgn * (half_road + 0.6)
+            _box("SS_Pole_%d_%d" % (k, sgn), (x, y, 3.0), (0.14, 0.14, 6.0), pole, C)
+            _box("SS_Arm_%d_%d" % (k, sgn), (x, y - sgn * 0.8, 6.0), (0.1, 1.6, 0.1), pole, C)
+            _box("SS_LampHead_%d_%d" % (k, sgn), (x, y - sgn * 1.5, 5.92), (0.5, 0.3, 0.12), lamp, C)
+        x += 22.0; k += 1
+    for sgn in (-1, 1):
+        x = x0
+        while x < x1:
+            w = rnd.uniform(8, 15); h = rnd.uniform(9, 32); d = rnd.uniform(9, 14)
+            yb = sgn * (half_road + 3.5 + d / 2 + rnd.uniform(0, 1.5))
+            _box("SS_Bldg_%d_%d" % (sgn, int(x)), (x + w / 2, yb, h / 2), (w - rnd.uniform(0.3, 1.2), d, h), fac, C)
+            x += w
+    return C
+
+def city_lights(xs, half_road=4.5):
+    """Warm street-light spots, only near where the hero actually is (keeps EEVEE light count low)."""
+    C = coll("SS_CITY")
+    for i, x in enumerate(xs):
+        for sgn in (-1, 1):
+            ld = D.lights.new("SS_Street_%d_%d" % (i, sgn), "SPOT"); ld.energy = 2500; ld.color = (1.0, 0.72, 0.42)
+            ld.spot_size = 1.9; ld.spot_blend = 0.6
+            try: ld.shadow_soft_size = 0.3
+            except Exception: pass
+            o = D.objects.new(ld.name, ld); C.objects.link(o)
+            o.location = (x, sgn * (half_road + 0.6) - sgn * 1.5, 5.8)
+
+# ---------------- HOOK KIT: a person in a bedroom -> sudden pain -> grabs the spot -> camera dives into the body ----------------
+HOOK = {}
+HOOK_AT = (150.0, 0.0, 0.0)                     # the bedroom lives far away from the "inside the body" world
+
+def _bone_map(arm):
+    """Find arm/leg/head/chest bones by name for Mixamo, UE, Rigify, Renderpeople, CC rigs."""
+    found = {}
+    bad = ("twist", "roll", "ik", "pole", "target", "end", "top", "thumb", "index", "middle", "ring", "pinky", "finger", "toe", "ball",
+           "eye", "jaw", "tongue", "teeth", "brow", "nose", "cheek", "metacarpal", "share", "fk", "mch", "def-", "org-")
+    for pb in arm.pose.bones:
+        n = pb.name.lower().replace("mixamorig:", "").replace("mixamorig_", "")
+        if any(b in n for b in bad): continue
+        side = "l" if ("left" in n or re.search(r"(^|[^a-z])l([^a-z]|$)", n)) else ("r" if ("right" in n or re.search(r"(^|[^a-z])r([^a-z]|$)", n)) else "")
+        core = re.sub(r"left|right|(^|[^a-z])[lr]([^a-z]|$)", " ", n)
+        if "forearm" in core or "lowerarm" in core or "lower_arm" in core or "elbow" in core: t = "forearm"
+        elif "upperarm" in core or "upper_arm" in core or re.search(r"(^|[^a-z])arm([^a-z]|$)", core) or core.strip(" _.") == "arm": t = "upperarm"
+        elif "hand" in core: t = "hand"
+        elif "thigh" in core or "upleg" in core or "upperleg" in core or "upper_leg" in core: t = "thigh"
+        elif "calf" in core or "shin" in core or "lowerleg" in core or "lower_leg" in core or "knee" in core or re.search(r"(^|[^a-z])leg([^a-z]|$)", core): t = "shin"
+        elif "foot" in core or "ankle" in core: t = "foot"
+        elif "head" in core: t, side = "head", ""
+        elif "neck" in core: t, side = "neck", ""
+        elif "chest" in core or "spine" in core: t, side = "spine", ""
+        elif "hip" in core or "pelvis" in core: t, side = "pelvis", ""
+        else: continue
+        if t in ("forearm", "upperarm", "hand", "thigh", "shin", "foot") and not side: continue
+        key = t + side
+        if t == "spine": found.setdefault("spines", []).append(pb.name)
+        old = found.get(key)
+        if old is None or len(pb.name) < len(old): found[key] = pb.name
+    return found
+
+def _wpos(arm, bname, tail=False):
+    b = arm.data.bones[bname]; return arm.matrix_world @ (b.tail_local if tail else b.head_local)
+
+def _hook_mat(name, col, rough=0.8, noise=0.0):
+    m = principled_mat(name, col, rough=rough)
+    if noise:
+        nt = m.node_tree; b = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        nz = nt.nodes.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 60.0
+        bp = nt.nodes.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = noise
+        nt.links.new(nz.outputs["Fac"], bp.inputs["Height"]); nt.links.new(bp.outputs[0], b.inputs["Normal"])
+    return m
+
+def _box(name, C, loc, dims, mat, bevel=0.0, sub=0):
+    import bmesh
+    bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0)
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    o = D.objects.new(name, me); C.objects.link(o); o.location = loc; o.scale = dims
+    me.materials.append(mat)
+    if bevel:
+        bv = o.modifiers.new("Bevel", "BEVEL"); bv.width = bevel; bv.segments = 3; bv.affect = "EDGES"
+        try: bv.use_clamp_overlap = True
+        except Exception: pass
+    if sub:
+        sd = o.modifiers.new("Sub", "SUBSURF"); sd.levels = sub; sd.render_levels = sub
+    for p in me.polygons: p.use_smooth = bool(bevel or sub)
+    return o
+
+def _grid(name, C, x0, x1, y0, y1, nx, ny, zf, mat):
+    vs, fs = [], []
+    for j in range(ny + 1):
+        for i in range(nx + 1):
+            x = x0 + (x1 - x0) * i / nx; y = y0 + (y1 - y0) * j / ny; vs.append((x, y, zf(x, y)))
+    for j in range(ny):
+        for i in range(nx):
+            a = j * (nx + 1) + i; fs.append((a, a + 1, a + nx + 2, a + nx + 1))
+    me = D.meshes.new(name); me.from_pydata(vs, [], fs); me.update()
+    for p in me.polygons: p.use_smooth = True
+    if mat: me.materials.append(mat)
+    o = D.objects.new(name, me); C.objects.link(o); return o
+
+def block_hook(hook, actor_root, actor_h, sf, frames):
+    """Bedroom at night + sleeping actor. Animates: eyes closed + breathing, sudden pain (knee jerks up, face winces),
+    hand grabs the spot, then the camera dives into it. Works with any rigged human (IK on arm + leg)."""
+    from mathutils import Vector, Matrix
+    C = coll("SS_HOOK")
+    for o in list(C.objects): D.objects.remove(o, do_unlink=True)
+    if (hook or {}).get("type") == "touch_pain": return block_hook_touch(hook, actor_root, actor_h, sf, frames)
+    if (hook or {}).get("type") == "wheelie": return block_hook_wheelie(hook, actor_root, actor_h, sf, frames)
+    if (hook or {}).get("type") == "hair_lift": return block_hook_hair(hook, actor_root, actor_h, sf, frames)
+    O = Vector(HOOK_AT); H = actor_h or 1.8
+    def fr(name):                                       # first shot with that hook fx -> (f0, f1)
+        for f0, f1, fx in sf:
+            if name in fx: return f0, f1
+        return None
+    f_pain = (fr("pain") or fr("grab") or (60, 90))[0]
+    g = fr("grab"); f_grab = g[0] if g else f_pain + 20
+    hook_end = max([f1 for f0, f1, fx in sf if any(k in fx for k in ("sleep", "pain", "grab", "zoomin", "touch", "ouch"))] or [frames])
+    # ---- room
+    bedL, bedW, top = H + 0.5, 1.55, 0.58
+    wood = _hook_mat("SS_H_Wood", (0.12, 0.065, 0.035), 0.45)
+    wall = _hook_mat("SS_H_Wall", (0.3, 0.38, 0.36) if hook.get("type") == "transfusion" else (0.16, 0.19, 0.25), 0.9)
+    floor = _hook_mat("SS_H_Floor", (0.2, 0.13, 0.08), 0.45, 0.05); sheet = _hook_mat("SS_H_Sheet", (0.78, 0.8, 0.84), 0.85, 0.02)
+    blanket_m = _hook_mat("SS_H_Blanket", (0.055, 0.075, 0.14), 0.95, 0.35)
+    _sock(next(n for n in blanket_m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Sheen Weight", "Sheen"], 0.8)
+    rx0, rx1, ry0, ry1, rz = -3.2, 3.2, -4.2, bedL / 2 + 0.12, 2.9
+    _box("SS_H_Floor", C, O + Vector((0, (ry0 + ry1) / 2, -0.05)), (rx1 - rx0, ry1 - ry0, 0.1), floor)
+    _box("SS_H_Ceil", C, O + Vector((0, (ry0 + ry1) / 2, rz + 0.05)), (rx1 - rx0, ry1 - ry0, 0.1), wall)
+    _box("SS_H_WallBack", C, O + Vector((0, ry1 + 0.05, rz / 2)), (rx1 - rx0, 0.1, rz), wall)
+    _box("SS_H_WallFront", C, O + Vector((0, ry0 - 0.05, rz / 2)), (rx1 - rx0, 0.1, rz), wall)
+    _box("SS_H_WallL", C, O + Vector((rx0 - 0.05, (ry0 + ry1) / 2, rz / 2)), (0.1, ry1 - ry0, rz), wall)
+    _box("SS_H_WallR", C, O + Vector((rx1 + 0.05, (ry0 + ry1) / 2, rz / 2)), (0.1, ry1 - ry0, rz), wall)
+    win = principled_mat("SS_H_Window", (0.05, 0.08, 0.15), rough=0.3, emit=(0.35, 0.5, 0.9), emit_strength=6.0)
+    _box("SS_H_Window", C, O + Vector((rx1 - 0.01, 0.2, 1.6)), (0.04, 1.3, 1.1), win)
+    _box("SS_H_BedFrame", C, O + Vector((0, 0, 0.17)), (bedW + 0.1, bedL + 0.1, 0.34), wood, bevel=0.02)
+    _box("SS_H_Headboard", C, O + Vector((0, bedL / 2 + 0.06, 0.65)), (bedW + 0.1, 0.08, 1.0), wood, bevel=0.02)
+    _box("SS_H_Mattress", C, O + Vector((0, 0, (0.34 + top) / 2)), (bedW, bedL, top - 0.34), sheet, bevel=0.06)
+    _box("SS_H_Pillow", C, O + Vector((0, bedL / 2 - 0.3, top + 0.07)), (0.75, 0.42, 0.14), sheet, sub=2)
+    _box("SS_H_Nightstand", C, O + Vector((bedW / 2 + 0.45, bedL / 2 - 0.3, 0.3)), (0.5, 0.45, 0.6), wood, bevel=0.015)
+    lamp = principled_mat("SS_H_Lamp", (1.0, 0.8, 0.55), rough=0.6, emit=(1.0, 0.75, 0.45), emit_strength=6.0)
+    _box("SS_H_LampShade", C, O + Vector((bedW / 2 + 0.45, bedL / 2 - 0.3, 0.75)), (0.22, 0.22, 0.25), lamp, sub=1)
+    for nm, typ, loc, e, col, size in (("SS_H_Moon", "AREA", (2.6, 0.2, 2.1), 420, (0.45, 0.6, 1.0), 1.2),
+                                      ("SS_H_LampLight", "POINT", (bedW / 2 + 0.45, bedL / 2 - 0.3, 0.95), 45, (1.0, 0.62, 0.3), 0.12),
+                                      ("SS_H_Fill", "AREA", (-1.8, -2.5, 2.3), 18, (0.5, 0.55, 0.8), 2.5)):
+        ld = D.lights.new(nm, typ); ld.energy = e; ld.color = col
+        if typ == "AREA": ld.size = size
+        else: ld.shadow_soft_size = size
+        lo = D.objects.new(nm, ld); C.objects.link(lo); lo.location = O + Vector(loc)
+        if typ == "AREA":
+            tr = lo.constraints.new("TRACK_TO"); tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+            tg = D.objects.new(nm + "_aim", None); C.objects.link(tg); tg.location = O + Vector((0, 0.1, top)); tr.target = tg
+    T = {}
+    def tgt(name, loc):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.location = loc; T[name] = e; return e
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[])
+    arm = None
+    if actor_root:
+        kids = [actor_root] + list(actor_root.children_recursive)
+        for o in kids:
+            for c in list(o.users_collection): c.objects.unlink(o)
+            C.objects.link(o)
+        arm = next((o for o in kids if o.type == "ARMATURE"), None)
+        meshes = [o for o in kids if o.type == "MESH"]
+        bpy.context.view_layer.update()
+        def bbox():
+            pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+            return Vector([min(p[i] for p in pts) for i in range(3)]), Vector([max(p[i] for p in pts) for i in range(3)])
+        mn, mx = bbox(); k = H / max(mx.z - mn.z, 1e-6)                  # scale by HEIGHT (T-pose arms would lie)
+        actor_root.scale = tuple(v * k for v in actor_root.scale); bpy.context.view_layer.update()
+        R = Matrix(((1, 0, 0), (0, 0, 1), (0, -1, 0)))                   # default: stand along +Z, face -Y -> lie face up
+        bm = _bone_map(arm) if arm else {}
+        if arm and "head" in bm and "upperarml" in bm and "upperarmr" in bm:
+            up = (_wpos(arm, bm["head"]) - (_wpos(arm, bm["thighl"]) + _wpos(arm, bm["thighr"])) / 2 if "thighl" in bm and "thighr" in bm
+                  else _wpos(arm, bm["head"]) - actor_root.matrix_world.translation).normalized()
+            left = _wpos(arm, bm["upperarml"]) - _wpos(arm, bm["upperarmr"]); left = (left - up * left.dot(up)).normalized()
+            front = left.cross(up)
+            src = Matrix((left, up, front)).transposed(); R = src.inverted()          # left->X, up->Y, front->Z
+        actor_root.matrix_world = R.to_4x4() @ actor_root.matrix_world; bpy.context.view_layer.update()
+        mn, mx = bbox()
+        actor_root.location += Vector((O.x - (mn.x + mx.x) / 2, O.y + bedL / 2 - 0.12 - mx.y, O.z + top + 0.03 - mn.z))
+        bpy.context.view_layer.update()
+        HOOK["bm"] = bm; HOOK["arm"] = arm
+        if arm and all(x in bm for x in ("upperarml", "forearml", "upperarmr", "forearmr", "thighl", "shinl", "thighr", "shinr")):
+            _hook_rig(arm, bm, top, f_pain, f_grab, frames, hook.get("part", "leg"), O)
+            if hook.get("type") == "transfusion":
+                try: _hook_iv(arm, bm, O, top, bedW, bedL)
+                except Exception as e: print("iv failed", e); traceback.print_exc()
+            try: _hook_perform(arm, bm, f_pain, f_grab, hook_end)
+            except Exception as e: print("perform failed", e); traceback.print_exc()
+            _hook_mocap(arm, bm, sf, lying=True)
+        _hook_face(meshes, f_pain, frames, f_grab=f_grab, end=hook_end)
+        mn, mx = bbox()
+    else:                                              # no actor model: a sleeping shape under the blanket + a head
+        skin = _hook_mat("SS_H_Skin", (0.62, 0.42, 0.33), 0.55)
+        hd = D.objects.new("SS_H_Head", _icosphere_mesh("SS_H_head", 3)); C.objects.link(hd); hd.data.materials.append(skin)
+        hd.scale = (0.1, 0.12, 0.1); hd.location = O + Vector((0, bedL / 2 - 0.32, top + 0.2))
+        bd = _box("SS_H_Body", C, O + Vector((0, -0.2, top + 0.1)), (0.5, H - 0.35, 0.2), skin, sub=3)
+        mn, mx = Vector((O.x - 0.3, O.y - bedL / 2 + 0.2, O.z + top)), Vector((O.x + 0.3, O.y + bedL / 2 - 0.1, O.z + top + 0.3))
+        for o in (hd, bd):
+            o.keyframe_insert("location", frame=f_pain - 1); o.location.z += 0.04; o.keyframe_insert("location", frame=f_pain + 3)
+            o.location.z -= 0.04; o.keyframe_insert("location", frame=f_pain + 10)
+    # ---- blanket: drapes over the legs (shrinkwraps onto the posed body, so it moves when the knee jerks up)
+    hip_y = HOOK.get("hip_y", (mn.y + mx.y) / 2 - 0.05)
+    by1 = min(hip_y - 0.22, O.y + bedL / 2 - 0.6)
+    # height field: highest body/clothes point under each blanket vertex, softened like heavy fabric, never below the body
+    import numpy as np
+    x0b, x1b, y0b, y1b, NX, NY = O.x - bedW / 2 - 0.22, O.x + bedW / 2 + 0.22, O.y - bedL / 2 - 0.25, by1, 90, 110
+    cand = [o for o in C.objects if o.type == "MESH" and (o.parent is not None or o.name == "SS_H_Body")]
+    srcs = [o for o in cand if not re.search(r"eye|teeth|tongue|brow|lash|hair", o.name.lower())] or cand
+    HOOK["bk"] = dict(x0b=x0b, x1b=x1b, y0b=y0b, y1b=y1b, NX=NX, NY=NY, Ox=O.x, Oy=O.y, Oz=O.z, top=top, bedW=bedW, bedL=bedL,
+                      srcs=[o.name for o in srcs], frames=[1, f_pain + 20])
+    Hf = _blanket_heights(HOOK["bk"])
+    bl = _grid("SS_H_Blanket", C, x0b, x1b, y0b, y1b, NX, NY, lambda x, y: O.z + top, blanket_m)
+    zs = Hf.ravel()
+    for v, z in zip(bl.data.vertices, zs): v.co.z = float(z)
+    wt = D.textures.get("SS_BlanketFolds") or D.textures.new("SS_BlanketFolds", "CLOUDS")
+    wt.noise_scale = 0.4; wt.noise_depth = 1
+    dp = bl.modifiers.new("Folds", "DISPLACE"); dp.texture = wt; dp.strength = 0.03; dp.mid_level = 0.5; dp.direction = "Z"
+    so = bl.modifiers.new("Thick", "SOLIDIFY"); so.thickness = 0.025
+    sd = bl.modifiers.new("Sub", "SUBSURF"); sd.levels = 1; sd.render_levels = 2
+    # ---- camera targets
+    T0 = HOOK.get("pts", {})
+    tgt("face", T0.get("face", Vector((O.x, mx.y - 0.12, mx.z - 0.05))))
+    tgt("chest", T0.get("chest", Vector((O.x, mx.y - 0.45, top + O.z + 0.15))))
+    tgt("hip", T0.get("hip", Vector((O.x, hip_y, top + O.z + 0.12))))
+    gs = D.objects.get("SS_H_GrabSpot")
+    e = tgt("grab", gs.matrix_world.translation.copy() if gs else Vector((O.x + 0.12, hip_y - 0.3, top + O.z + 0.15)))
+    if gs:                                             # follow the thigh while the knee jerks up
+        cl = e.constraints.new("COPY_LOCATION"); cl.target = gs
+    if HOOK.get("iv") is not None:
+        tgt("iv", HOOK["iv"]); tgt("ivwide", HOOK["iv"].lerp(HOOK["bag"], 0.5)); tgt("ivtrack", HOOK.get("label", HOOK["bag"]))
+
+def _blanket_heights(p):
+    """Highest body/clothes point under each blanket vertex (frame 1 pose), dilated + blurred like heavy fabric, never below the body."""
+    import numpy as np
+    x0b, x1b, y0b, y1b, NX, NY = p["x0b"], p["x1b"], p["y0b"], p["y1b"], p["NX"], p["NY"]
+    Hraw = np.full((NY + 1, NX + 1), -1e9)
+    sc0 = bpy.context.scene; fcur = sc0.frame_current
+    for fr_ in p.get("frames", [1]):                         # every pose the legs take (asleep + after the pain jerk)
+        sc0.frame_set(fr_); bpy.context.view_layer.update()
+        dg = bpy.context.evaluated_depsgraph_get(); dg.update()
+        for nm in p["srcs"]:
+            o = D.objects.get(nm)
+            if o is None: continue
+            ev = o.evaluated_get(dg); me_ = ev.to_mesh()
+            co = np.empty(len(me_.vertices) * 3); me_.vertices.foreach_get("co", co); co = co.reshape(-1, 3)
+            M = np.array(ev.matrix_world); co = co @ M[:3, :3].T + M[:3, 3]; ev.to_mesh_clear()
+            ix = np.round((co[:, 0] - x0b) / (x1b - x0b) * NX).astype(int); iy = np.round((co[:, 1] - y0b) / (y1b - y0b) * NY).astype(int)
+            ok = (ix >= 0) & (ix <= NX) & (iy >= 0) & (iy <= NY)
+            np.maximum.at(Hraw, (iy[ok], ix[ok]), co[ok, 2])
+    sc0.frame_set(fcur)
+    xs = np.linspace(x0b, x1b, NX + 1); ys = np.linspace(y0b, y1b, NY + 1)
+    base = p["Oz"] + p["top"] + 0.012 - np.clip(np.abs(xs - p["Ox"]) - p["bedW"] / 2, 0, None)[None, :] * 2.6 \
+        - np.clip((p["Oy"] - p["bedL"] / 2) - ys, 0, None)[:, None] * 2.6
+    Hd = Hraw.copy()                                         # dilate ~6 cm so the cloth bridges the gap between the legs
+    for _ in range(3):
+        P_ = np.pad(Hd, 1, constant_values=-1e9)
+        Hd = np.max([P_[1:-1, 1:-1], P_[:-2, 1:-1], P_[2:, 1:-1], P_[1:-1, :-2], P_[1:-1, 2:]], axis=0)
+    Hs = np.maximum(Hd + 0.045, base)
+    k = np.exp(-0.5 * (np.arange(-6, 7) / 2.6) ** 2); k /= k.sum()   # heavy-fabric blur
+    for ax in (0, 1):
+        Hs = np.apply_along_axis(lambda r: np.convolve(np.pad(r, 6, mode="edge"), k, mode="valid"), ax, Hs)
+    return np.maximum(Hs, np.maximum(Hraw + 0.035, base))
+
+def hook_blanket_refit():
+    """Re-drape the blanket once the whole rig is evaluated (end of the build)."""
+    bl = D.objects.get("SS_H_Blanket"); p = HOOK.get("bk")
+    if not bl or not p: return
+    Hf = _blanket_heights(p).ravel()
+    for v, z in zip(bl.data.vertices, Hf): v.co.z = float(z)
+    bl.data.update()
+
+def _hook_rig(arm, bm, top, f_pain, f_grab, frames, part, O):
+    from mathutils import Vector
+    C = coll("SS_HOOK")
+    sl = "l" if _wpos(arm, bm["upperarml"]).x > _wpos(arm, bm["upperarmr"]).x else "r"     # the side the camera sees (+X)
+    other0 = "r" if sl == "l" else "l"; grab_side = other0 if part == "chest" else sl; HOOK["sl"] = sl; HOOK["grab_side"] = grab_side
+    zt = O.z + top
+    hip_m = (_wpos(arm, bm["thighl"]) + _wpos(arm, bm["thighr"])) / 2
+    head = _wpos(arm, bm["head"]) if "head" in bm else hip_m + Vector((0, 0.8, 0))
+    up = (head - hip_m).normalized()
+    HOOK["hip_y"] = hip_m.y
+    def empty(name, loc):
+        e = D.objects.new(name, None); C.objects.link(e); e.location = loc; e.empty_display_size = 0.05; return e
+    def ik(bone, target, pole, chain=2, pole_angle=-90.0):
+        pb = arm.pose.bones[bone]
+        c = pb.constraints.new("IK"); c.target = target; c.pole_target = pole; c.chain_count = chain
+        c.pole_angle = math.radians(pole_angle); return c
+    # arms down along the body, hands resting on the mattress
+    for s_ in ("l", "r"):
+        sh = _wpos(arm, bm["upperarm" + s_]); el = _wpos(arm, bm["forearm" + s_]); wr = _wpos(arm, bm["forearm" + s_], True)
+        L = (el - sh).length + (wr - el).length; out = Vector((1 if sh.x > hip_m.x else -1, 0, 0))
+        rest = sh - up * L * 0.85 + out * 0.08; rest.z = zt + 0.07
+        t = empty("SS_IK_Hand_" + s_, rest)
+        pole = empty("SS_IK_ElbowPole_" + s_, sh - up * L * 0.45 + out * 0.6 + Vector((0, 0, -0.15)))
+        ik(bm["forearm" + s_], t, pole)
+        t.keyframe_insert("location", frame=1)
+        if s_ == grab_side:                             # this hand grabs the painful spot
+            HOOK["hand_t"] = t
+    # knee jerks up on the pain side
+    hp = _wpos(arm, bm["thigh" + sl]); kn = _wpos(arm, bm["shin" + sl]); an = _wpos(arm, bm["shin" + sl], True)
+    an.z = zt + 0.075                                  # heels rest ON the mattress (standing rest poses lift the feet)
+    LL = (kn - hp).length + (an - kn).length
+    ft = empty("SS_IK_Foot_" + sl, an.copy()); kp = empty("SS_IK_KneePole_" + sl, kn + Vector((0, 0, 1.0)))
+    ik(bm["shin" + sl], ft, kp)
+    ft.keyframe_insert("location", frame=1); ft.keyframe_insert("location", frame=f_pain)
+    ft.location = an + up * LL * 0.05 + Vector((0, 0, 0.01)); ft.keyframe_insert("location", frame=f_pain + 5)   # small leg twitch
+    other = "r" if sl == "l" else "l"                  # keep the other leg straight and planted
+    an2 = _wpos(arm, bm["shin" + other], True); kn2 = _wpos(arm, bm["shin" + other]); an2.z = zt + 0.075
+    ik(bm["shin" + other], empty("SS_IK_Foot_" + other, an2), empty("SS_IK_KneePole_" + other, kn2 + Vector((0, 0, 1.0))))
+    # grab spot rides on the thigh bone (or the chest)
+    gp = hp + (kn - hp) * 0.45 + Vector((0, 0, 0.09)); gbone = bm["thigh" + sl]
+    if part == "chest" and bm.get("spines"):
+        gbone = bm["spines"][-1]; gp = hip_m + up * 0.3 + Vector((0, 0, 0.13)) + Vector((1 if _wpos(arm, bm["upperarm" + sl]).x > hip_m.x else -1, 0, 0)) * 0.04
+    gs = D.objects.new("SS_H_GrabSpot", None); C.objects.link(gs)
+    gs.parent = arm; gs.parent_type = "BONE"; gs.parent_bone = gbone
+    bpy.context.view_layer.update(); gs.matrix_world = __import__("mathutils").Matrix.Translation(gp)
+    t = HOOK["hand_t"]; cl = t.constraints.new("COPY_LOCATION"); cl.target = gs
+    cl.influence = 0.0; cl.keyframe_insert("influence", frame=f_grab)
+    cl.influence = 1.0; cl.keyframe_insert("influence", frame=f_grab + 12)
+    # breathing while asleep, then a jolt
+    sp = bm.get("spines") or []
+    if sp:
+        pb = arm.pose.bones[sp[len(sp) // 2]]
+        for f in range(1, max(2, f_pain), 45):
+            pb.scale = (1.0, 1.0, 1.0) if (f // 45) % 2 == 0 else (1.02, 1.0, 1.03); pb.keyframe_insert("scale", frame=f)
+        pb.scale = (1, 1, 1); pb.keyframe_insert("scale", frame=f_pain)
+    root = arm.parent or arm
+    while root.parent: root = root.parent
+    root.keyframe_insert("location", frame=f_pain - 1)
+    root.location.z += 0.035; root.keyframe_insert("location", frame=f_pain + 3)
+    root.location.z -= 0.035; root.keyframe_insert("location", frame=f_pain + 12)
+    HOOK["pts"] = {"face": head + up * 0.05 + Vector((0, 0, 0.08)), "chest": hip_m + up * 0.45 + Vector((0, 0, 0.12)),
+                   "hip": hip_m + Vector((0, 0, 0.1))}
+
+def _face_perform(meshes, f_pain, f_grab, end, sleep=True):
+    """ARKit face acting: asleep -> eyes snap open + gasp -> squeezed wince that keeps working (never a frozen mask)."""
+    POSES = [  # (frame offset from pain, {key: value})
+        (-1, dict(eyeBlink=1.0 if sleep else 0.0)),
+        (3, dict(eyeBlink=0.0, eyeWide=0.7, browInnerUp=0.9, jawOpen=0.42, mouthFunnel=0.25)),
+        (12, dict(eyeBlink=0.85, eyeSquint=1.0, browDown=0.9, browInnerUp=0.5, cheekSquint=0.6, noseSneer=0.6,
+                  mouthStretch=0.5, mouthFrown=0.5, jawOpen=0.16, mouthUpperUp=0.35, eyeWide=0.0, mouthFunnel=0.0))]
+    found = 0
+    for o in meshes:
+        sk = o.data.shape_keys
+        if not sk: continue
+        kbs = {kb.name: kb for kb in sk.key_blocks[1:]}
+        def keys_for(base): return [kb for n, kb in kbs.items() if n == base or n in (base + "Left", base + "Right")]
+        if not keys_for("eyeBlink"): continue
+        found += 1; used = set(k for _, p in POSES for k in p)
+        for base in used:
+            for kb in keys_for(base):
+                kb.value = 0.0; kb.keyframe_insert("value", frame=1)
+                cur = 0.0
+                for off, p in POSES:
+                    if base in p: cur = p[base]
+                    kb.value = cur; kb.keyframe_insert("value", frame=max(2, f_pain + off))
+                if f_grab and f_grab > f_pain + 14 and base in ("jawOpen", "eyeWide", "browInnerUp"):   # second gasp on the grab
+                    kb.keyframe_insert("value", frame=f_grab)
+                    kb.value = {"jawOpen": 0.38, "eyeWide": 0.35, "browInnerUp": 0.85}[base]; kb.keyframe_insert("value", frame=f_grab + 3)
+                    kb.value = cur; kb.keyframe_insert("value", frame=f_grab + 14)
+                kb.value = cur; kb.keyframe_insert("value", frame=end + 1)
+                amp = {"jawOpen": 0.12, "browDown": 0.12, "eyeSquint": 0.1, "mouthStretch": 0.15, "noseSneer": 0.15}.get(base)
+                if amp:                                    # pain keeps pulsing through the face
+                    fc = next((c for c in fcurves(sk) if c.data_path == 'key_blocks["%s"].value' % kb.name), None)
+                    if fc:
+                        md = fc.modifiers.new("NOISE"); md.strength = amp * 2; md.scale = 7 + (hash(kb.name) % 5); md.phase = hash(kb.name) % 50
+                        md.use_restricted_range = True; md.frame_start = f_pain + 12; md.frame_end = end; md.blend_in = 4; md.blend_out = 4
+    return found
+
+def _hook_perform(arm, bm, f_pain, f_grab, end):
+    """Acting layer on top of the IK pose (all in bone-local axes of a humanoid rig: +X curls/bends forward, Y twists):
+    head tosses in pain, chest heaves, fever shivers run through the spine + shoulders, the grabbing hand claws in,
+    the free hand clenches the sheet. Shivers are F-curve noise, so they never loop or look baked."""
+    R = math.radians; rnd = random.Random(f_pain)
+    def pb(n):
+        b = arm.pose.bones.get(n) if n else None
+        if b is not None and b.rotation_mode != "XYZ": b.rotation_mode = "XYZ"
+        return b
+    def key(b, frames_vals):
+        if b is None: return
+        for f, v in frames_vals:
+            b.rotation_euler = tuple(R(a) for a in v); b.keyframe_insert("rotation_euler", frame=max(1, int(f)))
+    def noise(b, idx, deg, period, f0, f1):
+        if b is None: return
+        fc = next((c for c in fcurves(arm) if c.data_path == 'pose.bones["%s"].rotation_euler' % b.name and c.array_index == idx), None)
+        if fc is None:
+            b.keyframe_insert("rotation_euler", index=idx, frame=1)
+            fc = next((c for c in fcurves(arm) if c.data_path == 'pose.bones["%s"].rotation_euler' % b.name and c.array_index == idx), None)
+        if fc is None: return
+        md = fc.modifiers.new("NOISE"); md.strength = R(deg) * 2; md.scale = period; md.phase = rnd.uniform(0, 100)
+        md.use_restricted_range = True; md.frame_start = f0; md.frame_end = f1; md.blend_in = 3; md.blend_out = 5
+    head, neck = pb(bm.get("head")), pb(bm.get("neck"))
+    sp = [pb(n) for n in (bm.get("spines") or [])]
+    turn = 18                                                     # face stays turned to the camera side (the face IS the shot)
+    hv = [(1, (0, turn, 0)), (f_pain - 1, (0, turn, 0)), (f_pain + 4, (-8, turn + 12, 0))]
+    f, sgn, amp = f_pain + 16, -1, 12                              # head tosses in pain, slowing down, never turning away
+    while f < end - 6:
+        hv.append((f, (rnd.uniform(-6, 2), turn + 4 + sgn * amp, rnd.uniform(-6, 6)))); sgn = -sgn; amp = max(6, amp * 0.85)
+        f += rnd.randint(16, 24)
+    key(head, hv); key(neck, [(fr, (x * 0.45, y * 0.4, z * 0.4)) for fr, (x, y, z) in hv])
+    if sp:                                                        # chest jolts forward on the pain, then heaves
+        key(sp[-1], [(1, (0, 0, 0)), (f_pain - 1, (0, 0, 0)), (f_pain + 4, (9, 0, 2)), (f_pain + 14, (4, 0, -1)),
+                     (f_grab + 2, (7, 0, 1)), (f_grab + 16, (4, 0, 0)), (end, (3, 0, 0))])
+        mid = sp[len(sp) // 2]
+        for fr in range(f_pain, end, 14):                          # fast, shallow breathing
+            mid.scale = (1.0, 1.0, 1.0) if ((fr - f_pain) // 14) % 2 == 0 else (1.03, 1.0, 1.04); mid.keyframe_insert("scale", frame=fr)
+    for b in [*sp[1:], neck]:                                     # fever shivers
+        for idx in (0, 2): noise(b, idx, 1.3, 2.6, f_pain + 2, end)
+    noise(head, 0, 1.6, 3.0, f_pain + 2, end); noise(head, 1, 1.4, 3.4, f_pain + 2, end)
+    for s_ in ("l", "r"):
+        noise(pb("clavicle_" + s_) or pb(bm.get("clavicle" + s_)), 2, 2.0, 2.8, f_pain + 2, end)
+    gs = HOOK.get("grab_side", "r"); fs = "l" if gs == "r" else "r"
+    def fingers(side, f0, curl, tremble=True):
+        for fn in ("index", "middle", "ring", "pinky"):
+            for j, k_ in ((1, 1.0), (2, 1.25), (3, 0.9)):
+                b = pb("%s_0%d_%s" % (fn, j, side))
+                if b is None: continue
+                key(b, [(1, (4, 0, 0)), (f0, (4, 0, 0)), (f0 + 6, (curl * k_, 0, 0)), (end, (curl * k_ * 0.95, 0, 0))])
+                if tremble and j == 1: noise(b, 0, 2.5, 2.2, f0 + 6, end)
+    fingers(gs, f_grab + 4, 42)                                   # claws into the chest
+    fingers(fs, f_pain + 2, 30)                                   # the free hand clenches the sheet
+    for s_ in ("l", "r"):
+        noise(pb(bm.get("hand" + s_)), 0, 2.5, 2.4, f_pain + 2, end)
+
+def _hook_face(meshes, f_pain, frames, sleep=True, f_grab=None, end=None):
+    """Shape keys if the model has them (ARKit-style names): eyes shut while asleep, wince on the pain."""
+    try:
+        if _face_perform(meshes, f_pain, f_grab, end or frames, sleep): return
+    except Exception as e: print("face perform failed", e); traceback.print_exc()
+    want_sleep = {"blink": 1.0, "eyesclosed": 1.0, "eye_close": 1.0, "eyeclose": 1.0}
+    want_pain = {"blink": 0.75, "squint": 1.0, "browdown": 1.0, "brow_down": 1.0, "browinnerup": 0.6, "frown": 0.8, "stretch": 0.6,
+                 "sneer": 0.7, "jawopen": 0.25, "jaw_open": 0.25, "mouthpress": 0.5, "upperup": 0.5}
+    for o in meshes:
+        sk = o.data.shape_keys
+        if not sk: continue
+        for kb in sk.key_blocks[1:]:
+            n = kb.name.lower().replace(" ", "")
+            a = max([v for k, v in want_sleep.items() if k in n] or [0.0]) if sleep else 0.0
+            b = max([v for k, v in want_pain.items() if k in n] or [0.0])
+            if not (a or b): continue
+            kb.value = a; kb.keyframe_insert("value", frame=1); kb.keyframe_insert("value", frame=f_pain)
+            kb.value = b; kb.keyframe_insert("value", frame=f_pain + 4); kb.keyframe_insert("value", frame=frames)
+
+def hook_camera(i, fx, f0, f1):
+    T = HOOK["T"]
+    if HOOK.get("type") == "hair_lift":
+        if not any(x in HAIR_FX for x in fx):
+            prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in HAIR_FX]
+            return hair_camera(i, prev[-1:] or ["hairlift"], f0, f1, alt=True)
+        return hair_camera(i, fx, f0, f1)
+    if HOOK.get("type") == "wheelie":
+        if not any(x in WHEELIE_FX for x in fx):                       # continuation chunk of the previous line
+            prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in WHEELIE_FX]
+            return wheelie_camera(i, prev[-1:] or ["ride"], f0, f1, alt=True)
+        return wheelie_camera(i, fx, f0, f1)
+    if HOOK.get("type") == "touch_pain":
+        if "touch" in fx: t, lens, a, b = T["hand"], 50, (0.32, -0.5, 0.14), (0.24, -0.38, 0.1)
+        elif "ouch" in fx: t, lens, a, b = T["face"], 40, (0.42, -0.95, -0.12), (0.34, -0.78, -0.1)
+        else: t, lens, a, b = T["grab"], 50, (0.16, -0.3, 0.1), (0.13, -0.25, 0.08)
+        cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, t, 0.4)
+        cam.data.lens = lens
+        for f, v in ((f0, a), (f1, b)):
+            cam.location = v; cam.keyframe_insert("location", frame=f)
+        if "zoomin" in fx:
+            cd = cam.data; cd.lens = 50; cd.keyframe_insert("lens", frame=f0); cd.lens = 240; cd.keyframe_insert("lens", frame=f1)
+            HOOK["flash"].append(f1 + 1)
+        return cam
+    if "iv" in T:                                       # transfusion: bag + tube -> his face -> hand on chest -> dive into the IV vein
+        if "sleep" in fx: t, lens, a, b = T["ivwide"], 24, (0.55, -1.65, 0.3), (0.45, -1.4, 0.25)   # from the foot side: pole at the frame edge
+        elif "pain" in fx: t, lens, a, b = T["face"], 40, (0.6, -0.45, 0.7), (0.3, -0.22, 0.36)      # slow push down into his face
+        elif "grab" in fx: t, lens, a, b = T["grab"], 38, (0.62, -0.5, 0.42), (0.48, -0.38, 0.33)
+        elif "zoomin" in fx and "ivtrack" in T:                 # read the bag label (TYPE A) -> follow the blood down the tube -> into the vein
+            t, lens, a, b = T["ivtrack"], 50, (0.12, -0.3, 0.03), (0.1, -0.2, 0.1)
+            e = T["ivtrack"]; lb = HOOK.get("label", HOOK["bag"])
+            pts = [(f0, lb), (int(f0 + (f1 - f0) * 0.4), lb), (int(f0 + (f1 - f0) * 0.6), HOOK.get("tube_mid1", lb)),
+                   (int(f0 + (f1 - f0) * 0.8), HOOK.get("tube_mid", HOOK["iv"])), (f1, HOOK["iv"])]
+            for f_, p_ in pts: e.location = p_; e.keyframe_insert("location", frame=f_)
+        else: t, lens, a, b = T["iv"], 50, (0.3, -0.22, 0.24), (0.26, -0.19, 0.21)
+        cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, t, 0.4)
+        cam.data.lens = lens
+        for f, v in ((f0, a), (f1, b)):
+            cam.location = v; cam.keyframe_insert("location", frame=f)
+        if "zoomin" in fx:
+            cd = cam.data; cd.lens = 50; cd.keyframe_insert("lens", frame=f0); cd.keyframe_insert("lens", frame=max(f0 + 1, f1 - 10))
+            cd.lens = 140 if "ivtrack" in T else 240; cd.keyframe_insert("lens", frame=f1)
+            HOOK["flash"].append(f1 + 1)
+        return cam
+    # (preset, target, size, lens, start offset, end offset) - offsets in metres, +X = the side the actor's grabbing hand is on
+    if "sleep" in fx: kind, t, sz, lens, a, b = "top_down", T["chest"], 0.42, 50, (0.1, -0.25, 1.35), (0.04, -0.12, 1.0)
+    elif "pain" in fx: kind, t, sz, lens, a, b = "side_track", T["hip"], 0.8, 28, (0.85, -1.75, 1.15), (0.65, -1.4, 0.95)
+    elif "grab" in fx: kind, t, sz, lens, a, b = "macro_push", T["grab"], 0.45, 40, (0.75, -0.45, 0.45), (0.55, -0.35, 0.32)
+    else: kind, t, sz, lens, a, b = "macro_push", T["grab"], 0.38, 50, (0.5, -0.3, 0.32), (0.42, -0.25, 0.27)
+    cam = make_camera("SS_CAM_%02d" % (i + 1), kind, f0, f1, t, sz)
+    cam.data.lens = lens
+    for f, v in ((f0, a), (f1, b)):
+        cam.location = v; cam.keyframe_insert("location", frame=f)
+    if "zoomin" in fx:                                 # dive into the skin: lens rushes in, white flash into the body
+        cd = cam.data; cd.lens = 50; cd.keyframe_insert("lens", frame=f0)
+        cd.lens = 220; cd.keyframe_insert("lens", frame=f1)
+        cd.dof.aperture_fstop = 2.8
+        HOOK["flash"].append(f1 + 1)
+    return cam
+
+# ---------------- WHEELIE HOOK: procedural mountain bike + MPFB rider + park path + explainer overlays ----------------
+WHEELIE_FX = ("wheelie", "ride", "crouch", "pull", "lift", "balance", "xbalance", "hold", "danger", "brake", "land")
+FX_LIST += [x for x in WHEELIE_FX if x not in FX_LIST]
+HOOK_FX = tuple(HOOK_FX) + tuple(x for x in WHEELIE_FX if x not in HOOK_FX)
+# per fx: (wheelie angle start, end [deg], speed m/s, rider lean [deg, + = forward over the bars], wobble)
+WHEELIE_STATE = {
+    "wheelie": (30, 31, 3.4, 34, 1.5), "ride": (0, 0, 3.8, 50, 0), "crouch": (0, 0, 3.2, 68, 0),
+    "pull": (0, 12, 3.2, 26, 0), "lift": (12, 30, 3.0, 28, 0), "balance": (29, 31, 2.9, 33, 1.2),
+    "xbalance": (30, 30, 1.4, 33, 0.6), "hold": (30, 31, 2.9, 33, 1.6), "danger": (32, 74, 2.6, 12, 0),
+    "brake": (40, 16, 2.6, 36, 0), "land": (16, 0, 2.8, 48, 0)}
+
+def _bm_tube(bm, p0, p1, r, mi, seg=12, r1=None):
+    import bmesh
+    from mathutils import Vector, Matrix
+    p0, p1 = Vector(p0), Vector(p1); d = p1 - p0; L = d.length
+    if L < 1e-6: return
+    q = Vector((0, 0, 1)).rotation_difference(d.normalized())
+    M = Matrix.Translation((p0 + p1) / 2) @ q.to_matrix().to_4x4()
+    res = bmesh.ops.create_cone(bm, cap_ends=True, segments=seg, radius1=r, radius2=r1 if r1 is not None else r, depth=L, matrix=M)
+    for f in {f for v in res["verts"] for f in v.link_faces}: f.material_index = mi; f.smooth = True
+
+def _bm_torus(bm, c, R, r, mi, nu=48, nv=10, axis="Y", scale_r=(1.0, 1.0)):
+    """Ring in the plane perpendicular to `axis` (wheels: axle along Y)."""
+    from mathutils import Vector
+    c = Vector(c); rows = []
+    for i in range(nu):
+        u = 2 * math.pi * i / nu; ring = []
+        for j in range(nv):
+            v = 2 * math.pi * j / nv
+            rr = R + r * scale_r[0] * math.cos(v); h = r * scale_r[1] * math.sin(v)
+            if axis == "Y": p = Vector((rr * math.cos(u), h, rr * math.sin(u)))
+            else: p = Vector((rr * math.cos(u), rr * math.sin(u), h))
+            ring.append(bm.verts.new(c + p))
+        rows.append(ring)
+    for i in range(nu):
+        for j in range(nv):
+            a, b = rows[i][j], rows[(i + 1) % nu][j]; c_, d = rows[(i + 1) % nu][(j + 1) % nv], rows[i][(j + 1) % nv]
+            f = bm.faces.new((a, b, c_, d)); f.material_index = mi; f.smooth = True
+
+def _bm_box(bm, c, dims, mi, rot=None):
+    import bmesh
+    from mathutils import Matrix
+    M = Matrix.Translation(c) @ (rot.to_4x4() if rot is not None else Matrix.Identity(4)) @ Matrix.Diagonal((*dims, 1.0))
+    res = bmesh.ops.create_cube(bm, size=1.0, matrix=M)
+    for f in {f for v in res["verts"] for f in v.link_faces}: f.material_index = mi
+
+def _bm_obj(name, C, bm, mats):
+    me = D.meshes.new(name); bm.normal_update(); bm.to_mesh(me); bm.free()
+    for m_ in mats: me.materials.append(m_)
+    o = D.objects.new(name, me); C.objects.link(o); return o
+
+def bike_build(C, paint=(0.75, 0.08, 0.04)):
+    """Mountain bike in bike space: X forward, Z up, origin = rear tyre contact. Returns parts dict."""
+    import bmesh
+    from mathutils import Vector
+    rW = 0.34; WB = 1.08
+    paint_m = principled_mat("SS_W_Paint", paint, rough=0.25); _sock(next(n for n in paint_m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Coat Weight", "Clearcoat"], 0.8)
+    rubber = principled_mat("SS_W_Rubber", (0.025, 0.025, 0.027), rough=0.85)
+    alu = principled_mat("SS_W_Alu", (0.62, 0.63, 0.66), rough=0.3); _sock(next(n for n in alu.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 1.0)
+    dark = principled_mat("SS_W_Dark", (0.04, 0.04, 0.045), rough=0.45)
+    seat_m = principled_mat("SS_W_Seat", (0.03, 0.03, 0.03), rough=0.6)
+    R, F = Vector((0, 0, rW)), Vector((WB, 0, rW)); BB = Vector((0.43, 0, 0.30))
+    sdir = Vector((-0.292, 0, 0.956)); ST = BB + sdir * 0.48; S = BB + sdir * 0.70
+    H1, H2 = Vector((0.90, 0, 0.84)), Vector((0.945, 0, 0.71))      # real MTB reach (~0.47 m), hands reach the grips
+    P = {}
+    bm = bmesh.new()                                                   # frame (one mesh, one material set)
+    for a, b, r in ((ST, H1, 0.021), (BB, H2, 0.026), (BB, ST, 0.02), (H1 + Vector((0.0, 0, 0.05)), H2 + Vector((0, 0, -0.03)), 0.024)):
+        _bm_tube(bm, a, b, r, 0)
+    for s_ in (-1, 1):                                                 # chain + seat stays, fork legs
+        _bm_tube(bm, BB + Vector((0, s_ * 0.03, 0)), R + Vector((0, s_ * 0.06, 0)), 0.011, 0)
+        _bm_tube(bm, ST + Vector((0, s_ * 0.015, 0)), R + Vector((0, s_ * 0.06, 0)), 0.01, 0)
+        _bm_tube(bm, H2 + Vector((0, s_ * 0.03, 0)), F + Vector((0, s_ * 0.055, 0)), 0.016, 2, r1=0.012)
+    _bm_tube(bm, ST, S + Vector((0, 0, -0.03)), 0.0135, 2)            # seatpost
+    stem0 = H1 + Vector((-0.012, 0, 0.07)); stem1 = stem0 + Vector((0.05, 0, 0.015))
+    _bm_tube(bm, H1, stem0, 0.016, 3); _bm_tube(bm, stem0, stem1, 0.017, 3)
+    bar = [stem1 + Vector((0.0, y, 0.01 + abs(y) * 0.05)) for y in (-0.36, 0, 0.36)]
+    _bm_tube(bm, bar[0], bar[2], 0.0115, 3, seg=10)
+    for s_ in (-1, 1):                                                 # grips
+        g0 = stem1 + Vector((0, s_ * 0.24, 0.022)); g1 = stem1 + Vector((0, s_ * 0.36, 0.028))
+        _bm_tube(bm, g0, g1, 0.017, 4)
+    _bm_tube(bm, R + Vector((0, -0.08, 0)), R + Vector((0, 0.08, 0)), 0.006, 2)     # axles
+    _bm_tube(bm, F + Vector((0, -0.065, 0)), F + Vector((0, 0.065, 0)), 0.006, 2)
+    sad = S + Vector((0.02, 0, 0.015))                                 # saddle: tapered, slightly domed
+    res = bmesh.ops.create_uvsphere(bm, u_segments=20, v_segments=10, radius=1.0)
+    for v in res["verts"]:
+        x, y, z = v.co; w = 0.075 if x < 0 else 0.075 - 0.05 * x
+        v.co = sad + Vector((x * 0.14 + 0.02, y * max(0.025, w), z * 0.025))
+    for f in {f for v in res["verts"] for f in v.link_faces}: f.material_index = 1; f.smooth = True
+    _bm_box(bm, Vector((0.08, 0.0, 0.47)), (0.05, 0.012, 0.012), 2)  # rear brake caliper mount
+    frame = _bm_obj("SS_W_Frame", C, bm, [paint_m, seat_m, alu, dark, rubber])
+    for p_ in frame.data.polygons: p_.use_smooth = True
+    def wheel(name, c):
+        bm = bmesh.new(); z0 = Vector((0, 0, 0))
+        _bm_torus(bm, z0, rW - 0.028, 0.028, 0, nu=64, nv=12)                       # tyre
+        _bm_torus(bm, z0, rW - 0.06, 0.011, 1, nu=64, nv=8, scale_r=(1.4, 0.8))     # rim
+        _bm_tube(bm, Vector((0, -0.045, 0)), Vector((0, 0.045, 0)), 0.02, 1)        # hub
+        for k in range(28):                                                         # spokes, laced from both flanges
+            a = 2 * math.pi * k / 28; sd = 1 if k % 2 else -1
+            _bm_tube(bm, Vector((0.018 * math.cos(a + 0.4 * sd), sd * 0.035, 0.018 * math.sin(a + 0.4 * sd))),
+                     Vector(((rW - 0.065) * math.cos(a), 0.0, (rW - 0.065) * math.sin(a))), 0.0013, 1, seg=4)
+        for k in range(44):                                                         # knobby tread blocks
+            a = 2 * math.pi * k / 44
+            for y_ in ((-0.016, 0.016) if k % 2 else (0.0,)):
+                c_ = Vector(((rW - 0.002) * math.cos(a), y_, (rW - 0.002) * math.sin(a)))
+                from mathutils import Matrix
+                _bm_box(bm, c_, (0.014, 0.012, 0.008), 0, rot=Matrix.Rotation(-a + math.pi / 2, 3, "Y"))
+        o = _bm_obj(name, C, bm, [rubber, alu]); o.location = c
+        for p_ in o.data.polygons: p_.use_smooth = True
+        return o
+    P["wr"] = wheel("SS_W_WheelR", R); P["wf"] = wheel("SS_W_WheelF", F)
+    bm = bmesh.new()                                                   # crankset: arms + chainring (drive side = rider's right = -Y)
+    _bm_torus(bm, Vector((0, -0.07, 0)), 0.095, 0.006, 0, nu=48, nv=6)
+    for k in range(5): a = 2 * math.pi * k / 5; _bm_tube(bm, Vector((0, -0.07, 0)), Vector((0.09 * math.cos(a), -0.07, 0.09 * math.sin(a))), 0.006, 0)
+    _bm_tube(bm, Vector((0, -0.08, 0)), Vector((0, 0.08, 0)), 0.012, 0)
+    _bm_tube(bm, Vector((0, -0.08, 0)), Vector((0.17, -0.08, 0)), 0.011, 1)
+    _bm_tube(bm, Vector((0, 0.08, 0)), Vector((-0.17, 0.08, 0)), 0.011, 1)
+    crank = _bm_obj("SS_W_Crank", C, bm, [alu, dark]); crank.location = BB
+    pedals = []
+    for nm, x, y in (("SS_W_PedalR", 0.17, -0.13), ("SS_W_PedalL", -0.17, 0.13)):
+        bm = bmesh.new(); _bm_box(bm, Vector((0, 0, 0)), (0.1, 0.095, 0.022), 0)
+        pd = _bm_obj(nm, C, bm, [dark]); pd.parent = crank; pd.location = (x, y, 0); pedals.append(pd)
+    bm = bmesh.new()                                                   # chain (stretched loop) + rear cassette
+    _bm_torus(bm, Vector((0, -0.07, 0)), 0.045, 0.012, 0, nu=24, nv=6)
+    cas = _bm_obj("SS_W_Cassette", C, bm, [alu]); cas.parent = P["wr"]; cas.location = (0, 0, 0)
+    chain = D.curves.new("SS_W_Chain", "CURVE"); chain.dimensions = "3D"; chain.bevel_depth = 0.004
+    sp = chain.splines.new("POLY"); pts = [BB + Vector((0.0, -0.07, 0.095)), R + Vector((0, -0.07, 0.048)), R + Vector((0, -0.07, -0.048)), BB + Vector((0.0, -0.07, -0.095))]
+    sp.points.add(len(pts) - 1)
+    for p_, c in zip(sp.points, pts): p_.co = (*c, 1)
+    sp.use_cyclic_u = True; chain.materials.append(dark); ch = D.objects.new("SS_W_Chain", chain); C.objects.link(ch)
+    glow = principled_mat("SS_W_BrakeGlow", (0.2, 0.02, 0.02), rough=0.4, emit=(1.0, 0.15, 0.05), emit_strength=0.0)
+    bm = bmesh.new(); _bm_torus(bm, Vector((0, 0.07, 0)), 0.075, 0.004, 0, nu=40, nv=4)   # rear disc rotor (+Y side)
+    rotor = _bm_obj("SS_W_Rotor", C, bm, [alu]); rotor.parent = P["wr"]
+    bm = bmesh.new(); _bm_box(bm, Vector((0, 0, 0)), (0.05, 0.02, 0.03), 0)
+    cal = _bm_obj("SS_W_Caliper", C, bm, [glow]); cal.location = R + Vector((-0.03, 0.075, 0.07))
+    lever = None
+    bm = bmesh.new(); _bm_tube(bm, Vector((0, 0, 0)), Vector((0.06, 0.07, -0.012)), 0.005, 0)   # brake lever on the left grip
+    lever = _bm_obj("SS_W_Lever", C, bm, [glow]); lever.location = stem1 + Vector((0.005, 0.2, 0.02))
+    P.update(frame=frame, crank=crank, pedals=pedals, chain=ch, caliper=cal, lever=lever, glow=glow,
+             R=R, F=F, BB=BB, S=S, sad=sad, rW=rW, grips=[stem1 + Vector((0.0, s_ * 0.30, 0.025)) for s_ in (-1, 1)], stem=stem1)
+    return P
+
+def _tree_meshes(C):
+    """Two low-cost park trees + a bush (shared meshes, linked duplicates are cheap)."""
+    import bmesh
+    from mathutils import Vector, noise
+    bark = principled_mat("SS_W_Bark", (0.16, 0.1, 0.06), rough=0.9)
+    leaf = principled_mat("SS_W_Leaf", (0.09, 0.2, 0.05), rough=0.7)
+    _sock(next(n for n in leaf.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Subsurface Weight", "Subsurface"], 0.15)
+    out = []
+    for k, (h, rr) in enumerate(((3.6, 1.5), (2.8, 1.2), (0.0, 0.7))):
+        bm = bmesh.new()
+        if h: _bm_tube(bm, (0, 0, 0), (0, 0, h), 0.11, 0, seg=10, r1=0.07)
+        for j in range(4 if h else 3):
+            c = Vector((math.cos(j * 2.1) * rr * 0.35, math.sin(j * 2.1) * rr * 0.35, (h if h else rr * 0.6) + (j % 2) * rr * 0.3))
+            res = bmesh.ops.create_icosphere(bm, subdivisions=3, radius=rr * (0.75 if j else 0.95))
+            for v in res["verts"]:
+                n_ = noise.noise(v.co * 1.7 + Vector((k * 3.1, j, 0)))
+                v.co = c + v.co * (1 + 0.22 * n_)
+            for f in {f for v in res["verts"] for f in v.link_faces}: f.material_index = 1; f.smooth = True
+        o = _bm_obj("SS_W_TreeSrc%d" % k, C, bm, [bark, leaf]); o.hide_render = o.hide_viewport = True; out.append(o)
+    return out
+
+def block_hook_wheelie(hook, actor_root, actor_h, sf, frames):
+    from mathutils import Vector, Matrix
+    C = coll("SS_HOOK"); O = Vector(HOOK_AT); H = actor_h or 1.76; rnd = random.Random(7)
+    # ---- park: grass, a path along X, trees + bushes, sun
+    grass = _hook_mat("SS_W_Grass", (0.11, 0.24, 0.06), 0.95, 0.4)
+    path = _hook_mat("SS_W_Path", (0.32, 0.31, 0.3), 0.85, 0.25)
+    curb = _hook_mat("SS_W_Curb", (0.55, 0.54, 0.52), 0.8, 0.1)
+    L0, L1 = -15.0, 75.0
+    _box("SS_W_Grass", C, O + Vector(((L0 + L1) / 2, 0, -0.06)), (L1 - L0 + 60, 70, 0.1), grass)
+    _box("SS_W_Path", C, O + Vector(((L0 + L1) / 2, 0, -0.005)), (L1 - L0 + 60, 2.6, 0.02), path)
+    for s_ in (-1, 1): _box("SS_W_Curb%d" % (s_ + 1), C, O + Vector(((L0 + L1) / 2, s_ * 1.35, 0.01)), (L1 - L0 + 60, 0.12, 0.05), curb)
+    srcs = []
+    x = L1 + 999                                                       # (procedural trees off: the photo HDRI is the backdrop)
+    while x < L1 + 25:
+        for s_ in (-1, 1):
+            if rnd.random() < 0.8:
+                src = srcs[rnd.randrange(3)]
+                t = D.objects.new("SS_W_Tree", src.data); C.objects.link(t)
+                t.location = O + Vector((x + rnd.uniform(-2, 2), s_ * rnd.uniform(4.0, 14.0), 0)); t.rotation_euler.z = rnd.uniform(0, 6.3)
+                sc = rnd.uniform(0.8, 1.3); t.scale = (sc, sc, sc)
+        x += rnd.uniform(4.5, 8.0)
+    sun = D.lights.new("SS_W_Sun", "SUN"); sun.energy = 3.2; sun.angle = math.radians(2.5); sun.color = (1.0, 0.95, 0.86)
+    so = D.objects.new("SS_W_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(50), math.radians(10), math.radians(-35))
+    # ---- bike rig: ROOT (rides along X) -> PIVOT at the rear contact (wheelie angle) -> bike + rider
+    root = D.objects.new("SS_W_Root", None); C.objects.link(root); root.location = O
+    axle = D.objects.new("SS_W_Pivot", None); C.objects.link(axle); axle.parent = root; axle.rotation_mode = "XYZ"
+    axle.location = (0, 0, 0.34)                                      # a wheelie turns about the REAR AXLE (tyre stays on the ground)
+    piv = D.objects.new("SS_W_Body", None); C.objects.link(piv); piv.parent = axle; piv.location = (0, 0, -0.34)
+    P = bike_build(C)
+    for o in [P["frame"], P["wr"], P["wf"], P["crank"], P["chain"], P["caliper"], P["lever"]]:
+        o.parent = piv
+    T = {}
+    def tgt(name, loc, parent):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.parent = parent; e.location = loc; T[name] = e; return e
+    tgt("rider", Vector((0.3, 0, 1.2)), piv); tgt("bike", Vector((0.55, 0, 0.65)), piv); tgt("hands", P["grips"][0], piv)
+    tgt("front", P["F"] + Vector((0, 0, -0.2)), piv); tgt("hub", Vector((P["F"].x - 0.25, 0, 0.45)), root); tgt("lever", P["grips"][1] + Vector((0.03, -0.02, 0)), piv)
+    tgt("mid", Vector((0.35, 0, 0.85)), root); tgt("rear", Vector((0, 0, 0.3)), root); tgt("back", Vector((-0.3, 0, 1.0)), root)
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="wheelie", P=P, root=root, piv=axle)
+    # ---- rider
+    arm = None
+    if actor_root:
+        kids = [actor_root] + list(actor_root.children_recursive)
+        for o in kids:
+            for c in list(o.users_collection): c.objects.unlink(o)
+            C.objects.link(o)
+        arm = next((o for o in kids if o.type == "ARMATURE"), None); meshes = [o for o in kids if o.type == "MESH"]
+        bpy.context.view_layer.update()
+        pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+        hz = max(p.z for p in pts) - min(p.z for p in pts); k = H / max(hz, 1e-6)
+        actor_root.scale = tuple(v * k for v in actor_root.scale); bpy.context.view_layer.update()
+        bm = _bone_map(arm) if arm else {}
+        if arm and all(x in bm for x in ("head", "upperarml", "upperarmr", "thighl", "thighr", "forearml", "forearmr", "shinl", "shinr")):
+            up = (_wpos(arm, bm["head"]) - (_wpos(arm, bm["thighl"]) + _wpos(arm, bm["thighr"])) / 2).normalized()
+            left = _wpos(arm, bm["upperarml"]) - _wpos(arm, bm["upperarmr"]); left = (left - up * left.dot(up)).normalized()
+            Rm = Matrix((left, up, left.cross(up))).transposed().inverted()          # actor -> (left X, up Y, front Z)
+            Tm = Matrix(((0, 0, 1), (1, 0, 0), (0, 1, 0)))                          # -> left +Y, up +Z, front +X
+            actor_root.matrix_world = (Tm @ Rm).to_4x4() @ actor_root.matrix_world; bpy.context.view_layer.update()
+            pel = (_wpos(arm, bm["thighl"]) + _wpos(arm, bm["thighr"])) / 2
+            seat_w = piv.matrix_world @ (P["sad"] + Vector((-0.03, 0, 0.085)))
+            actor_root.location += seat_w - pel; bpy.context.view_layer.update()
+            Mw = actor_root.matrix_world.copy(); actor_root.parent = piv; actor_root.matrix_world = Mw
+            bpy.context.view_layer.update()
+            _wheelie_rider_rig(arm, bm, P, piv, C)
+            _wheelie_helmet(arm, bm, C)
+    # ---- animation per segment (continuation chunks extend their parent fx)
+    segs = []
+    for f0, f1, fx in sf:
+        x_ = next((x for x in fx if x in WHEELIE_FX), None)
+        if x_ is None and segs: segs[-1][2] = f1; continue
+        segs.append([x_ or "ride", f0, f1])
+    HOOK["segs"] = segs
+    _wheelie_animate(segs, P, root, axle, arm, frames, rnd)
+    if arm:
+        try: _wheelie_reach(arm, segs)
+        except Exception as e: print("reach solve failed", e); traceback.print_exc()
+        _wheelie_face(actor_root, segs, frames)
+    _wheelie_overlays(segs, P, root, piv, C, frames)
+
+def _wheelie_rider_rig(arm, bm, P, piv, C):
+    from mathutils import Vector
+    def empty(name, loc, parent):
+        e = D.objects.new(name, None); C.objects.link(e); e.parent = parent; e.location = loc; e.empty_display_size = 0.04; return e
+    def ik(bone, target, pole, pole_angle=-90.0):
+        c = arm.pose.bones[bone].constraints.new("IK"); c.target = target; c.pole_target = pole; c.chain_count = 2
+        c.pole_angle = math.radians(pole_angle); return c
+    side_of = lambda s_: -1 if s_ == "r" else 1                          # rider faces +X: his left = +Y
+    for s_ in ("l", "r"):
+        g = P["grips"][0 if s_ == "r" else 1]
+        wrist = empty("SS_W_IK_Hand_" + s_, g + Vector((-0.045, -side_of(s_) * 0.02, 0.025)), piv)
+        elbow = empty("SS_W_IK_Elbow_" + s_, Vector((P["S"].x + 0.05, side_of(s_) * 0.55, 1.05)), piv)
+        ik(bm["forearm" + s_], wrist, elbow)
+        hb = bm.get("hand" + s_)
+        if hb:                                                          # hand wraps the grip
+            dt = arm.pose.bones[hb].constraints.new("DAMPED_TRACK"); dt.target = empty("SS_W_HandAim_" + s_, g + Vector((0.03, side_of(s_) * 0.05, -0.02)), piv); dt.track_axis = "TRACK_Y"
+        for fn in ("index", "middle", "ring", "pinky", "thumb"):
+            for j in (1, 2, 3):
+                pb = arm.pose.bones.get("%s_0%d_%s" % (fn, j, s_))
+                if pb: pb.rotation_mode = "XYZ"; pb.rotation_euler = (math.radians(55 if fn != "thumb" else 20), 0, 0)
+        pedal = P["pedals"][0 if s_ == "r" else 1]
+        ank = empty("SS_W_IK_Foot_" + s_, Vector((-0.1, 0, 0.075)), pedal)            # ball of the foot on the pedal
+        knee = empty("SS_W_IK_Knee_" + s_, Vector((P["BB"].x + 0.7, side_of(s_) * 0.2, 0.95)), piv)
+        ik(bm["shin" + s_], ank, knee)
+        fb = bm.get("foot" + s_)
+        if fb:
+            dt = arm.pose.bones[fb].constraints.new("DAMPED_TRACK"); dt.target = empty("SS_W_FootAim_" + s_, Vector((0.12, 0, 0.0)), pedal); dt.track_axis = "TRACK_Y"
+    HOOK["arm"] = arm; HOOK["bm"] = bm
+
+def _wheelie_helmet(arm, bm, C):
+    import bmesh
+    from mathutils import Vector, Matrix
+    if "head" not in bm: return
+    pb = arm.pose.bones[bm["head"]]; bpy.context.view_layer.update()
+    hw = arm.matrix_world @ pb.head; ht = arm.matrix_world @ pb.tail; up = (ht - hw).normalized(); L = (ht - hw).length
+    bmh = bmesh.new(); bmesh.ops.create_uvsphere(bmh, u_segments=28, v_segments=16, radius=1.0)
+    bmesh.ops.bisect_plane(bmh, geom=bmh.verts[:] + bmh.edges[:] + bmh.faces[:], plane_co=(0, 0, -0.15), plane_no=(0, 0, 1), clear_inner=True)
+    for v in bmh.verts: v.co = Vector((v.co.x * 0.125, v.co.y * 0.105, v.co.z * 0.115))
+    shell = principled_mat("SS_W_Helmet", (0.05, 0.25, 0.75), rough=0.3)
+    _sock(next(n for n in shell.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Coat Weight", "Clearcoat"], 1.0)
+    o = _bm_obj("SS_W_Helmet", C, bmh, [shell]); sd = o.modifiers.new("Thick", "SOLIDIFY"); sd.thickness = 0.012
+    for p_ in o.data.polygons: p_.use_smooth = True
+    q = Vector((0, 0, 1)).rotation_difference(up); M = q.to_matrix().to_4x4(); M.translation = hw + up * L * 0.62
+    o.parent = arm; o.parent_type = "BONE"; o.parent_bone = bm["head"]; bpy.context.view_layer.update(); o.matrix_world = M
+
+def _wheelie_animate(segs, P, root, piv, arm, frames, rnd):
+    from mathutils import Vector
+    O = Vector(HOOK["O"]); rW = P["rW"]; circ = 2 * math.pi * rW; gear = 2.1
+    wr, wf, crank, pedals = P["wr"], P["wf"], P["crank"], P["pedals"]
+    for o in (wr, wf, crank) + tuple(pedals): o.rotation_mode = "XYZ"
+    sp = [arm.pose.bones.get(n) for n in (HOOK.get("bm") or {}).get("spines", [])] if arm else []
+    head = arm.pose.bones.get(HOOK["bm"].get("head")) if arm else None
+    for b in sp + [head]:
+        if b is not None: b.rotation_mode = "XYZ"
+    ease = lambda t: t * t * (3 - 2 * t)
+    for si, (fx, f0, f1) in enumerate(segs):
+        a0, a1, v, lean, wob = WHEELIE_STATE.get(fx, WHEELIE_STATE["ride"])
+        x0 = rnd.uniform(0, 30); dist = 0.0; n = max(1, f1 - f0)
+        for f in range(f0, f1 + 1):
+            t = (f - f0) / n
+            if fx == "pull": th = 0 if t < 0.55 else a1 * ease((t - 0.55) / 0.45)
+            elif fx == "danger": th = a0 + (a1 - a0) * t ** 2.2
+            elif fx == "land":
+                th = a0 * (1 - ease(min(1, t / 0.7)))
+            else: th = a0 + (a1 - a0) * ease(t)
+            th += wob * math.sin(f * 0.21 + si) * (1 if fx not in ("pull", "lift", "land", "danger") else 0)
+            dist += v / 30.0
+            root.location = O + Vector((x0 + dist, 0, 0)); root.keyframe_insert("location", frame=f)
+            piv.rotation_euler = (0, -math.radians(th), 0); piv.keyframe_insert("rotation_euler", index=1, frame=f)
+            wr.rotation_euler.y = dist / rW; wr.keyframe_insert("rotation_euler", index=1, frame=f)
+            wf.rotation_euler.y = dist / rW; wf.keyframe_insert("rotation_euler", index=1, frame=f)
+            ca = dist / circ * 2 * math.pi / gear
+            if fx == "pull" and t > 0.45: ca += math.radians(80) * ease(min(1, (t - 0.45) / 0.25))   # the power stroke
+            crank.rotation_euler.y = ca; crank.keyframe_insert("rotation_euler", index=1, frame=f)
+            for pd in pedals: pd.rotation_euler.y = -ca; pd.keyframe_insert("rotation_euler", index=1, frame=f)
+        for b_i, b in enumerate(sp):                                    # body lean (seat is tilted with the bike: lean back = smaller curl)
+            for f, ln in ((f0, lean if fx != "pull" else 68), (f0 + int(n * 0.55) if fx == "pull" else f0 + n // 2, lean), (f1, lean)):
+                b.rotation_euler = (math.radians(ln / max(1, len(sp))), 0, 0); b.keyframe_insert("rotation_euler", frame=f)
+        if head is not None:                                            # eyes stay on the path ahead
+            for f in (f0, f1):
+                th_ = WHEELIE_STATE.get(fx, WHEELIE_STATE["ride"])[0 if f == f0 else 1]
+                head.rotation_euler = (math.radians(-0.6 * lean + 0.7 * th_ + 4), 0, 0); head.keyframe_insert("rotation_euler", frame=f)
+    for o in (root, piv, wr, wf, crank) + tuple(pedals):
+        for fc in fcurves(o):
+            for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+
+def _wheelie_reach(arm, segs):
+    """Hands must really hold the grips: at every spine key, bend the back forward until both wrists are within arm's
+    reach of their grip targets (any rider height / any bike size)."""
+    bm = HOOK["bm"]; sp = [arm.pose.bones[n] for n in bm.get("spines", []) if n in arm.pose.bones]
+    if not sp: return
+    sc = bpy.context.scene; S = arm.matrix_world.to_scale()[0]
+    reach = min((arm.pose.bones[bm["upperarm" + s_]].length + arm.pose.bones[bm["forearm" + s_]].length) * S for s_ in ("l", "r")) * 0.97
+    tg = {s_: D.objects["SS_W_IK_Hand_" + s_] for s_ in ("l", "r")}
+    fcs = {b.name: next((c for c in fcurves(arm) if c.data_path == 'pose.bones["%s"].rotation_euler' % b.name and c.array_index == 0), None) for b in sp}
+    keys = sorted({int(round(k.co.x)) for c in fcs.values() if c for k in c.keyframe_points})
+    for f in keys:
+        for it in range(14):
+            sc.frame_set(f)
+            d = max((tg[s_].matrix_world.translation - arm.matrix_world @ arm.pose.bones[bm["upperarm" + s_]].head).length for s_ in ("l", "r"))
+            if d <= reach: break
+            step = math.radians(min(6.0, max(1.5, (d - reach) * 40)))
+            for c in fcs.values():
+                if c is None: continue
+                for k in c.keyframe_points:
+                    if int(round(k.co.x)) == f: k.co.y += step; k.handle_left.y += step; k.handle_right.y += step
+            for c in fcs.values():
+                if c: c.update()
+
+def _wheelie_face(actor_root, segs, frames):
+    meshes = [o for o in [actor_root] + list(actor_root.children_recursive) if o.type == "MESH" and o.data.shape_keys]
+    for o in meshes:
+        kbs = {kb.name: kb for kb in o.data.shape_keys.key_blocks[1:]}
+        def setk(base, f, v):
+            for nm in (base, base + "Left", base + "Right"):
+                if nm in kbs: kbs[nm].value = v; kbs[nm].keyframe_insert("value", frame=f)
+        if "browDownLeft" not in kbs: continue
+        for fx, f0, f1 in segs:
+            focus = dict(browDown=0.35, mouthPress=0.35, eyeSquint=0.25, eyeWide=0.0, jawOpen=0.0, browInnerUp=0.0)
+            if fx in ("pull", "lift"): focus.update(browDown=0.7, mouthPress=0.6, eyeSquint=0.5, jawOpen=0.1)
+            if fx == "danger": focus.update(browDown=0.0, eyeWide=0.85, browInnerUp=0.9, jawOpen=0.35, mouthPress=0.0, eyeSquint=0.0)
+            if fx in ("wheelie", "land"): focus.update(browDown=0.15, mouthPress=0.0)
+            for k_, v_ in focus.items(): setk(k_, f0, v_); setk(k_, f1, v_)
+
+def _arrow_mesh(name, C, mat):
+    import bmesh
+    from mathutils import Vector
+    bm = bmesh.new(); _bm_tube(bm, (0, 0, 0), (0, 0, 0.22), 0.018, 0); _bm_tube(bm, (0, 0, 0.22), (0, 0, 0.32), 0.045, 0, r1=0.0)
+    return _bm_obj(name, C, bm, [mat])
+
+def _wheelie_overlays(segs, P, root, piv, C, frames):
+    """Explainer graphics: centre-of-mass dot + balance line over the rear contact, effort arrows, brake glow."""
+    from mathutils import Vector
+    yel = principled_mat("SS_W_CoM", (1.0, 0.85, 0.2), rough=0.4, emit=(1.0, 0.8, 0.15), emit_strength=6.0)
+    line_m = principled_mat("SS_W_Line", (0.2, 1.0, 0.3), rough=0.5, emit=(0.2, 1.0, 0.35), emit_strength=4.0)
+    cyan = principled_mat("SS_W_Arrow", (0.2, 0.9, 1.0), rough=0.4, emit=(0.2, 0.85, 1.0), emit_strength=5.0)
+    dot = D.objects.new("SS_W_CoMDot", D.meshes.get("SS_W_dot") or _icosphere_mesh("SS_W_dot", 3)); C.objects.link(dot)
+    if not dot.data.materials: dot.data.materials.append(yel)
+    dot.parent = root; dot.scale = (0.055, 0.055, 0.055)
+    import bmesh
+    bm = bmesh.new()
+    for k in range(16):                                                 # dashed vertical line from the rear contact
+        _bm_tube(bm, (0, 0, 0.1 * k), (0, 0, 0.1 * k + 0.06), 0.008, 0, seg=8)
+    ln = _bm_obj("SS_W_BalanceLine", C, bm, [line_m]); ln.parent = root; ln.location = (0, 0.0, 0.0)
+    bm = bmesh.new(); _bm_torus(bm, Vector((0, 0, 0)), 0.12, 0.008, 0, nu=32, nv=6, axis="Z")
+    ring = _bm_obj("SS_W_ContactRing", C, bm, [line_m]); ring.parent = root; ring.location = (0, 0, 0.01)
+    pv = next((n for n in line_m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    ec = next((s_ for s_ in pv.inputs if s_.name in ("Emission Color", "Emission")), None) if pv else None
+    pull = _arrow_mesh("SS_W_ArrowPull", C, cyan); pull.parent = piv
+    pull.location = P["grips"][0] + Vector((0.08, -0.12, 0.05)); pull.rotation_euler = (0, math.radians(-65), 0)
+    push = _arrow_mesh("SS_W_ArrowPush", C, cyan); push.parent = piv
+    push.location = P["BB"] + Vector((0.2, -0.2, 0.35)); push.rotation_euler = (0, math.radians(180), 0)
+    shows = {"dot": [], "line": [], "pull": []}
+    for fx, f0, f1 in segs:
+        if fx in ("balance", "xbalance", "hold", "danger", "wheelie"): shows["dot"].append((f0, f1 + 1))
+        if fx in ("balance", "xbalance", "danger"): shows["line"].append((f0, f1 + 1))
+        if fx == "pull": shows["pull"].append((f0, f1 + 1))
+        # dot rides above the rear contact when balanced, slides behind it in the danger shot
+        if fx == "danger":
+            for f, x in ((f0, 0.0), (f1, -0.45)): dot.location = (x, 0, 1.05); dot.keyframe_insert("location", frame=f)
+            if ec:
+                ec.default_value = (0.2, 1.0, 0.35, 1); ec.keyframe_insert("default_value", frame=f0)
+                ec.default_value = (1.0, 0.1, 0.05, 1); ec.keyframe_insert("default_value", frame=f0 + int((f1 - f0) * 0.4))
+                ec.default_value = (1.0, 0.1, 0.05, 1); ec.keyframe_insert("default_value", frame=f1)
+                ec.default_value = (0.2, 1.0, 0.35, 1); ec.keyframe_insert("default_value", frame=f1 + 1)
+        else:
+            dot.location = (0.0 if fx != "lift" else 0.25, 0, 1.05); dot.keyframe_insert("location", frame=f0); dot.keyframe_insert("location", frame=f1)
+        if fx == "brake":                                               # rear brake glows while he squeezes it
+            for nm, val in ((f0, 0.0), (f0 + 8, 9.0), (f1 - 4, 9.0), (f1, 0.0)):
+                b_ = next(n for n in P["glow"].node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+                s_ = next((x for x in b_.inputs if x.name == "Emission Strength"), None)
+                if s_: s_.default_value = val; s_.keyframe_insert("default_value", frame=nm)
+            P["lever"].rotation_mode = "XYZ"
+            for f, a in ((f0, 0), (f0 + 8, -14), (f1 - 4, -14), (f1, 0)):
+                P["lever"].rotation_euler = (0, 0, math.radians(a)); P["lever"].keyframe_insert("rotation_euler", frame=f)
+    for o, key in ((dot, "dot"), (ln, "line"), (ring, "line")):
+        key_visibility(o, shows[key], True) if shows[key] else key_visibility(o, [], True)
+    for o in (pull, push):
+        if shows["pull"]:
+            key_visibility(o, shows["pull"], True)
+            for f0, f1 in shows["pull"]:
+                o.scale = (0, 0, 0); o.keyframe_insert("scale", frame=f0); o.scale = (1.3, 1.3, 1.3); o.keyframe_insert("scale", frame=f0 + 6)
+                o.scale = (1, 1, 1); o.keyframe_insert("scale", frame=f0 + 10); o.keyframe_insert("scale", frame=f1 - 1)
+        else: key_visibility(o, [], True)
+
+def wheelie_camera(i, fx, f0, f1, alt=False):
+    T = HOOK["T"]; x_ = next((x for x in fx if x in WHEELIE_FX), "ride")
+    # (target, lens, start offset, end offset)
+    tab = {"wheelie": ("mid", 32, (-1.5, -2.7, -0.4), (0.9, -2.5, -0.35)), "ride": ("rider", 35, (3.0, -2.5, -0.1), (2.4, -2.0, -0.15)),
+           "crouch": ("rider", 40, (0.8, -2.0, -0.1), (0.4, -1.6, -0.12)), "pull": ("rider", 30, (0.6, -2.6, -0.25), (0.35, -2.2, -0.3)),
+           "lift": ("front", 30, (0.9, -1.5, -0.12), (0.5, -1.2, -0.08)), "balance": ("mid", 32, (0.3, -3.4, -0.1), (0.1, -2.9, -0.1)),
+           "xbalance": ("mid", 34, (-0.6, -3.2, 0.25), (0.6, -3.0, 0.1)), "hold": ("rider", 35, (-2.7, -2.1, 0.1), (-2.2, -1.7, 0.05)),
+           "danger": ("back", 35, (0.2, -3.3, -0.15), (0.1, -2.9, -0.15)), "brake": ("lever", 45, (0.35, 0.9, 0.12), (0.26, 0.7, 0.08)),
+           "land": ("hub", 30, (0.9, -1.5, 0.15), (0.6, -1.2, 0.12))}
+    tn, lens, a, b = tab.get(x_, tab["ride"])
+    if alt:                                                             # a continuation chunk: cut to a wide side angle
+        tn, lens, a, b = "mid", 30, (0.8, -4.0, -0.1), (-0.4, -3.7, -0.1)
+    t = T[tn]
+    if x_ == "wheelie" and not alt:                                     # pass-by: camera holds still, the bike rides through
+        root = HOOK["root"]; fc = {f.array_index: f for f in fcurves(root) if f.data_path == "location"}
+        xm = fc[0].evaluate((f0 + f1) / 2) if 0 in fc else root.location.x
+        st = D.objects.new("SS_FOCUS_HOOK_pass%02d" % i, None); coll("SS_CAMERAS").objects.link(st)
+        st.location = Vector_((xm + 0.35, 0, 0.85)); t_cam = st
+    else: t_cam = t
+    cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, t_cam, 0.4)
+    cam.data.lens = lens
+    for f, v in ((f0, a), (f1, b)):
+        cam.location = v; cam.keyframe_insert("location", frame=f)
+    tr = next((c for c in cam.constraints if c.type == "TRACK_TO"), None)
+    if tr and t_cam is not t: tr.target = T["rider"]; cam.data.dof.focus_object = T["rider"]
+    cam.data.dof.aperture_fstop = 2.8
+    return cam
+
+def Vector_(v):
+    from mathutils import Vector
+    return Vector(v)
+
+# ---------------- HAIR KIT: woman lifts a crate by her ponytail + magnified hair sets (one strand, keratin, 100 hairs, 12 t, root) ----------------
+HAIR_FX = ("hairlift", "hairrise", "onehair", "onehair2", "keratin", "hundred", "wholehead", "wholehead2", "root", "root2", "hairshare", "hairend")
+FX_LIST += [x for x in HAIR_FX if x not in FX_LIST]
+HOOK_FX = tuple(HOOK_FX) + tuple(x for x in HAIR_FX if x not in HOOK_FX)
+
+def _label(name, C, body, size, loc, rot, col, emit=0.0):
+    cu = D.curves.new(name, "FONT"); cu.body = body; cu.size = size; cu.align_x = "CENTER"; cu.align_y = "CENTER"; cu.extrude = size * 0.04
+    fnt = next((f for f in CAPTION_FONTS if os.path.exists(f)), None)
+    if fnt:
+        try: cu.font = D.fonts.load(fnt, check_existing=True)
+        except Exception: pass
+    cu.materials.append(principled_mat(name + "_m", col, rough=0.5, emit=col if emit else None, emit_strength=emit))
+    t = D.objects.new(name, cu); C.objects.link(t); t.location = loc; t.rotation_euler = rot; return t
+
+def _set_light(C, name, loc, aim, energy, size=1.5, col=(1, 1, 1)):
+    from mathutils import Vector
+    ld = D.lights.new(name, "AREA"); ld.energy = energy; ld.size = size; ld.color = col
+    lo = D.objects.new(name, ld); C.objects.link(lo); lo.location = loc
+    lo.rotation_euler = (Vector(aim) - Vector(loc)).to_track_quat("-Z", "Y").to_euler(); return lo
+
+def _cuticle_strand(name, C, r, L, mat, caps=True):
+    """Hair shaft seen under a microscope: overlapping shingle rings (cuticle scales), axis along Z from 0 to -L."""
+    import bmesh
+    from mathutils import Vector, Matrix
+    bm = bmesh.new(); step = r * 0.9; n = int(L / step); rnd = random.Random(len(name))
+    for k in range(n):
+        z0 = -k * step; tilt = Matrix.Rotation(rnd.uniform(-0.05, 0.05), 3, "X") @ Matrix.Rotation(rnd.uniform(-0.05, 0.05), 3, "Y")
+        M = Matrix.Translation((0, 0, z0 - step * 0.6)) @ tilt.to_4x4()
+        res = bmesh.ops.create_cone(bm, cap_ends=False, segments=24, radius1=r * 1.0, radius2=r * 1.07, depth=step * 1.25, matrix=M)
+        for f in {f for v in res["verts"] for f in v.link_faces}: f.smooth = True
+    res = bmesh.ops.create_cone(bm, cap_ends=caps, segments=24, radius1=r * 0.97, radius2=r * 0.97, depth=L, matrix=Matrix.Translation((0, 0, -L / 2)))
+    o = _bm_obj(name, C, bm, [mat])
+    for p in o.data.polygons: p.use_smooth = True
+    return o
+
+def block_hook_hair(hook, actor_root, actor_h, sf, frames):
+    from mathutils import Vector, Matrix
+    C = coll("SS_HOOK"); O = Vector(HOOK_AT); H = actor_h or 1.65; T = {}
+    def tgt(name, loc, parent=None):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.location = loc
+        if parent is not None:
+            e.parent = parent; e.matrix_parent_inverse = parent.matrix_world.inverted()
+        T[name] = e; return e
+    floor_m = principled_mat("SS_HR_Floor", (0.035, 0.035, 0.04), rough=0.28)
+    back_m = principled_mat("SS_HR_Back", (0.07, 0.075, 0.09), rough=0.8)
+    steel = principled_mat("SS_HR_Steel", (0.6, 0.62, 0.65), rough=0.3); _sock(next(n for n in steel.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 1.0)
+    wood = _hook_mat("SS_HR_Wood", (0.33, 0.2, 0.09), 0.7, 0.3)
+    rope_m = principled_mat("SS_HR_Rope", (0.55, 0.45, 0.3), rough=0.85)
+    hair_m = principled_mat("SS_HR_Hair", (0.06, 0.035, 0.02), rough=0.35)
+    _sock(next(n for n in hair_m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Coat Weight", "Clearcoat"], 0.6)
+    # ================= STAGE: dark studio, steel gantry, pulley, crate =================
+    _box("SS_HR_Floor", C, O + Vector((0, 0, -0.05)), (14, 14, 0.1), floor_m)
+    _box("SS_HR_Back", C, O + Vector((0, 4.5, 3)), (14, 0.1, 6), back_m)
+    gx = -0.75
+    for y in (-0.95, 0.95): _box("SS_HR_Post%d" % (y > 0), C, O + Vector((gx, y, 1.45)), (0.08, 0.08, 2.9), steel, bevel=0.01)
+    _box("SS_HR_Beam", C, O + Vector((gx, 0, 2.92)), (0.12, 2.1, 0.1), steel, bevel=0.01)
+    for y in (-0.95, 0.95): _box("SS_HR_Foot%d" % (y > 0), C, O + Vector((gx, y, 0.03)), (0.7, 0.18, 0.06), steel, bevel=0.01)
+    pul = O + Vector((gx + 0.06, 0, 2.62))
+    import bmesh
+    bm = bmesh.new(); _bm_torus(bm, Vector((0, 0, 0)), 0.09, 0.025, 0, nu=40, nv=10)
+    _bm_tube(bm, Vector((0, -0.03, 0)), Vector((0, 0.03, 0)), 0.02, 0); _bm_tube(bm, Vector((0, 0, 0)), Vector((0, 0, 0.28)), 0.012, 0)
+    wheel = _bm_obj("SS_HR_Pulley", C, bm, [steel]); wheel.location = pul; wheel.rotation_mode = "XYZ"
+    crate = _box("SS_HR_Crate", C, O + Vector((gx - 0.42, 0, 0.3)), (0.55, 0.55, 0.6), wood, bevel=0.02)
+    for k, z in enumerate((0.06, 0.54)):
+        st = _box("SS_HR_Band%d" % k, C, Vector((0, 0, z - 0.3)), (0.57, 0.57, 0.05), steel); st.parent = crate
+    lab = _label("SS_HR_CrateLabel", C, "60 KG", 0.13, Vector((0, -0.285, 0.0)), (math.radians(90), 0, 0), (0.95, 0.9, 0.8)); lab.parent = crate
+    hk = _box("SS_HR_CrateHook", C, Vector((0, 0, 0.34)), (0.04, 0.04, 0.08), steel); hk.parent = crate
+    _set_light(C, "SS_HR_Key", O + Vector((2.2, -2.4, 3.2)), O + Vector((0, 0, 1.2)), 900, 2.0, (1.0, 0.93, 0.85))
+    _set_light(C, "SS_HR_Rim", O + Vector((-2.5, 2.5, 2.8)), O + Vector((0, 0, 1.4)), 700, 1.2, (0.6, 0.75, 1.0))
+    _set_light(C, "SS_HR_Fill", O + Vector((1.5, -4.0, 1.4)), O + Vector((0, 0, 1.0)), 120, 3.0)
+    # ================= the woman =================
+    arm = None; att = None; head_w = O + Vector((0, 0, H * 0.93))
+    if actor_root:
+        kids = [actor_root] + list(actor_root.children_recursive)
+        for o in kids:
+            for c in list(o.users_collection): c.objects.unlink(o)
+            C.objects.link(o)
+        arm = next((o for o in kids if o.type == "ARMATURE"), None); meshes = [o for o in kids if o.type == "MESH"]
+        bpy.context.view_layer.update()
+        pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+        hz = max(p.z for p in pts) - min(p.z for p in pts); k = H / max(hz, 1e-6)
+        actor_root.scale = tuple(v * k for v in actor_root.scale); bpy.context.view_layer.update()
+        bm_ = _bone_map(arm) if arm else {}
+        if arm and all(x in bm_ for x in ("head", "upperarml", "upperarmr", "thighl", "thighr")):
+            up = (_wpos(arm, bm_["head"]) - (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2).normalized()
+            left = _wpos(arm, bm_["upperarml"]) - _wpos(arm, bm_["upperarmr"]); left = (left - up * left.dot(up)).normalized()
+            Rm = Matrix((left, up, left.cross(up))).transposed().inverted()
+            Tm = Matrix(((0, 0, 1), (1, 0, 0), (0, 1, 0)))                          # face +X, left = +Y
+            actor_root.matrix_world = (Tm @ Rm).to_4x4() @ actor_root.matrix_world; bpy.context.view_layer.update()
+            pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+            pel = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2
+            actor_root.location += Vector((O.x + 0.35 - pel.x, O.y - pel.y, O.z - min(p.z for p in pts)))
+            bpy.context.view_layer.update()
+            HOOK["arm"] = arm; HOOK["bm"] = bm_
+            hb = arm.pose.bones[bm_["head"]]; head_w = arm.matrix_world @ hb.head
+            hlen = (arm.matrix_world @ hb.tail - head_w).length
+            att = D.objects.new("SS_HR_Attach", None); C.objects.link(att); att.empty_display_size = 0.03
+            att.parent = arm; att.parent_type = "BONE"; att.parent_bone = bm_["head"]; bpy.context.view_layer.update()
+            att.matrix_world = Matrix.Translation(head_w + Vector((-0.13, 0, hlen * 0.45)))         # the ponytail at the back of the head
+            def empty(nm, loc):
+                e = D.objects.new(nm, None); C.objects.link(e); e.location = loc; e.empty_display_size = 0.04; return e
+            def ik(bone, target, pole):
+                c = arm.pose.bones[bone].constraints.new("IK"); c.target = target; c.pole_target = pole; c.chain_count = 2; c.pole_angle = math.radians(-90)
+            for s_, y in (("l", 1), ("r", -1)):                                         # feet planted, hands on the hips
+                if "shin" + s_ in bm_:
+                    an = _wpos(arm, bm_["shin" + s_], True)
+                    ik(bm_["shin" + s_], empty("SS_HR_Foot_" + s_, an), empty("SS_HR_Knee_" + s_, an + Vector((0.8, 0, 0.5))))
+                if "forearm" + s_ in bm_:
+                    hip = pel + Vector((0.02, y * 0.2, 0.06))
+                    ik(bm_["forearm" + s_], empty("SS_HR_Hand_" + s_, hip), empty("SS_HR_Elbow_" + s_, hip + Vector((-0.35, y * 0.5, 0.25))))
+    if att is None:
+        att = D.objects.new("SS_HR_Attach", None); C.objects.link(att); att.location = head_w + Vector((-0.13, 0, 0.08))
+    bm = bmesh.new(); _bm_torus(bm, Vector((0, 0, 0)), 0.03, 0.009, 0, nu=24, nv=8, axis="Z")
+    tie = _bm_obj("SS_HR_HairTie", C, bm, [principled_mat("SS_HR_Tie", (0.75, 0.05, 0.08), rough=0.4)])
+    tie.parent = att; tie.location = (0, 0, 0); tie.rotation_euler = (0, math.radians(70), 0)
+    # rope: ponytail -> over the pulley -> crate hook (both ends hooked, so it follows her head and the crate)
+    cu = D.curves.new("SS_HR_Rope", "CURVE"); cu.dimensions = "3D"; cu.bevel_depth = 0.011; cu.bevel_resolution = 3
+    sp = cu.splines.new("POLY"); P = [att.matrix_world.translation, pul + Vector((0.07, 0, 0.05)), pul + Vector((0, 0, 0.1)),
+                                      pul + Vector((-0.07, 0, 0.05)), crate.location + Vector((0, 0, 0.38))]
+    sp.points.add(len(P) - 1)
+    for p_, c in zip(sp.points, P): p_.co = (*c, 1)
+    cu.materials.append(rope_m); rope = D.objects.new("SS_HR_Rope", cu); C.objects.link(rope)
+    for idx, ob in ((0, att), (len(P) - 1, crate)):
+        m_ = rope.modifiers.new("SS_RopeEnd%d" % idx, "HOOK"); m_.object = ob; m_.vertex_indices_set([idx])
+        bpy.context.view_layer.update(); m_.matrix_inverse = ob.matrix_world.inverted()
+    tgt("face", head_w + Vector((0.06, 0, 0.0)))
+    if arm and "head" in HOOK.get("bm", {}):
+        T["face"].parent = att; T["face"].matrix_parent_inverse = att.matrix_world.inverted()
+    tgt("stage", O + Vector((-0.2, 0, 1.15))); tgt("crate", crate.location.copy(), crate); tgt("tie", att.matrix_world.translation.copy(), att)
+    # ================= MACRO: one strand holding a 100 g weight (everything x1000) =================
+    M0 = O + Vector((40, 0, 0))
+    _box("SS_HR_MBack", C, M0 + Vector((0, 3, 1.5)), (8, 0.1, 6), principled_mat("SS_HR_MBackM", (0.02, 0.025, 0.04), rough=0.9))
+    _box("SS_HR_Clamp", C, M0 + Vector((0, 0, 3.05)), (0.35, 0.25, 0.18), steel, bevel=0.02)
+    strand = _cuticle_strand("SS_HR_Strand", C, 0.035, 2.2, hair_m); strand.location = M0 + Vector((0, 0, 2.96))
+    wgt = _cyl_obj("SS_HR_Weight", C, 0.16, 0.26, 40); wgt.data.materials.append(principled_mat("SS_HR_Brass", (0.8, 0.6, 0.25), rough=0.25))
+    _sock(next(n for n in wgt.data.materials[0].node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 1.0)
+    wgt.location = M0 + Vector((0, 0, 0.62)); wgt.rotation_mode = "XYZ"
+    hk2 = _bm_obj("SS_HR_WHook", C, (lambda b: (_bm_torus(b, Vector((0, 0, 0)), 0.05, 0.01, 0, nu=24, nv=6), b)[1])(bmesh.new()), [steel])
+    hk2.parent = wgt; hk2.location = (0, 0, 0.18); hk2.rotation_euler = (math.radians(90), 0, 0)
+    l1 = _label("SS_HR_100g", C, "100 g", 0.085, Vector((0, -0.162, 0.0)), (math.radians(90), 0, 0), (0.15, 0.08, 0.02)); l1.parent = wgt
+    _set_light(C, "SS_HR_MKey", M0 + Vector((1.6, -2.2, 2.6)), M0 + Vector((0, 0, 1.6)), 600, 1.5, (1.0, 0.9, 0.8))
+    _set_light(C, "SS_HR_MRim", M0 + Vector((-1.4, 1.6, 2.4)), M0 + Vector((0, 0, 1.6)), 500, 1.0, (0.55, 0.7, 1.0))
+    tgt("strand", M0 + Vector((0, 0, 1.9))); tgt("weight", M0 + Vector((0, 0, 0.7)), wgt)
+    # ================= KERATIN: the cut end of a hair (x20,000), fibres twisted like rope =================
+    K0 = O + Vector((60, 0, 0)); Rk = 0.6
+    shell = _cuticle_strand("SS_HR_KShell", C, Rk, 3.2, hair_m, caps=False)
+    shell.location = K0; shell.rotation_euler = (0, math.radians(90), 0)                         # axis along -X, cut face at K0
+    cortex_m = principled_mat("SS_HR_Cortex", (0.45, 0.24, 0.1), rough=0.45)
+    _sock(next(n for n in cortex_m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Subsurface Weight", "Subsurface"], 0.3)
+    fib = D.objects.new("SS_HR_Fibres", None); C.objects.link(fib); fib.location = K0; fib.rotation_mode = "XYZ"
+    rnd = random.Random(5)
+    for ring, (rr, nfib) in enumerate(((0.15, 6), (0.28, 11), (0.41, 16), (0.52, 20))):
+        for j in range(nfib):
+            a0 = 2 * math.pi * j / nfib + ring * 0.3
+            c2 = D.curves.new("SS_HR_Fib", "CURVE"); c2.dimensions = "3D"; c2.bevel_depth = 0.042 + rnd.uniform(-0.006, 0.006); c2.bevel_resolution = 2
+            s2 = c2.splines.new("POLY"); npt = 40; s2.points.add(npt - 1)
+            for q in range(npt):
+                x = -3.0 * q / (npt - 1); a = a0 + x * 1.6
+                s2.points[q].co = (x, rr * math.cos(a), rr * math.sin(a), 1)
+            c2.use_fill_caps = True; c2.materials.append(cortex_m)
+            fo = D.objects.new("SS_HR_Fib", c2); C.objects.link(fo); fo.parent = fib
+    med = _cyl_obj("SS_HR_Medulla", C, 0.07, 3.0, 16); med.data.materials.append(principled_mat("SS_HR_MedM", (0.9, 0.85, 0.7), rough=0.6))
+    med.location = K0 + Vector((-1.5, 0, 0)); med.rotation_euler = (0, math.radians(90), 0)
+    _set_light(C, "SS_HR_KKey", K0 + Vector((2.0, -1.5, 1.5)), K0, 500, 1.5, (1.0, 0.9, 0.75))
+    _set_light(C, "SS_HR_KRim", K0 + Vector((-1.0, 2.0, 1.8)), K0 + Vector((-1, 0, 0)), 400, 1.0, (0.5, 0.7, 1.0))
+    tgt("cut", K0 + Vector((0.0, 0, 0)))
+    # ================= 100 HAIRS + 10 kg kettlebell (x5) =================
+    B0 = O + Vector((80, 0, 0))
+    _box("SS_HR_BFloor", C, B0 + Vector((0, 0, -0.05)), (6, 6, 0.1), floor_m)
+    _box("SS_HR_BBack", C, B0 + Vector((0, 2.2, 1.5)), (6, 0.1, 4), back_m)
+    _box("SS_HR_BClamp", C, B0 + Vector((0, 0, 2.3)), (0.3, 0.2, 0.12), steel, bevel=0.015)
+    kb = bmesh.new()
+    res = bmesh.ops.create_uvsphere(kb, u_segments=32, v_segments=16, radius=0.17); _bm_torus(kb, Vector((0, 0, 0.22)), 0.1, 0.025, 0, nu=32, nv=10, axis="Y")
+    bell = _bm_obj("SS_HR_Kettle", C, kb, [principled_mat("SS_HR_Iron", (0.05, 0.05, 0.055), rough=0.4)])
+    for p in bell.data.polygons: p.use_smooth = True
+    bell.location = B0 + Vector((0, 0, 0.17))
+    l2 = _label("SS_HR_10kg", C, "10 kg", 0.08, Vector((0, -0.172, 0.0)), (math.radians(90), 0, 0), (0.95, 0.85, 0.3)); l2.parent = bell
+    cub = D.curves.new("SS_HR_Bundle", "CURVE"); cub.dimensions = "3D"; cub.bevel_depth = 0.0016; cub.bevel_resolution = 1
+    for j in range(100):
+        a = rnd.uniform(0, 6.3); r0 = 0.05 * math.sqrt(rnd.random())
+        s3 = cub.splines.new("BEZIER"); s3.bezier_points.add(1)
+        p0 = Vector((r0 * math.cos(a), r0 * 0.6 * math.sin(a), 2.24)); p1 = Vector((rnd.uniform(-0.012, 0.012), rnd.uniform(-0.012, 0.012), 0.47))
+        for bp, c in zip(s3.bezier_points, (p0, p1)): bp.co = c; bp.handle_left_type = bp.handle_right_type = "AUTO"
+    cub.materials.append(hair_m); bun = D.objects.new("SS_HR_Bundle", cub); C.objects.link(bun); bun.location = B0
+    _set_light(C, "SS_HR_BKey", B0 + Vector((1.5, -2.0, 2.4)), B0 + Vector((0, 0, 1.0)), 500, 1.5, (1.0, 0.92, 0.8))
+    _set_light(C, "SS_HR_BRim", B0 + Vector((-1.5, 1.5, 2.2)), B0 + Vector((0, 0, 1.2)), 350, 1.0, (0.55, 0.7, 1.0))
+    tgt("bundle", B0 + Vector((0, 0, 1.0)))
+    # ================= WHOLE HEAD: a braided hair cable holding two 6 t blocks =================
+    W0 = O + Vector((100, 0, 0))
+    _box("SS_HR_WFloor", C, W0 + Vector((0, 0, -0.05)), (40, 40, 0.1), floor_m)
+    _box("SS_HR_WBack", C, W0 + Vector((0, 12, 8)), (40, 0.1, 16), back_m)
+    conc = _hook_mat("SS_HR_Concrete", (0.42, 0.41, 0.39), 0.85, 0.35)
+    rig = D.objects.new("SS_HR_Load", None); C.objects.link(rig); rig.location = W0
+    for k, x in enumerate((-1.6, 1.6)):
+        b_ = _box("SS_HR_Block%d" % k, C, Vector((x, 0, 1.25)), (2.6, 2.6, 2.5), conc, bevel=0.04); b_.parent = rig
+        lb = _label("SS_HR_6t%d" % k, C, "6 t", 0.8, Vector((x, -1.31, 1.3)), (math.radians(90), 0, 0), (0.95, 0.75, 0.1)); lb.parent = rig
+    bar = _box("SS_HR_Spreader", C, Vector((0, 0, 3.0)), (5.6, 0.25, 0.25), steel); bar.parent = rig
+    for x in (-1.6, 1.6):
+        ch = _box("SS_HR_Chain", C, Vector((x, 0, 2.75)), (0.06, 0.06, 0.5), steel); ch.parent = rig
+    braid = bmesh.new()
+    for j in range(3):
+        pts_ = [Vector((0.16 * math.cos(z * 2.2 + j * 2.094), 0.16 * math.sin(z * 2.2 + j * 2.094), z)) for z in [3.1 + 0.25 * q for q in range(60)]]
+        for a_, b2 in zip(pts_[:-1], pts_[1:]): _bm_tube(braid, a_, b2, 0.13, 0, seg=10)
+    cable = _bm_obj("SS_HR_Cable", C, braid, [hair_m]); cable.parent = rig
+    cnt = _label("SS_HR_Count", C, "x 100,000", 1.1, W0 + Vector((-4.2, -1.0, 10.0)), (math.radians(90), 0, 0), (1, 1, 1), emit=2.5)
+    _set_light(C, "SS_HR_WKey", W0 + Vector((10, -12, 14)), W0 + Vector((0, 0, 4)), 9000, 6, (1.0, 0.92, 0.82))
+    _set_light(C, "SS_HR_WRim", W0 + Vector((-9, 8, 12)), W0 + Vector((0, 0, 5)), 7000, 4, (0.55, 0.7, 1.0))
+    tgt("cable", W0 + Vector((0, 0, 9.0))); tgt("load", W0 + Vector((0, 0, 3.5)), rig)
+    # ================= ROOT: skin cut open (x200), hair pulled until the root rips out =================
+    R0 = O + Vector((120, 0, 0))
+    epi = principled_mat("SS_HR_Epi", (0.85, 0.6, 0.5), rough=0.5); der = principled_mat("SS_HR_Der", (0.75, 0.35, 0.35), rough=0.6)
+    fat = principled_mat("SS_HR_Fat", (0.95, 0.8, 0.35), rough=0.5)
+    for m_ in (epi, der, fat): _sock(next(n for n in m_.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Subsurface Weight", "Subsurface"], 0.4)
+    _box("SS_HR_Epi", C, R0 + Vector((0, 0, -0.1)), (4, 2, 0.2), epi, bevel=0.02)
+    _box("SS_HR_Der", C, R0 + Vector((0, 0, -0.75)), (4, 2, 1.1), der)
+    _box("SS_HR_FatL", C, R0 + Vector((0, 0, -1.6)), (4, 2, 0.6), fat)
+    fol = _cyl_obj("SS_HR_Follicle", C, 0.11, 1.15, 20); fol.data.materials.append(principled_mat("SS_HR_FolM", (0.55, 0.2, 0.2), rough=0.5))
+    fol.location = R0 + Vector((0, -0.9, -0.58))
+    bulb = D.objects.new("SS_HR_Bulb", D.meshes.get("SS_HR_bulb") or _icosphere_mesh("SS_HR_bulb", 3)); C.objects.link(bulb)
+    if not bulb.data.materials: bulb.data.materials.append(principled_mat("SS_HR_BulbM", (0.35, 0.18, 0.1), rough=0.4))
+    bulb.scale = (0.13, 0.13, 0.17); bulb.location = R0 + Vector((0, -0.9, -1.15))
+    rs = _cyl_obj("SS_HR_RootHair", C, 0.06, 3.0, 16); rs.data.materials.append(hair_m)
+    rs.location = bulb.location + Vector((0, 0, 1.5)); bpy.context.view_layer.update()
+    rs.parent = bulb; rs.matrix_parent_inverse = bulb.matrix_world.inverted()
+    tent = _cyl_obj("SS_HR_Tent", C, 0.25, 0.12, 24); tent.data.materials.append(epi); tent.location = R0 + Vector((0, -0.9, 0.0))
+    me_t = tent.data
+    for v in me_t.vertices:
+        if v.co.z > 0: v.co.x *= 0.3; v.co.y *= 0.3
+    _set_light(C, "SS_HR_RKey", R0 + Vector((1.5, -3.0, 1.5)), R0 + Vector((0, -0.9, -0.5)), 600, 2.0, (1.0, 0.92, 0.85))
+    _set_light(C, "SS_HR_RRim", R0 + Vector((-2.0, 1.0, 2.0)), R0 + Vector((0, 0, 0)), 300, 1.5, (0.55, 0.7, 1.0))
+    tgt("exit", R0 + Vector((0, -0.9, 0.1))); tgt("bulb", bulb.location.copy(), bulb)
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="hair_lift",
+                parts=dict(crate=crate, wheel=wheel, strand=strand, wgt=wgt, fib=fib, bell=bell, bun=bun, rig=rig, cnt=cnt, bulb=bulb, tent=tent, att=att))
+    # ---- animation by segment
+    segs = []
+    for f0, f1, fx in sf:
+        x_ = next((x for x in fx if x in HAIR_FX), None)
+        if x_ is None and segs: segs[-1][2] = f1; continue
+        segs.append([x_ or "hairlift", f0, f1])
+    HOOK["segs"] = segs
+    _hair_animate(segs, frames, arm)
+
+def _hair_animate(segs, frames, arm):
+    from mathutils import Vector
+    P = HOOK["parts"]; ease = lambda t: t * t * (3 - 2 * t)
+    crate, wheel = P["crate"], P["wheel"]; cz0 = crate.location.z
+    def seg(name): return next(((a, b) for x, a, b in segs if x == name), None)
+    # crate: still -> lifts -> higher at the end
+    keys = [(1, 0.0)]
+    s = seg("hairlift"); r_ = seg("hairrise"); sh = seg("hairshare"); en = seg("hairend")
+    if s: keys += [(s[1] - 8, 0.0), (s[1], 0.015)]
+    if r_: keys += [(r_[0] + 6, 0.02), (r_[1], 0.45)]
+    if sh: keys += [(sh[0], 0.45), (sh[1], 0.7)]
+    if en: keys += [(en[1], 0.72)]
+    for f, dz in keys:
+        crate.location.z = cz0 + dz; crate.keyframe_insert("location", index=2, frame=f)
+        wheel.rotation_euler.y = -dz / 0.09; wheel.keyframe_insert("rotation_euler", index=1, frame=f)
+    crate.location.z = cz0
+    # her body: braced, then leans forward into the pull (spine + head), effort face
+    if arm:
+        bm = HOOK["bm"]; sp = [arm.pose.bones[n] for n in bm.get("spines", []) if n in arm.pose.bones]
+        hd = arm.pose.bones.get(bm.get("head")); nk = arm.pose.bones.get(bm.get("neck"))
+        for b in sp + [hd, nk]:
+            if b is not None: b.rotation_mode = "XYZ"
+        lean = [(1, 0), ((s or (30, 60))[1] - 10, 4), ((r_ or (60, 120))[0] + 10, 14), ((r_ or (60, 120))[1], 22),
+                ((sh or (200, 260))[0], 22), ((sh or (200, 260))[1], 28), (frames, 28)]
+        for f, ln in lean:
+            for b in sp:
+                b.rotation_euler = (math.radians(ln / max(1, len(sp))), 0, 0); b.keyframe_insert("rotation_euler", frame=f)
+            if hd is not None: hd.rotation_euler = (math.radians(-ln * 0.6), 0, 0); hd.keyframe_insert("rotation_euler", frame=f)
+        for b in sp[1:] + [nk]:                                          # strain tremble
+            if b is None: continue
+            fc = next((c for c in fcurves(arm) if c.data_path == 'pose.bones["%s"].rotation_euler' % b.name and c.array_index == 2), None)
+            if fc is None: b.keyframe_insert("rotation_euler", index=2, frame=1); fc = next((c for c in fcurves(arm) if c.data_path == 'pose.bones["%s"].rotation_euler' % b.name and c.array_index == 2), None)
+            if fc:
+                md = fc.modifiers.new("NOISE"); md.strength = math.radians(1.6); md.scale = 2.5; md.phase = len(b.name)
+                md.use_restricted_range = True; md.frame_start = (r_ or (60, 0))[0]; md.frame_end = frames
+        body = next((c for c in arm.children_recursive if c.type == "MESH" and c.data.shape_keys and "browDownLeft" in c.data.shape_keys.key_blocks), None)
+        if body:
+            kbs = body.data.shape_keys.key_blocks
+            def setk(base, f, v):
+                for n in (base, base + "Left", base + "Right"):
+                    if n in kbs: kbs[n].value = v; kbs[n].keyframe_insert("value", frame=int(f))
+            f_on = (s or (1, 30))[0] + 10
+            for k_, v_ in (("browDown", 0.75), ("eyeSquint", 0.6), ("mouthPress", 0.7), ("noseSneer", 0.35), ("cheekSquint", 0.4)):
+                setk(k_, 1, 0.0); setk(k_, f_on, v_ * 0.6); setk(k_, (r_ or (60, 90))[0] + 5, v_); setk(k_, frames, v_)
+    # macro strand: stretches 3 %, the weight sinks + sways
+    st, w = P["strand"], P["wgt"]; o1 = seg("onehair"); o2 = seg("onehair2")
+    if o1:
+        a, b = o1[0], (o2 or o1)[1]; w0 = w.location.z
+        for f, k in ((a, 0.0), (a + 18, 1.0), (b, 1.0)):
+            st.scale.z = 1 + 0.03 * k; st.keyframe_insert("scale", index=2, frame=f)
+            w.location.z = w0 - 2.2 * 0.03 * k; w.keyframe_insert("location", index=2, frame=f)
+        for f in range(a, b + 1, 6):
+            w.rotation_euler.x = math.radians(2.5) * math.sin(f * 0.35) * math.exp(-(f - a) / 40); w.keyframe_insert("rotation_euler", index=0, frame=f)
+        st.scale.z = 1; w.location.z = w0
+    # keratin: the fibres slowly twist while we dive in
+    k_ = seg("keratin")
+    if k_:
+        P["fib"].rotation_euler.x = 0; P["fib"].keyframe_insert("rotation_euler", index=0, frame=k_[0])
+        P["fib"].rotation_euler.x = math.radians(25); P["fib"].keyframe_insert("rotation_euler", index=0, frame=k_[1])
+    # 100 hairs lift the kettlebell
+    hu = seg("hundred")
+    if hu:
+        b_ = P["bell"]; z0 = b_.location.z; bun = P["bun"]
+        for f, dz in ((hu[0], 0.0), (hu[0] + 15, 0.0), (hu[1] - 10, 0.25), (hu[1], 0.25)):
+            b_.location.z = z0 + dz; b_.keyframe_insert("location", index=2, frame=f)
+        clamp = D.objects.get("SS_HR_BClamp"); cz = clamp.location.z
+        for f, dz in ((hu[0] + 15, 0.0), (hu[1] - 10, 0.25), (hu[1], 0.25)):
+            clamp.location.z = cz + dz; clamp.keyframe_insert("location", index=2, frame=f)
+            bun.location.z = HOOK["O"].z + dz; bun.keyframe_insert("location", index=2, frame=f)
+        b_.location.z = z0; clamp.location.z = cz
+    # whole head: counter pops in, then the 12 t load leaves the floor
+    w1 = seg("wholehead"); w2 = seg("wholehead2"); cnt = P["cnt"]; rig = P["rig"]
+    if w1:
+        for f, s_ in ((w1[0], 0.0), (w1[0] + 8, 1.15), (w1[0] + 12, 1.0)):
+            cnt.scale = (s_, s_, s_); cnt.keyframe_insert("scale", frame=f)
+    if w2:
+        z0 = rig.location.z
+        for f, dz in ((w2[0], 0.0), (w2[0] + 12, 0.0), (w2[1] - 6, 1.3), (w2[1], 1.3)):
+            rig.location.z = z0 + dz; rig.keyframe_insert("location", index=2, frame=f)
+        rig.location.z = z0
+    # root: hair is yanked, skin tents up, the root slides out and rips free
+    q1 = seg("root"); q2 = seg("root2"); bulb, tent = P["bulb"], P["tent"]
+    if q1:
+        bz = bulb.location.z
+        for f, dz in ((q1[0], 0.0), (q1[1], 0.12)):
+            bulb.location.z = bz + dz; bulb.keyframe_insert("location", index=2, frame=f)
+        for f, sz in ((q1[0], 1.0), (q1[1], 2.2)):
+            tent.scale.z = sz; tent.keyframe_insert("scale", index=2, frame=f)
+        if q2:
+            for f, dz in ((q2[0] + 4, 0.2), (q2[0] + 16, 1.6), (q2[1], 2.4)):
+                bulb.location.z = bz + dz; bulb.keyframe_insert("location", index=2, frame=f)
+            for f, sz in ((q2[0] + 10, 2.6), (q2[0] + 16, 0.6), (q2[1], 0.8)):
+                tent.scale.z = sz; tent.keyframe_insert("scale", index=2, frame=f)
+            try:
+                drop = principled_mat("SS_HR_Blood", (0.35, 0.0, 0.01), rough=0.2)
+                particle_fx("SS_FX_RootDrops", tuple(tent.location + Vector((0, 0, 0.05))), 0.05, q2[0] + 14, q2[0] + 20, 25, 0.6, 0.4, -4.0, 40, drop, 0.03, 0.5)
+            except Exception as e: print("drops", e)
+        bulb.location.z = bz; tent.scale.z = 1.0
+
+def hair_camera(i, fx, f0, f1, alt=False):
+    T = HOOK["T"]; x_ = next((x for x in fx if x in HAIR_FX), "hairlift")
+    tab = {"hairlift": ("face", 38, (1.3, -1.25, -0.05), (1.0, -0.95, -0.08)), "hairrise": ("stage", 26, (2.4, -3.6, 0.2), (2.0, -3.0, 0.15)),
+           "onehair": ("strand", 40, (0.6, -2.4, 0.2), (0.4, -1.9, 0.0)), "onehair2": ("weight", 50, (0.35, -1.0, 0.0), (0.28, -0.8, 0.05)),
+           "keratin": ("cut", 30, (2.4, -1.6, 0.6), (0.9, -0.5, 0.15)), "hundred": ("bundle", 35, (1.1, -2.6, 0.3), (0.8, -2.1, 0.2)),
+           "wholehead": ("cable", 30, (3.5, -9.0, 0.5), (2.8, -8.0, 0.3)), "wholehead2": ("load", 22, (7.0, -15.0, -2.4), (5.0, -12.5, -2.0)),
+           "root": ("exit", 32, (0.9, -3.4, 0.6), (0.6, -2.8, 0.45)), "root2": ("exit", 32, (0.6, -3.0, 0.8), (0.5, -2.6, 0.9)),
+           "hairshare": ("tie", 45, (-0.7, -0.9, 0.15), (-0.55, -0.7, 0.1)), "hairend": ("stage", 28, (2.8, -4.4, 0.4), (3.6, -5.8, 0.9))}
+    tn, lens, a, b = tab.get(x_, tab["hairlift"])
+    if alt: a, b = tuple(v * 1.25 for v in b), tuple(v * 1.4 for v in b)
+    cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
+    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ not in ("wholehead", "wholehead2", "hairrise", "hairend") else 5.6
+    for f, v in ((f0, a), (f1, b)):
+        cam.location = v; cam.keyframe_insert("location", frame=f)
+    return cam
+
+# ---------------- TOUCH HOOK: actor standing at an old wooden fence, slides his hand, gets stabbed, pulls back ----------------
+def block_hook_touch(hook, actor_root, actor_h, sf, frames):
+    from mathutils import Vector, Matrix
+    C = coll("SS_HOOK")
+    O = Vector(HOOK_AT); H = actor_h or 1.78
+    def fr(name):
+        for f0, f1, fx in sf:
+            if name in fx: return f0, f1
+        return None
+    t_ = fr("touch") or (1, 60); f_ouch = (fr("ouch") or (t_[1] + 1, t_[1] + 40))[0]
+    # ground + old fence
+    grass = _hook_mat("SS_H_Grass", (0.1, 0.2, 0.05), 0.9, 0.3)
+    _box("SS_H_Ground", C, O + Vector((0, 0, -0.05)), (30, 30, 0.1), grass)
+    wood = D.materials.get("SS_OldWood")
+    if wood is None:
+        wood = principled_mat("SS_OldWood", (0.36, 0.29, 0.21), rough=0.85)
+        nt = wood.node_tree; b = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"); lk = nt.links.new
+        tc = nt.nodes.new("ShaderNodeTexCoord"); mp = nt.nodes.new("ShaderNodeMapping"); mp.inputs["Scale"].default_value = (0.25, 3.0, 3.0)
+        lk(tc.outputs["Object"], mp.inputs["Vector"])
+        wv = nt.nodes.new("ShaderNodeTexWave"); wv.inputs["Scale"].default_value = 1.6; wv.inputs["Distortion"].default_value = 4.0
+        wv.inputs["Detail"].default_value = 3.0; lk(mp.outputs[0], wv.inputs["Vector"])
+        rp = nt.nodes.new("ShaderNodeValToRGB"); lk(wv.outputs["Fac"], rp.inputs[0])
+        rp.color_ramp.elements[0].color = (0.25, 0.19, 0.13, 1); rp.color_ramp.elements[1].color = (0.42, 0.34, 0.25, 1)
+        lk(rp.outputs[0], b.inputs["Base Color"])
+        bp = nt.nodes.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.6; lk(wv.outputs["Fac"], bp.inputs["Height"]); lk(bp.outputs[0], b.inputs["Normal"])
+    rail_y, rail_top = O.y - 0.36, O.z + 1.02
+    _box("SS_H_RailTop", C, O + Vector((0, rail_y - O.y, 0.96)), (3.0, 0.09, 0.12), wood, bevel=0.01)
+    _box("SS_H_RailLow", C, O + Vector((0, rail_y - O.y, 0.48)), (3.0, 0.08, 0.1), wood, bevel=0.01)
+    for px in (-1.35, -0.55, 1.35):                     # posts kept away from where the hand slides (x ~ 0.1..0.45)
+        _box("SS_H_Post%d" % int(px * 10), C, O + Vector((px, rail_y - O.y - 0.01, 0.55)), (0.11, 0.11, 1.1), wood, bevel=0.01)
+    kl = D.lights.new("SS_H_Key", "AREA"); kl.energy = 140; kl.color = (1.0, 0.9, 0.8); kl.size = 1.2
+    ko = D.objects.new("SS_H_Key", kl); C.objects.link(ko); ko.location = O + Vector((1.0, -1.6, 2.0))
+    tk = ko.constraints.new("TRACK_TO"); tk.track_axis = "TRACK_NEGATIVE_Z"; tk.up_axis = "UP_Y"
+    ka = D.objects.new("SS_H_Key_aim", None); C.objects.link(ka); ka.location = O + Vector((0.1, -0.2, 1.3)); tk.target = ka
+    T = {}
+    def tgt(name, loc):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.location = loc; T[name] = e; return e
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="touch_pain")
+    if not actor_root:
+        tgt("hand", O + Vector((0.2, rail_y - O.y, 1.05))); tgt("face", O + Vector((0, 0, 1.6))); tgt("grab", O + Vector((0.2, rail_y - O.y, 1.04)))
+        return
+    kids = [actor_root] + list(actor_root.children_recursive)
+    for o in kids:
+        for c in list(o.users_collection): c.objects.unlink(o)
+        C.objects.link(o)
+    arm = next((o for o in kids if o.type == "ARMATURE"), None)
+    meshes = [o for o in kids if o.type == "MESH"]
+    bpy.context.view_layer.update()
+    def bbox():
+        pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+        return Vector([min(p[i] for p in pts) for i in range(3)]), Vector([max(p[i] for p in pts) for i in range(3)])
+    mn, mx = bbox(); k = H / max(mx.z - mn.z, 1e-6)
+    actor_root.scale = tuple(v * k for v in actor_root.scale); bpy.context.view_layer.update()
+    bm = _bone_map(arm) if arm else {}
+    if arm and "upperarml" in bm and "upperarmr" in bm and "head" in bm:
+        left = _wpos(arm, bm["upperarml"]) - _wpos(arm, bm["upperarmr"]); up = Vector((0, 0, 1))
+        front = left.cross(up)
+        if front.y > 0: actor_root.rotation_euler.z += math.pi; bpy.context.view_layer.update()
+    mn, mx = bbox()
+    actor_root.location += Vector((O.x - (mn.x + mx.x) / 2, O.y - (mn.y + mx.y) / 2, O.z - mn.z)); bpy.context.view_layer.update()
+    if not (arm and all(x in bm for x in ("upperarml", "forearml", "upperarmr", "forearmr", "head"))):
+        tgt("hand", O + Vector((0.2, rail_y - O.y, 1.05))); tgt("face", O + Vector((0, 0, 1.6))); tgt("grab", O + Vector((0.2, rail_y - O.y, 1.04)))
+        _hook_face(meshes, f_ouch, frames, sleep=False); return
+    sl = "l" if _wpos(arm, bm["upperarml"]).x > _wpos(arm, bm["upperarmr"]).x else "r"
+    other = "r" if sl == "l" else "l"
+    def empty(name, loc):
+        e = D.objects.new(name, None); C.objects.link(e); e.location = loc; e.empty_display_size = 0.04; return e
+    def ik(bone, target, pole):
+        pb = arm.pose.bones[bone]; c = pb.constraints.new("IK"); c.target = target; c.pole_target = pole; c.chain_count = 2
+        c.pole_angle = math.radians(-90); return c
+    sh = _wpos(arm, bm["upperarm" + sl]); sh2 = _wpos(arm, bm["upperarm" + other])
+    out = Vector((1 if sh.x > O.x else -1, 0, 0))
+    hand = empty("SS_IK_Hand_" + sl, Vector((sh.x - 0.06, rail_y + 0.07, rail_top + 0.07)))
+    ik(bm["forearm" + sl], hand, empty("SS_IK_ElbowPole_" + sl, sh + out * 0.45 + Vector((0, 0.25, -0.45))))
+    f_a, f_b = t_[0], max(t_[0] + 10, f_ouch - 2)
+    hand.keyframe_insert("location", frame=1); hand.keyframe_insert("location", frame=f_a)
+    hand.location.x += 0.26; hand.keyframe_insert("location", frame=f_b)                          # slides along the rail
+    hand.location.x += 0.012; hand.keyframe_insert("location", frame=f_ouch)
+    hand.location = Vector((sh.x - 0.1, O.y - 0.2, sh.z - 0.18)); hand.keyframe_insert("location", frame=f_ouch + 6)   # yanks it back
+    hand.location += Vector((-0.02, 0.01, 0.015)); hand.keyframe_insert("location", frame=frames)
+    out2 = Vector((1 if sh2.x > O.x else -1, 0, 0))
+    h2 = empty("SS_IK_Hand_" + other, Vector((sh2.x + out2.x * 0.05, O.y + 0.02, O.z + 0.88)))
+    ik(bm["forearm" + other], h2, empty("SS_IK_ElbowPole_" + other, sh2 + out2 * 0.4 + Vector((0, 0.3, -0.3))))
+    tip_b = next((b for b in ("middle_03_" + sl, "index_03_" + sl) if b in arm.pose.bones), bm.get("hand" + sl))
+    if "hand" + sl in bm and tip_b:                       # tilt the hand so the fingers rest ON the rail, not through it
+        pb = arm.pose.bones[bm["hand" + sl]]; pb.rotation_mode = "XYZ"; base_r = pb.rotation_euler.copy()
+        sc_ = bpy.context.scene; sc_.frame_set(f_a + 2); best = None
+        for ax_ in (0, 2):
+            for k in range(-6, 7):
+                r = base_r.copy(); r[ax_] += k * 0.15; pb.rotation_euler = r; bpy.context.view_layer.update()
+                tz = (arm.matrix_world @ arm.pose.bones[tip_b].tail).z
+                err = abs(tz - (rail_top + 0.025)) + (0.5 if tz < rail_top + 0.01 else 0)
+                if best is None or err < best[0]: best = (err, r.copy())
+        pb.rotation_euler = best[1]; pb.keyframe_insert("rotation_euler", frame=1); pb.keyframe_insert("rotation_euler", frame=f_ouch)
+        pb.rotation_euler = base_r; pb.keyframe_insert("rotation_euler", frame=f_ouch + 6)
+    bpy.context.scene.frame_set(1); bpy.context.view_layer.update()
+    gs = D.objects.new("SS_H_GrabSpot", None); C.objects.link(gs)
+    if tip_b:
+        pb = arm.pose.bones[tip_b]
+        gs.parent = arm; gs.parent_type = "BONE"; gs.parent_bone = tip_b
+        bpy.context.view_layer.update(); gs.matrix_world = Matrix.Translation(arm.matrix_world @ (pb.head * 0.4 + pb.tail * 0.6))
+    head = _wpos(arm, bm["head"])
+    tgt("hand", hand.location.copy()); T["hand"].constraints.new("COPY_LOCATION").target = hand
+    tgt("face", head + Vector((0, -0.02, 0.06)))
+    g_ = tgt("grab", gs.matrix_world.translation.copy()); g_.constraints.new("COPY_LOCATION").target = gs
+    sp_ = D.objects.new("SS_H_FingerSplinter", splinter_mesh()); C.objects.link(sp_)   # the sliver now sticking out of his fingertip
+    sp_.parent = gs; sp_.matrix_parent_inverse.identity(); sp_.location = (0, 0, 0); sp_.scale = (0.022, 0.022, 0.022)
+    sp_.rotation_euler = (0.6, 0.3, 0)
+    key_visibility(sp_, [(f_ouch, frames + 2)], True)
+    T["face"].location.z -= 0.14                          # frame face + the hand he pulled back
+    _hook_mocap(arm, bm, sf, lying=False)
+    _hook_face(meshes, f_ouch, frames, sleep=False)
+
+# ---------------- SKIN KIT: cut-away skin block (epidermis/dermis/fat, hairs, vessels) + splinter story FX ----------------
+SKIN = {}
+
+def splinter_mesh(name="SS_Splinter_mesh"):
+    """Wood sliver along Z, length 1, sharp tip at -Z, ragged broken end at +Z."""
+    import bmesh
+    me = D.meshes.get(name)
+    if me: return me
+    rnd = random.Random(7); bm = bmesh.new(); rings = []; n = 8
+    for i in range(15):
+        z = -0.5 + i / 14; t = min(1.0, (z + 0.5) / 0.3); w = t * t * (3 - 2 * t)
+        ring = []
+        for j in range(n):
+            a = 2 * math.pi * j / n
+            r = 0.022 * w * (1 + 0.12 * rnd.uniform(-1, 1)); zz = z + (0.03 * rnd.uniform(-1, 1) if i == 14 else 0)
+            ring.append(bm.verts.new((r * math.cos(a) * 1.0, r * math.sin(a) * 0.5, zz)))
+        rings.append(ring)
+    for i in range(14):
+        for j in range(n):
+            k = (j + 1) % n; bm.faces.new((rings[i][j], rings[i][k], rings[i + 1][k], rings[i + 1][j]))
+    bm.faces.new(list(reversed(rings[-1])))
+    me = D.meshes.new(name); bm.normal_update(); bm.to_mesh(me); bm.free()
+    for p in me.polygons: p.use_smooth = True
+    m = D.materials.get("SS_SplinterWood")
+    if m is None:
+        m = principled_mat("SS_SplinterWood", (0.6, 0.42, 0.22), rough=0.7)
+        nt = m.node_tree; b = next(x for x in nt.nodes if x.type == "BSDF_PRINCIPLED"); lk = nt.links.new
+        tc = nt.nodes.new("ShaderNodeTexCoord"); mp = nt.nodes.new("ShaderNodeMapping"); mp.inputs["Scale"].default_value = (40, 40, 1.5)
+        lk(tc.outputs["Object"], mp.inputs["Vector"]); wv = nt.nodes.new("ShaderNodeTexWave"); wv.wave_type = "BANDS"
+        wv.inputs["Distortion"].default_value = 3.0; lk(mp.outputs[0], wv.inputs["Vector"])
+        rp = nt.nodes.new("ShaderNodeValToRGB"); lk(wv.outputs["Fac"], rp.inputs[0])
+        rp.color_ramp.elements[0].color = (0.18, 0.11, 0.05, 1); rp.color_ramp.elements[1].color = (0.45, 0.31, 0.16, 1)
+        lk(rp.outputs[0], b.inputs["Base Color"])
+    me.materials.append(m)
+    return me
+
+def _skin_mats(S):
+    """SS_SkinTop (surface with skin creases) + SS_SkinCut (layered cross-section driven by the 'depth' attribute)."""
+    def base(name):
+        m = D.materials.get(name)
+        if m: D.materials.remove(m)
+        m = D.materials.new(name)
+        try: m.use_nodes = True
+        except Exception: pass
+        nt = m.node_tree; nt.nodes.clear(); o = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        nt.links.new(b.outputs[0], o.inputs["Surface"]); return m, nt, b, nt.links.new
+    sx = SKIN["sx"]
+    def redness(nt, lk):                                  # 0..1 around the splinter, times the animated 'Redness' value
+        tc = nt.nodes.new("ShaderNodeTexCoord"); dv = nt.nodes.new("ShaderNodeVectorMath"); dv.operation = "DISTANCE"
+        dv.inputs[1].default_value = (sx, 0.0, 0.0); lk(tc.outputs["Object"], dv.inputs[0])
+        mr = nt.nodes.new("ShaderNodeMapRange"); mr.inputs["From Min"].default_value = 0.2 * S; mr.inputs["From Max"].default_value = 2.2 * S
+        mr.inputs["To Min"].default_value = 1.0; mr.inputs["To Max"].default_value = 0.0; lk(dv.outputs["Value"], mr.inputs["Value"])
+        vv = nt.nodes.new("ShaderNodeValue"); vv.name = "Redness"; vv.outputs[0].default_value = 0.0
+        mu = nt.nodes.new("ShaderNodeMath"); mu.operation = "MULTIPLY"; lk(mr.outputs[0], mu.inputs[0]); lk(vv.outputs[0], mu.inputs[1])
+        return mu.outputs[0], tc
+    # surface
+    m, nt, b, lk = base("SS_SkinTop")
+    rf, tc = redness(nt, lk)
+    mp = nt.nodes.new("ShaderNodeMapping"); mp.inputs["Scale"].default_value = (1.0, 1.7, 1.0); mp.inputs["Rotation"].default_value = (0, 0, 0.6)
+    lk(tc.outputs["Object"], mp.inputs["Vector"])
+    vo = nt.nodes.new("ShaderNodeTexVoronoi"); vo.feature = "DISTANCE_TO_EDGE"; vo.inputs["Scale"].default_value = 5.0 / S; lk(mp.outputs[0], vo.inputs["Vector"])
+    cr = nt.nodes.new("ShaderNodeMath"); cr.operation = "LESS_THAN"; cr.inputs[1].default_value = 0.035; lk(vo.outputs["Distance"], cr.inputs[0])
+    c1 = nt.nodes.new("ShaderNodeMix"); c1.data_type = "RGBA"; lk(cr.outputs[0], c1.inputs["Factor"])
+    c1.inputs[6].default_value = (0.95, 0.46, 0.3, 1); c1.inputs[7].default_value = (0.7, 0.26, 0.16, 1)
+    c2 = nt.nodes.new("ShaderNodeMix"); c2.data_type = "RGBA"; lk(rf, c2.inputs["Factor"]); lk(c1.outputs[2], c2.inputs[6])
+    c2.inputs[7].default_value = (0.92, 0.16, 0.12, 1); lk(c2.outputs[2], b.inputs["Base Color"])
+    b.inputs["Roughness"].default_value = 0.68; _sock(b, ["Specular IOR Level", "Specular"], 0.25)
+    _sock(b, ["Subsurface Weight", "Subsurface"], 0.25); _sock(b, ["Subsurface Radius"], (1.0, 0.35, 0.2))
+    bp = nt.nodes.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.35; bp.invert = True; lk(cr.outputs[0], bp.inputs["Height"]); lk(bp.outputs[0], b.inputs["Normal"])
+    top = m
+    # cross-section
+    m, nt, b, lk = base("SS_SkinCut")
+    rf, tc = redness(nt, lk)
+    at = nt.nodes.new("ShaderNodeAttribute"); at.attribute_name = "depth"
+    sc = nt.nodes.new("ShaderNodeMath"); sc.operation = "MULTIPLY"; sc.inputs[1].default_value = 0.5 / S; lk(at.outputs["Fac"], sc.inputs[0])
+    rp = nt.nodes.new("ShaderNodeValToRGB"); lk(sc.outputs[0], rp.inputs[0]); E = rp.color_ramp.elements
+    stops = [(0.0, (0.98, 0.66, 0.5)), (0.022, (0.95, 0.52, 0.4)), (0.07, (0.9, 0.38, 0.3)), (0.088, (0.5, 0.05, 0.05)),
+             (0.105, (0.88, 0.17, 0.12)), (0.55, (0.75, 0.1, 0.08)), (0.575, (1.0, 0.68, 0.12)), (1.0, (0.98, 0.58, 0.08))]
+    E[0].position, E[0].color = stops[0][0], (*stops[0][1], 1); E[1].position, E[1].color = stops[-1][0], (*stops[-1][1], 1)
+    for pos, col in stops[1:-1]:
+        e = E.new(pos); e.color = (*col, 1)
+    vo = nt.nodes.new("ShaderNodeTexVoronoi"); vo.feature = "DISTANCE_TO_EDGE"; vo.inputs["Scale"].default_value = 4.5 / S; lk(tc.outputs["Object"], vo.inputs["Vector"])
+    ed = nt.nodes.new("ShaderNodeMath"); ed.operation = "LESS_THAN"; ed.inputs[1].default_value = 0.05; lk(vo.outputs["Distance"], ed.inputs[0])
+    fm = nt.nodes.new("ShaderNodeMath"); fm.operation = "GREATER_THAN"; fm.inputs[1].default_value = 0.575; lk(sc.outputs[0], fm.inputs[0])
+    fe = nt.nodes.new("ShaderNodeMath"); fe.operation = "MULTIPLY"; lk(ed.outputs[0], fe.inputs[0]); lk(fm.outputs[0], fe.inputs[1])
+    f1 = nt.nodes.new("ShaderNodeMix"); f1.data_type = "RGBA"; lk(fe.outputs[0], f1.inputs["Factor"]); lk(rp.outputs[0], f1.inputs[6])
+    f1.inputs[7].default_value = (0.7, 0.3, 0.02, 1)
+    wv = nt.nodes.new("ShaderNodeTexWave"); wv.inputs["Scale"].default_value = 2.5 / S; wv.inputs["Distortion"].default_value = 10; lk(tc.outputs["Object"], wv.inputs["Vector"])
+    dm = nt.nodes.new("ShaderNodeMath"); dm.operation = "LESS_THAN"; dm.inputs[1].default_value = 0.56; lk(sc.outputs[0], dm.inputs[0])
+    dm2 = nt.nodes.new("ShaderNodeMath"); dm2.operation = "MULTIPLY"; lk(dm.outputs[0], dm2.inputs[0]); lk(wv.outputs["Fac"], dm2.inputs[1])
+    dm3 = nt.nodes.new("ShaderNodeMath"); dm3.operation = "MULTIPLY"; dm3.inputs[1].default_value = 0.25; lk(dm2.outputs[0], dm3.inputs[0])
+    f2 = nt.nodes.new("ShaderNodeMix"); f2.data_type = "RGBA"; f2.blend_type = "MULTIPLY"; lk(dm3.outputs[0], f2.inputs["Factor"]); lk(f1.outputs[2], f2.inputs[6])
+    f2.inputs[7].default_value = (0.6, 0.3, 0.3, 1)
+    f3 = nt.nodes.new("ShaderNodeMix"); f3.data_type = "RGBA"; lk(rf, f3.inputs["Factor"]); lk(f2.outputs[2], f3.inputs[6]); f3.inputs[7].default_value = (0.9, 0.05, 0.05, 1)
+    lk(f3.outputs[2], b.inputs["Base Color"])
+    b.inputs["Roughness"].default_value = 0.38; _sock(b, ["Subsurface Weight", "Subsurface"], 0.15); _sock(b, ["Coat Weight", "Clearcoat"], 0.35)
+    v1 = nt.nodes.new("ShaderNodeTexVoronoi"); v1.feature = "SMOOTH_F1"; v1.inputs["Scale"].default_value = 4.5 / S; lk(tc.outputs["Object"], v1.inputs["Vector"])
+    gh = nt.nodes.new("ShaderNodeMath"); gh.operation = "SUBTRACT"; gh.inputs[0].default_value = 1.0; lk(v1.outputs["Distance"], gh.inputs[1])
+    gm = nt.nodes.new("ShaderNodeMath"); gm.operation = "MULTIPLY"; lk(gh.outputs[0], gm.inputs[0]); lk(fm.outputs[0], gm.inputs[1])
+    bp = nt.nodes.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.9; bp.inputs["Distance"].default_value = 0.2
+    lk(gm.outputs[0], bp.inputs["Height"]); lk(bp.outputs[0], b.inputs["Normal"])
+    return top, m
+
+def block_skin(root, hero, frames):
+    """Splinter centre at the origin; skin block with its cut face on the y=0 plane (the splinter sits half in front of it)."""
+    import bmesh
+    from mathutils import Vector
+    S = 1.0; C = coll("SS_SKIN_ENV")
+    for o in list(C.objects): D.objects.remove(o, do_unlink=True)
+    tilt = math.radians(20); zt = 0.4 * S
+    ax = Vector((math.sin(tilt), 0, math.cos(tilt)))
+    sx = ax.x * (zt / ax.z)
+    SKIN.clear(); SKIN.update(ready=True, S=S, zt=zt, ax=ax, sx=sx, root=root, frames=frames, hairs=[], pus=[], cells=[], bugs=[], shift=0.0)
+    if root:
+        root.location = (0, 0, 0); root.rotation_euler = (0, tilt, 0)
+        for o in root.children: o.location = (0, 0, 0); o.rotation_euler = (0, 0, 0)
+    hero.animation_data_clear(); hero.location = (0.05, 0, 0.05)
+    top_m, cut_m = _skin_mats(S)
+    X0, X1, Y1, DEP = -4.5 * S, 4.5 * S, 9.0 * S, 2.0 * S
+    rows = [0, 0.03, 0.08, 0.14, 0.17, 0.2, 0.3, 0.45, 0.65, 0.85, 1.05, 1.12, 1.18, 1.35, 1.6, 2.0, 2.8, 4.0, 6.0]
+    nx, ny = 120, 60
+    xs = [X0 + (X1 - X0) * i / nx for i in range(nx + 1)]; ys = [Y1 * (j / ny) ** 1.6 for j in range(ny + 1)]
+    bm = bmesh.new(); dl = bm.verts.layers.float.new("depth")
+    G = [[None] * (nx + 1) for _ in range(ny + 1)]
+    for j, y in enumerate(ys):
+        for i, x in enumerate(xs):
+            v = bm.verts.new((x, y, zt)); v[dl] = 0.0; G[j][i] = v
+    for j in range(ny):
+        for i in range(nx):
+            f = bm.faces.new((G[j][i], G[j][i + 1], G[j + 1][i + 1], G[j + 1][i])); f.material_index = 0; f.smooth = True
+    F = [G[0]]                                            # front face rows (row 0 shared with the top)
+    for d in rows[1:]:
+        r = []
+        for x in xs:
+            v = bm.verts.new((x, 0.0, zt - d * S)); v[dl] = d * S; r.append(v)
+        F.append(r)
+    for k in range(len(F) - 1):
+        for i in range(nx):
+            f = bm.faces.new((F[k + 1][i], F[k + 1][i + 1], F[k][i + 1], F[k][i])); f.material_index = 1; f.smooth = True
+    for side, ii in ((1, nx), (-1, 0)):                   # the two side walls (seen in wide shots)
+        prev = [G[j][ii] for j in range(ny + 1)]
+        for d in rows[1:]:
+            cur = []
+            for j, y in enumerate(ys):
+                v = bm.verts.new((xs[ii], y, zt - d * S)); v[dl] = d * S; cur.append(v)
+            for j in range(ny):
+                q = (prev[j], prev[j + 1], cur[j + 1], cur[j]) if side > 0 else (cur[j], cur[j + 1], prev[j + 1], prev[j])
+                f = bm.faces.new(q); f.material_index = 1
+            prev = cur
+    bm.normal_update()
+    me = D.meshes.new("SS_SKIN"); bm.to_mesh(me); bm.free()
+    me.materials.append(top_m); me.materials.append(cut_m)
+    sk = D.objects.new("SS_SKIN", me); C.objects.link(sk)
+    for p in me.polygons:                                # make every face look outward (toward camera side)
+        pass
+    sk.shape_key_add(name="Basis", from_mix=False); sw = sk.shape_key_add(name="Swell", from_mix=False)
+    A, sg = 0.75 * S, 1.05 * S
+    dep = me.attributes["depth"].data
+    for kb_p, v, dd in zip(sw.data, me.vertices, dep):
+        g = A * math.exp(-((v.co.x - sx) ** 2 + v.co.y ** 2) / sg ** 2) * math.exp(-dd.value / (0.8 * S))
+        kb_p.co = (v.co.x, v.co.y, v.co.z + g)
+    SKIN.update(skin=sk, A=A, sg=sg)
+    # hairs
+    hm = D.materials.get("SS_Hair") or principled_mat("SS_Hair", (0.025, 0.018, 0.014), rough=0.35)
+    def hair_mesh(name, up, down):
+        hb = bmesh.new()
+        bmesh.ops.create_cone(hb, cap_ends=True, segments=8, radius1=0.014 * S, radius2=0.002 * S, depth=up)
+        bmesh.ops.translate(hb, verts=hb.verts, vec=(0, 0, up / 2))
+        if down:
+            r2 = bmesh.ops.create_cone(hb, cap_ends=True, segments=8, radius1=0.022 * S, radius2=0.014 * S, depth=down)
+            bmesh.ops.translate(hb, verts=r2["verts"], vec=(0, 0, -down / 2))
+            r3 = bmesh.ops.create_uvsphere(hb, u_segments=10, v_segments=8, radius=0.045 * S)
+            bmesh.ops.translate(hb, verts=r3["verts"], vec=(0, 0, -down))
+        hme = D.meshes.new(name); hb.to_mesh(hme); hb.free(); hme.materials.append(hm)
+        for p in hme.polygons: p.use_smooth = True
+        return hme
+    hmt = hair_mesh("SS_HairTop", 0.42 * S, 0); hmf = hair_mesh("SS_HairFront", 0.42 * S, 0.5 * S)
+    rnd = random.Random(11)
+    def add_hair(me_, x, y, nm):
+        o = D.objects.new(nm, me_); C.objects.link(o); o.location = (x, y, zt - 0.01 * S)
+        o.rotation_euler = (rnd.uniform(-0.35, 0.05), rnd.uniform(-0.3, 0.3), rnd.uniform(0, 6.3))
+        g = A * math.exp(-((x - sx) ** 2 + y ** 2) / sg ** 2)
+        SKIN["hairs"].append((o, g))
+    for k in range(110):
+        x = rnd.uniform(X0 + 0.3, X1 - 0.3); y = rnd.uniform(0.25, 7.0) ** 1.0
+        if abs(x - sx) < 0.3 and y < 0.6: continue
+        add_hair(hmt, x, y, "SS_HairT_%03d" % k)
+    for k, x in enumerate((-2.6, -1.3, -0.55, 1.0, 1.9, 3.1)):
+        add_hair(hmf, x, 0.0, "SS_HairF_%02d" % k)
+    # vessels on the cut face
+    vr = principled_mat("SS_Artery", (0.6, 0.03, 0.04), rough=0.3); vb = principled_mat("SS_Vein", (0.12, 0.17, 0.6), rough=0.3)
+    for nm, d, m_, amp, ph in (("SS_Artery", 1.06, vr, 0.05, 0.0), ("SS_Vein", 1.11, vb, 0.06, 1.7)):
+        cu = D.curves.new(nm, "CURVE"); cu.dimensions = "3D"; cu.bevel_depth = 0.032 * S; cu.bevel_resolution = 3
+        sp = cu.splines.new("NURBS"); pts = [(X0 + (X1 - X0) * t / 24, -0.012 * S, zt - d * S + amp * math.sin(t * 1.3 + ph)) for t in range(25)]
+        sp.points.add(len(pts) - 1)
+        for p_, c_ in zip(sp.points, pts): p_.co = (*c_, 1)
+        sp.use_endpoint_u = True; sp.order_u = 4; cu.materials.append(m_)
+        o = D.objects.new(nm, cu); C.objects.link(o)
+    for k, x in enumerate((-2.2, -0.9, 0.6, 2.4)):        # capillary loops rising into the dermis
+        cu = D.curves.new("SS_Cap%d" % k, "CURVE"); cu.dimensions = "3D"; cu.bevel_depth = 0.012 * S
+        sp = cu.splines.new("BEZIER"); sp.bezier_points.add(2)
+        for bp_, c_ in zip(sp.bezier_points, ((x - 0.15, -0.01, zt - 1.06 * S), (x, -0.01, zt - 0.3 * S), (x + 0.15, -0.01, zt - 1.1 * S))):
+            bp_.co = c_; bp_.handle_left_type = bp_.handle_right_type = "AUTO"
+        cu.materials.append(vr if k % 2 == 0 else vb); o = D.objects.new(cu.name, cu); C.objects.link(o)
+    # camera targets
+    def tgt(name, loc):
+        e = D.objects.get("SS_FOCUS_SKIN_" + name) or D.objects.new("SS_FOCUS_SKIN_" + name, None)
+        if e.name not in coll("SS_CAMERAS").objects: coll("SS_CAMERAS").objects.link(e)
+        e.location = loc; return e
+    if not D.objects.get("SS_RIM"):                      # rim from high behind (the default one would sit right on the skin)
+        ld = D.lights.new("SS_RIM", "AREA"); ld.energy = 900.0; ld.color = (0.75, 0.85, 1.0); ld.size = 3.0
+        ro = D.objects.new("SS_RIM", ld); coll("SS_LIGHTS").objects.link(ro); ro.location = (-3.0, 7.0, 6.0)
+        tr = ro.constraints.new("TRACK_TO"); tr.target = hero; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+    SKIN["T"] = {"center": tgt("center", Vector((0.05, 0, -0.02))), "surface": tgt("surface", Vector((sx, 0.35, zt + 0.08))),
+                 "tip": tgt("tip", Vector((-0.1, 0, -0.3)))}
+    return S
+
+def _skin_axis_pos(s):                                    # splinter root location after sliding s along its own axis
+    return SKIN["ax"] * s
+
+def skin_move_splinter(f_a, f_b, s_to, interp="BEZIER"):
+    r = SKIN.get("root")
+    if not r: return
+    r.location = _skin_axis_pos(SKIN["shift"]); r.keyframe_insert("location", frame=f_a)
+    SKIN["shift"] = s_to; r.location = _skin_axis_pos(s_to); r.keyframe_insert("location", frame=f_b)
+
+def _swell_key(f, v):
+    sk = SKIN["skin"]; kb = sk.data.shape_keys.key_blocks["Swell"]; kb.value = v; kb.keyframe_insert("value", frame=f)
+    for m in (D.materials.get("SS_SkinTop"), D.materials.get("SS_SkinCut")):
+        n = m.node_tree.nodes.get("Redness") if m else None
+        if n: n.outputs[0].default_value = v; n.outputs[0].keyframe_insert("default_value", frame=f)
+    for o, g in SKIN["hairs"]:
+        if g > 0.01: o.location.z = SKIN["zt"] - 0.01 + g * v; o.keyframe_insert("location", index=2, frame=f)
+    SKIN["swell"] = v
+
+def _blob(name, r, mat, seed, lumpy=0.0):
+    me = _icosphere_mesh("SS_ico3", 3).copy(); me.name = name
+    if lumpy:
+        rnd = random.Random(seed); ph = [rnd.uniform(0, 6) for _ in range(3)]
+        for v in me.vertices:
+            n = v.co.normalized(); v.co = n * (1 + lumpy * math.sin(3 * n.x + ph[0]) * math.sin(3 * n.y + ph[1]) * math.cos(2 * n.z + ph[2]))
+    for p in me.polygons: p.use_smooth = True
+    me.materials.clear(); me.materials.append(mat)
+    o = D.objects.new(name, me); o.scale = (r, r, r); coll("SS_SKIN_ENV").objects.link(o); return o
+
+def _around_splinter(rnd, spread, lo=-0.5, hi=0.4):
+    from mathutils import Vector
+    s = rnd.uniform(lo, hi); ax = SKIN["ax"]; c = ax * (s + SKIN["shift"])
+    side = Vector((ax.z, 0, -ax.x)) * rnd.uniform(-spread, spread)
+    p = c + side; p.y = -rnd.uniform(0.03, 0.09) * SKIN["S"]
+    p.z = min(p.z, SKIN["zt"] - 0.06)
+    return p
+
+def sfx_splinter_in(f0, f1):
+    r = SKIN.get("root")
+    if not r: return
+    r.location = _skin_axis_pos(1.4); r.keyframe_insert("location", frame=max(1, f0))
+    r.location = _skin_axis_pos(1.4); r.keyframe_insert("location", frame=f0 + 4)
+    r.location = _skin_axis_pos(0.0); r.keyframe_insert("location", frame=f0 + 9); SKIN["shift"] = 0.0
+
+def sfx_tweezers(f0, f1):
+    """Tweezers come down, pinch the sticking-out end, it snaps off - the rest sinks below the surface."""
+    from mathutils import Vector
+    S = SKIN["S"]; C = coll("SS_SKIN_ENV"); met = principled_mat("SS_Steel", (0.8, 0.82, 0.85), rough=0.18)
+    _sock(next(n for n in met.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 1.0)
+    tip = SKIN["ax"] * (0.5 + SKIN["shift"])
+    piv = D.objects.new("SS_Tweezers", None); C.objects.link(piv)
+    L = 2.4 * S
+    for k, sg in enumerate((1, -1)):
+        import bmesh
+        bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.scale(bm, vec=(0.06 * S, 0.03 * S, L), verts=bm.verts); bmesh.ops.translate(bm, vec=(0, 0, -L / 2), verts=bm.verts)
+        for v in bm.verts:
+            t = -v.co.z / L; v.co.x *= (1.0 - 0.6 * t)
+        me = D.meshes.new("SS_TwzArm%d" % k); bm.to_mesh(me); bm.free(); me.materials.append(met)
+        a = D.objects.new("SS_TwzArm%d" % k, me); C.objects.link(a); a.parent = piv
+        bv = a.modifiers.new("Bevel", "BEVEL"); bv.width = 0.008 * S; bv.segments = 2
+        a.rotation_euler.y = sg * 0.05; a.keyframe_insert("rotation_euler", index=1, frame=f0 + int((f1 - f0) * 0.35))
+        a.rotation_euler.y = sg * 0.012; a.keyframe_insert("rotation_euler", index=1, frame=f0 + int((f1 - f0) * 0.42))
+    top = tip + Vector((0, -0.03, L - 0.02))
+    piv.location = top + Vector((0, 0, 2.0)); piv.keyframe_insert("location", frame=f0)
+    piv.location = top; piv.keyframe_insert("location", frame=f0 + int((f1 - f0) * 0.32))
+    piv.keyframe_insert("location", frame=f0 + int((f1 - f0) * 0.45))
+    piv.location = top + Vector((0.05, 0, 0.9)); piv.keyframe_insert("location", frame=f0 + int((f1 - f0) * 0.62))
+    piv.location = top + Vector((0.2, 0, 3.0)); piv.keyframe_insert("location", frame=f1)
+    chip = D.objects.new("SS_SplinterChip", D.meshes.get("SS_Splinter_mesh")); C.objects.link(chip)   # the bit that snaps off
+    chip.scale = (1, 1, 0.12); chip.parent = piv; chip.location = (0, 0.03, -L + 0.05); chip.rotation_euler = (0, SKIN["ax"].x, 0)
+    key_visibility(chip, [(f0 + int((f1 - f0) * 0.45), f1 + 2)], True)
+    t_snap = f0 + int((f1 - f0) * 0.45)
+    skin_move_splinter(t_snap, t_snap + 4, SKIN["shift"] - 0.14)
+
+def sfx_germs(f0, f1):
+    m = principled_mat("SS_Germ", (0.3, 0.85, 0.15), rough=0.4, emit=(0.3, 0.9, 0.15), emit_strength=0.6)
+    rnd = random.Random(f0)
+    for k in range(46):
+        p = _around_splinter(rnd, 0.16)
+        o = _blob("SS_FX_Germ_%02d" % k, 0.022, m, k); o.scale = (0.028, 0.012, 0.012)
+        o.location = p; o.rotation_euler = (0, rnd.uniform(0, 6.3), 0)
+        t = int(f0 + (f1 - f0) * 0.85 * k / 46)
+        o.scale = (0.0, 0.0, 0.0); o.keyframe_insert("scale", frame=max(1, t))
+        o.scale = (0.028, 0.012, 0.012); o.keyframe_insert("scale", frame=t + 6)
+        o.keyframe_insert("rotation_euler", frame=t); o.rotation_euler.y += rnd.uniform(-1.5, 1.5); o.keyframe_insert("rotation_euler", frame=SKIN["frames"])
+        SKIN["bugs"].append(o)
+
+def sfx_immune(f0, f1):
+    from mathutils import Vector
+    m = _mat_cell("SS_WBC", (0.95, 0.9, 0.85), rough=0.35, sss=0.4)
+    rnd = random.Random(f0 + 3); zt = SKIN["zt"]
+    for k in range(22):
+        tgt = _around_splinter(rnd, 0.38)
+        start = Vector((tgt.x + rnd.uniform(-1.6, 1.6), tgt.y, zt - rnd.uniform(1.0, 1.15)))
+        o = _blob("SS_FX_WBC_%02d" % k, rnd.uniform(0.035, 0.045), m, k, lumpy=0.12)
+        o.scale.y *= 0.6
+        arrive = int(f0 + (f1 - f0) * (0.3 + 0.65 * k / 22))
+        key_visibility(o, [(f0, SKIN["frames"] + 2)], True)
+        o.location = start; o.keyframe_insert("location", frame=f0)
+        o.location = tgt; o.keyframe_insert("location", frame=arrive)
+        SKIN["cells"].append(o)
+    for k, g in enumerate(SKIN["bugs"]):                   # the germs get eaten
+        t = int(f0 + (f1 - f0) * (0.45 + 0.5 * k / max(1, len(SKIN["bugs"]))))
+        g.keyframe_insert("scale", frame=t); g.scale = (0, 0, 0); g.keyframe_insert("scale", frame=t + 5)
+
+def sfx_swell(f0, f1):
+    _swell_key(f0, SKIN.get("swell", 0.0)); _swell_key(f1, 1.0)
+
+def sfx_pus(f0, f1):
+    m = principled_mat("SS_Pus", (0.95, 0.9, 0.2), rough=0.3, emit=(0.95, 0.95, 0.25), emit_strength=4.0)
+    rnd = random.Random(f0 + 7)
+    for k in range(170):
+        p = _around_splinter(rnd, rnd.uniform(0.08, 0.32), -0.55, 0.2)
+        o = _blob("SS_FX_Pus_%03d" % k, rnd.uniform(0.016, 0.034), m, k)
+        o.location = p; r0 = o.scale[0]
+        t = int(f0 + (f1 - f0) * 0.9 * k / 170)
+        o.scale = (0, 0, 0); o.keyframe_insert("scale", frame=max(1, t)); o.scale = (r0,) * 3; o.keyframe_insert("scale", frame=t + 5)
+        SKIN["pus"].append(o)
+
+def _arrow(name, mat):
+    import bmesh
+    bm = bmesh.new(); pts = [(-0.02, 0), (0.02, 0), (0.02, 0.22), (0.055, 0.22), (0, 0.32), (-0.055, 0.22), (-0.02, 0.22)]
+    vs = [bm.verts.new((x, 0, z)) for x, z in pts]; bm.faces.new(vs)
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free(); me.materials.append(mat)
+    o = D.objects.new(name, me); coll("SS_SKIN_ENV").objects.link(o); return o
+
+def sfx_push(f0, f1):
+    """New tissue + pressure push the splinter (and the pus) up toward the surface; glowing arrows show the push."""
+    from mathutils import Vector
+    am = principled_mat("SS_Arrow", (0.85, 0.93, 1.0), rough=0.3, emit=(0.75, 0.88, 1.0), emit_strength=4.0)
+    skin_move_splinter(f0, f1, SKIN["shift"] + 0.62)
+    for o in SKIN["pus"]:
+        o.keyframe_insert("location", frame=f0); o.location.z += 0.3; o.location.x += 0.1; o.keyframe_insert("location", frame=f1)
+    for o in SKIN["cells"]:
+        o.keyframe_insert("location", frame=f0); o.location.z += 0.18; o.keyframe_insert("location", frame=f1)
+    ax = SKIN["ax"]
+    for k, (side, s) in enumerate(((-1, -0.35), (1, -0.35), (-1, 0.0), (1, 0.0))):
+        o = _arrow("SS_FX_Arrow%d" % k, am); S = SKIN["S"]
+        base = ax * s + Vector((ax.z, 0, -ax.x)) * (0.42 * side); base.y = -0.1
+        o.rotation_euler = (0, -side * 0.5 + ax.x * 0.0, 0)
+        key_visibility(o, [(f0, f1 + 1)], True)
+        for j in range(0, max(2, (f1 - f0) // 15) + 1):
+            t = min(f1, f0 + j * 15)
+            o.location = base + Vector((0, 0, 0.0)); o.keyframe_insert("location", frame=t)
+            o.location = base + Vector((-side * 0.12, 0, 0.16)); o.keyframe_insert("location", frame=min(f1, t + 12))
+
+def sfx_popout(f0, f1):
+    from mathutils import Vector
+    r = SKIN.get("root")
+    if not r: return
+    skin_move_splinter(f0, f0 + int((f1 - f0) * 0.55), SKIN["shift"] + 0.75)
+    t = f0 + int((f1 - f0) * 0.55)
+    r.keyframe_insert("rotation_euler", frame=t)
+    r.location = _skin_axis_pos(SKIN["shift"]) + Vector((1.2, -0.3, 0.5)); r.rotation_euler.y += 1.4
+    r.keyframe_insert("location", frame=f1); r.keyframe_insert("rotation_euler", frame=f1)
+    for o in SKIN["pus"]:
+        if o.location.z > SKIN["zt"] - 0.35:
+            o.keyframe_insert("scale", frame=t); s0 = o.scale.copy(); o.scale = (0, 0, 0); o.keyframe_insert("scale", frame=t + 8)
+    _swell_key(f0, SKIN.get("swell", 1.0)); _swell_key(f1, 0.6)
+
+def sfx_heal(f0, f1):
+    _swell_key(f0, SKIN.get("swell", 0.6)); _swell_key(f1, 0.0)
+    for k, o in enumerate(SKIN["pus"] + SKIN["cells"]):
+        t = int(f0 + (f1 - f0) * 0.7 * (k % 40) / 40)
+        o.keyframe_insert("scale", frame=t); o.scale = (0, 0, 0); o.keyframe_insert("scale", frame=t + 10)
+
+SKIN_FX = {"splinter_in": sfx_splinter_in, "tweezers": sfx_tweezers, "germs": sfx_germs, "immune": sfx_immune,
+           "swell": sfx_swell, "pus": sfx_pus, "push": sfx_push, "popout": sfx_popout, "heal": sfx_heal}
+
+def skin_camera(i, fx, f0, f1, alt=False):
+    """Two looks, like the reference style: 'surface' (bump + cut edge, from above-front) and 'cutaway' (straight at the layers)."""
+    T = SKIN["T"]
+    surface = any(x in fx for x in ("tweezers", "swell", "popout", "heal", "splinter_in"))
+    if surface and alt: t, lens, a, b = T["surface"], 50, (-0.9, -2.0, 1.1), (-0.65, -1.6, 0.85)
+    elif surface: t, lens, a, b = T["surface"], 40, (1.0, -2.3, 1.55), (0.7, -1.8, 1.2)
+    elif alt and any(x in fx for x in ("germs", "immune", "pus", "push")): t, lens, a, b = T["tip"], 55, (0.7, -2.0, -0.05), (0.45, -1.6, 0.0)
+    elif any(x in fx for x in ("germs", "immune", "pus")): t, lens, a, b = T["center"], 45, (0.35, -2.9, 0.3), (0.15, -2.3, 0.22)
+    elif "push" in fx: t, lens, a, b = T["center"], 40, (-0.3, -3.2, 0.5), (-0.1, -2.7, 0.65)
+    elif i % 2: t, lens, a, b = T["tip"], 60, (0.6, -2.2, 0.0), (0.4, -1.8, 0.05)
+    else: t, lens, a, b = T["center"], 35, (-0.8, -4.2, 0.9), (-0.4, -3.6, 0.6)
+    cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, t, 1.0)
+    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8
+    for f, v in ((f0, a), (f1, b)):
+        cam.location = v; cam.keyframe_insert("location", frame=f)
+    return cam
+
+# ---------------- TRANSFUSION KIT: IV drip in the hook + donor cells, antibodies, clumping, bursting ----------------
+def _hook_iv(arm, bm, O, top, bedW, bedL):
+    """IV pole + blood bag + tube running into the forearm on the camera side. Returns (arm point, bag point)."""
+    from mathutils import Vector
+    C = coll("SS_HOOK"); sl = HOOK.get("sl", "l")
+    bpy.context.scene.frame_set(1); bpy.context.view_layer.update(); M = arm.matrix_world
+    fb = arm.pose.bones[bm["forearm" + sl]]
+    hb = arm.pose.bones[bm["hand" + sl]] if ("hand" + sl) in bm else fb
+    fwd = (fb.tail - fb.head).normalized(); fwdw = (M.to_3x3() @ fwd).normalized()
+    ivp = M @ (hb.head + fwd * 0.05)                                 # back of the hand, past the cuff: bare skin
+    dg = bpy.context.evaluated_depsgraph_get(); nrm = Vector((0, 0, 1))
+    body = next((o for o in arm.children if o.type == "MESH" and o.name.split(".")[0] in ("Human", "human")), None) or \
+        next((o for o in arm.children if o.type == "MESH" and "suit" not in o.name.lower() and "cloth" not in o.name.lower()), None)
+    if body:                                                         # cast against SKIN only (clothes would put the IV on the sleeve)
+        mi = body.matrix_world.inverted()
+        hit, loc_, nrm_, _i = body.ray_cast(mi @ (ivp + Vector((0, 0, 0.3))), (mi.to_3x3() @ Vector((0, 0, -1))).normalized(), depsgraph=dg)
+        if hit:
+            ivp = body.matrix_world @ loc_; nrm = (body.matrix_world.to_3x3().inverted().transposed() @ nrm_).normalized()
+            if nrm.z < 0.2: nrm = Vector((0, 0, 1))
+    else:
+        hit, loc_, nrm_, *_ = bpy.context.scene.ray_cast(dg, ivp + Vector((0, 0, 0.4)), Vector((0, 0, -1)))
+        if hit: ivp = loc_
+    ivp = ivp + nrm * 0.004
+    HOOK["ivn"] = nrm; HOOK["ivbone"] = hb.name
+    side = 1 if ivp.x > O.x else -1
+    px, py = O.x + side * (bedW / 2 + 0.28), O.y + bedL / 2 - 0.55
+    steel = principled_mat("SS_H_Steel", (0.75, 0.77, 0.8), rough=0.25)
+    _sock(next(n for n in steel.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 1.0)
+    _box("SS_H_IVPole", C, Vector((px, py, O.z + 0.95)), (0.025, 0.025, 1.9), steel, bevel=0.008)
+    _box("SS_H_IVHook", C, Vector((px - side * 0.07, py, O.z + 1.88)), (0.16, 0.015, 0.015), steel)
+    _box("SS_H_IVBase", C, Vector((px, py, O.z + 0.02)), (0.45, 0.45, 0.03), steel, bevel=0.01)
+    bagm = principled_mat("SS_H_BloodBag", (0.32, 0.0, 0.015), rough=0.15)
+    bb = next(n for n in bagm.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    _sock(bb, ["Coat Weight", "Clearcoat"], 1.0); _sock(bb, ["Subsurface Weight", "Subsurface"], 0.3)
+    bag_c = Vector((px - side * 0.12, py, O.z + 1.66))
+    _box("SS_H_Bag", C, bag_c, (0.16, 0.032, 0.25), bagm, bevel=0.014)
+    clear_pl = principled_mat("SS_H_BagPlastic", (0.9, 0.92, 0.95), rough=0.2, alpha=0.6)
+    _box("SS_H_BagTab", C, bag_c + Vector((0, 0, 0.14)), (0.06, 0.006, 0.04), clear_pl, bevel=0.004)
+    _cyl_obj("SS_H_BagPort", C, 0.006, 0.04, 12).location = bag_c + Vector((0, 0, -0.145))
+    D.objects["SS_H_BagPort"].data.materials.append(clear_pl)
+    lab = principled_mat("SS_H_BagLabel", (0.92, 0.92, 0.88), rough=0.6)
+    _box("SS_H_BagLabel", C, bag_c + Vector((0, -0.0175, 0.02)), (0.11, 0.003, 0.1), lab)
+    def label_text(nm, body, size, dz, col):                     # the story detail: this bag is TYPE A
+        cu_ = D.curves.new(nm, "FONT"); cu_.body = body; cu_.size = size; cu_.align_x = "CENTER"; cu_.align_y = "CENTER"
+        cu_.extrude = 0.0008; cu_.materials.append(principled_mat(nm + "_m", col, rough=0.5))
+        t_ = D.objects.new(nm, cu_); C.objects.link(t_); t_.rotation_euler = (math.radians(90), 0, 0)
+        t_.location = bag_c + Vector((0, -0.0195, 0.02 + dz)); return t_
+    label_text("SS_H_LabelA", "A+", 0.055, -0.008, (0.75, 0.02, 0.02))
+    label_text("SS_H_LabelTop", "BLOOD  TYPE", 0.011, 0.031, (0.08, 0.08, 0.1))
+    HOOK["label"] = bag_c + Vector((0, -0.02, 0.015))
+    glass = principled_mat("SS_H_Chamber", (0.9, 0.95, 1.0), rough=0.05, alpha=0.35)   # drip chamber + falling drops
+    ch = _cyl_obj("SS_H_DripChamber", C, 0.012, 0.07, 20); ch.location = bag_c + Vector((0, 0, -0.2)); ch.data.materials.append(glass)
+    for k_ in range(2):
+        dm = D.meshes.get("SS_H_drop") or _icosphere_mesh("SS_H_drop", 2)
+        dr = D.objects.new("SS_H_Drop%d" % k_, dm); C.objects.link(dr); dr.scale = (0.0035, 0.0035, 0.0045)
+        if not dm.materials: dm.materials.append(bagm)
+        top_ = bag_c + Vector((0, 0, -0.17)); bot_ = bag_c + Vector((0, 0, -0.225))
+        for f_, p_ in ((1 + k_ * 12, top_), (9 + k_ * 12, top_), (14 + k_ * 12, bot_), (24 + k_ * 12, bot_)):
+            dr.location = p_; dr.keyframe_insert("location", frame=f_)
+        for fc in fcurves(dr): fc.modifiers.new("CYCLES")
+    tube_m = principled_mat("SS_H_Tube", (0.45, 0.01, 0.02), rough=0.1)
+    _sock(next(n for n in tube_m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Coat Weight", "Clearcoat"], 1.0)
+    a = bag_c + Vector((0, 0, -0.235)); b = ivp
+    mid1 = a.lerp(b, 0.35) + Vector((side * 0.05, -0.05, -0.25)); mid2 = a.lerp(b, 0.75) + Vector((side * 0.06, -0.08, -0.12))
+    HOOK["tube_mid"] = mid2.copy(); HOOK["tube_mid1"] = mid1.copy()     # points the tube really passes through
+    cu = D.curves.new("SS_H_IVTube", "CURVE"); cu.dimensions = "3D"; cu.bevel_depth = 0.0045; cu.bevel_resolution = 3
+    sp = cu.splines.new("BEZIER"); sp.bezier_points.add(3)
+    for p, c in zip(sp.bezier_points, (a, mid1, mid2, b)): p.co = c; p.handle_left_type = p.handle_right_type = "AUTO"
+    cu.materials.append(tube_m); to = D.objects.new("SS_H_IVTube", cu); C.objects.link(to)
+    tape = principled_mat("SS_H_Tape", (0.95, 0.96, 0.98), rough=0.35, alpha=0.45)   # clear IV dressing, not a white brick
+    tp = _box("SS_H_IVTape", C, Vector((0, 0, 0)), (0.05, 0.035, 0.006), tape, bevel=0.003)
+    if tp is not None:                                               # tape hugs the skin and rides along with the hand bone
+        from mathutils import Matrix
+        zx = nrm; xx = (fwdw - zx * fwdw.dot(zx)); xx = xx.normalized() if xx.length > 1e-4 else Vector((1, 0, 0))
+        yx = zx.cross(xx)
+        mw = Matrix((xx, yx, zx)).transposed().to_4x4() @ Matrix.Diagonal((0.045, 0.034, 0.0015, 1.0))
+        mw.translation = ivp - nrm * 0.001
+        tp.parent = arm; tp.parent_type = "BONE"; tp.parent_bone = hb.name
+        bpy.context.view_layer.update(); tp.matrix_world = mw; bpy.context.view_layer.update()
+        hk = to.modifiers.new("SS_IVEnd", "HOOK"); hk.object = tp
+        hk.vertex_indices_set([9, 10, 11]); hk.matrix_inverse = tp.matrix_world.inverted()
+        tdir = (ivp - mid2).normalized()                         # cannula hub + pink cap where the tube meets the skin
+        for nm, rad, ln, off, col in (("SS_H_IVHub", 0.0055, 0.026, 0.009, (0.92, 0.93, 0.95)), ("SS_H_IVCap", 0.0068, 0.012, -0.006, (0.95, 0.45, 0.6))):
+            hb_ = _cyl_obj(nm, C, rad, ln, 16); hb_.data.materials.append(principled_mat(nm + "_m", col, rough=0.3))
+            q_ = Vector((0, 0, 1)).rotation_difference(tdir); m_ = q_.to_matrix().to_4x4(); m_.translation = ivp + tdir * off + nrm * 0.004
+            hb_.parent = arm; hb_.parent_type = "BONE"; hb_.parent_bone = hb.name
+            bpy.context.view_layer.update(); hb_.matrix_world = m_
+    HOOK["iv"] = ivp; HOOK["bag"] = bag_c
+    return ivp, bag_c
+
+def donor_mesh(name="SS_Donor_mesh"):
+    """Red cell with foreign 'tags' (antigens): small glowing knobs all over its surface."""
+    import bmesh
+    me = D.meshes.get(name)
+    if me: return me
+    base = rbc_mesh(); bm = bmesh.new(); bm.from_mesh(base)
+    for f in bm.faces: f.material_index = 0
+    bm.verts.ensure_lookup_table(); bm.normal_update()
+    rnd = random.Random(21); vs = list(bm.verts)
+    picks = [(v.co.copy(), v.normal.copy()) for v in (vs[rnd.randrange(len(vs))] for _ in range(18))]
+    for co, n in picks:                                       # (copy first: adding geometry invalidates old vert refs)
+        r = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.034)
+        for nv in r["verts"]: nv.co += co + n * 0.024
+        for f in {f for nv in r["verts"] for f in nv.link_faces}: f.material_index = 1; f.smooth = True
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    for p in me.polygons: p.use_smooth = True
+    me.materials.append(_mat_cell("SS_DonorRBC", (0.62, 0.03, 0.06)))
+    me.materials.append(principled_mat("SS_Antigen", (0.75, 1.0, 0.25), rough=0.3, emit=(0.7, 1.0, 0.2), emit_strength=1.4))
+    return me
+
+def antibody_mesh(name="SS_Antibody_mesh"):
+    """Y-shaped antibody (stem + two arms), glowing pale blue."""
+    import bmesh
+    from mathutils import Matrix
+    me = D.meshes.get(name)
+    if me: return me
+    bm = bmesh.new()
+    for ang, L, off in ((0.0, 0.5, (0, 0, -0.25)), (0.6, 0.38, (0.1, 0, 0.14)), (-0.6, 0.38, (-0.1, 0, 0.14))):
+        r = bmesh.ops.create_cone(bm, cap_ends=True, segments=10, radius1=0.045, radius2=0.045, depth=L)
+        bmesh.ops.rotate(bm, verts=r["verts"], cent=(0, 0, 0), matrix=Matrix.Rotation(ang, 3, "Y"))
+        bmesh.ops.translate(bm, verts=r["verts"], vec=off)
+    for tip in ((0.21, 0, 0.3), (-0.21, 0, 0.3)):
+        r = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.06)
+        bmesh.ops.translate(bm, verts=r["verts"], vec=tip)
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    for p in me.polygons: p.use_smooth = True
+    me.materials.append(principled_mat("SS_Antibody", (0.55, 0.8, 1.0), rough=0.25, emit=(0.45, 0.75, 1.0), emit_strength=3.0))
+    return me
+
+def bfx_transfuse(f0, f1):
+    """Foreign donor cells (with glowing tags) pour in with the flow and spread out around the focus point."""
+    from mathutils import Vector
+    cs = VES["cs"]; R = VES["R"]; dc = VES["dc"]; C = coll("SS_VESSEL_ENV"); me = donor_mesh()
+    rnd = random.Random(f0 + 41); VES["donors"] = []
+    for i in range(30):
+        o = D.objects.new("SS_FX_Donor_%02d" % i, me); C.objects.link(o); o.scale = (cs * rnd.uniform(0.9, 1.05),) * 3
+        d = Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1)))
+        end = dc + Vector((d.x * 3.2, d.y * 2.2, d.z * 2.2)) * cs
+        r0 = R * 0.6 * math.sqrt(rnd.random()); a0 = rnd.uniform(0, 6.3)
+        start = Vector((dc.x - rnd.uniform(14, 22) * cs, r0 * math.cos(a0), r0 * math.sin(a0)))
+        arrive = int(f0 + (f1 - f0) * (0.35 + 0.6 * i / 30))
+        key_visibility(o, [(max(1, f0 - 2), VES["frames"] + 2)], True)
+        o.rotation_euler = (rnd.uniform(0, 6), rnd.uniform(0, 6), rnd.uniform(0, 6))
+        o.location = start; o.keyframe_insert("location", frame=max(1, f0 - 2)); o.keyframe_insert("rotation_euler", frame=max(1, f0 - 2))
+        o.location = end; o.keyframe_insert("location", frame=arrive)
+        o.rotation_euler.x += 2.5; o.keyframe_insert("rotation_euler", frame=arrive)
+        drift = Vector((rnd.uniform(0.2, 0.5), rnd.uniform(-0.2, 0.2), rnd.uniform(-0.2, 0.2))) * cs
+        VES["donors"].append({"o": o, "pos": end.copy(), "t": arrive, "drift": drift, "abs": []})
+
+def bfx_antibodies(f0, f1):
+    """Y-shaped antibodies swarm in and lock onto the donor cells' tags."""
+    from mathutils import Vector
+    cs = VES["cs"]; dc = VES["dc"]; C = coll("SS_VESSEL_ENV"); me = antibody_mesh()
+    rnd = random.Random(f0 + 77); k = 0
+    for di, d in enumerate(VES.get("donors", [])):
+        for j in range(4):
+            o = D.objects.new("SS_FX_Ab_%03d" % k, me); C.objects.link(o); k += 1
+            o.scale = (cs * 0.45,) * 3
+            n = Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-0.6, 0.6))).normalized()
+            off = Vector((n.x * 0.5, n.y * 0.5, n.z * 0.22)) * cs + n * 0.12 * cs
+            start = d["pos"] + n * rnd.uniform(3.5, 6.0) * cs + Vector((-rnd.uniform(1, 4) * cs, 0, 0))
+            arrive = int(f0 + (f1 - f0) * (0.15 + 0.8 * rnd.random()))
+            key_visibility(o, [(max(1, f0 - 2), VES["frames"] + 2)], True)
+            o.rotation_mode = "QUATERNION"
+            o.rotation_quaternion = (-n).to_track_quat("Z", "Y") if False else n.to_track_quat("-Z", "Y")
+            o.location = start; o.keyframe_insert("location", frame=max(1, f0 - 2)); o.keyframe_insert("rotation_quaternion", frame=arrive)
+            o.location = d["pos"] + off; o.keyframe_insert("location", frame=arrive)
+            d["abs"].append((o, off))
+
+def bfx_clump(f0, f1):
+    """Antibody-coated cells get glued together into one tight clump (agglutination)."""
+    from mathutils import Vector
+    cs = VES["cs"]; dc = VES["dc"]; rnd = random.Random(f0 + 5)
+    ds = VES.get("donors", [])
+    t1 = int(f0 + (f1 - f0) * 0.75)
+    for i, d in enumerate(ds):
+        o = d["o"]; g = (i + 0.5) / max(1, len(ds))
+        u = Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1)))
+        if u.length > 1: u.normalize()
+        new = dc + Vector((u.x * 1.5, u.y * 1.1, u.z * 1.1)) * cs
+        o.location = d["pos"]; o.keyframe_insert("location", frame=f0)
+        o.location = new; o.keyframe_insert("location", frame=t1)
+        o.keyframe_insert("rotation_euler", frame=f0); o.rotation_euler.z += rnd.uniform(-1, 1); o.keyframe_insert("rotation_euler", frame=t1)
+        for ab, off in d["abs"]:
+            ab.location = d["pos"] + off; ab.keyframe_insert("location", frame=f0)
+            ab.location = new + off * 0.85; ab.keyframe_insert("location", frame=t1)
+        d["pos"] = new
+    VES["clumped"] = True
+
+def bfx_burst(f0, f1):
+    """Cells swell, pop and spill their red contents into the blood (hemolysis); the blood around turns darker."""
+    cs = VES["cs"]; rnd = random.Random(f0 + 9)
+    ds = VES.get("donors", [])
+    spill = principled_mat("SS_Hemoglobin", (0.25, 0.0, 0.01), rough=0.4, emit=(0.6, 0.02, 0.02), emit_strength=0.6)
+    for i, d in enumerate(ds):
+        o = d["o"]; t = int(f0 + (f1 - f0) * (0.1 + 0.75 * i / max(1, len(ds))))
+        s0 = o.scale.copy()
+        o.keyframe_insert("scale", frame=t)
+        o.scale = s0 * 1.18; o.keyframe_insert("scale", frame=t + 3)
+        o.scale = (0, 0, 0); o.keyframe_insert("scale", frame=t + 6)
+        for ab, off in d["abs"]:
+            ab.keyframe_insert("location", frame=t + 3)
+            ab.location = d["pos"] + off * 3.0; ab.keyframe_insert("location", frame=t + 30)
+            ab.keyframe_insert("scale", frame=t + 12); ab.scale = (0, 0, 0); ab.keyframe_insert("scale", frame=t + 30)   # spent antibodies fade out (no floating clutter)
+        if i % 3 == 0:
+            try: particle_fx("SS_FX_Spill_%02d" % i, tuple(d["pos"]), 0.3 * cs, t + 3, t + 10, 40, 0.8 * cs, 0.5 * cs, 0.0, 70, spill,
+                             0.09 * cs, 0.6, drag=0.6)
+            except Exception as e: print("spill", e)
+    hz = D.materials.get("SS_Haze")                        # the whole vessel gets murkier
+    pv = next((n for n in hz.node_tree.nodes if n.type == "PRINCIPLED_VOLUME"), None) if hz else None
+    if pv:
+        c_ = pv.inputs["Color"]; d_ = pv.inputs["Density"]
+        c_.keyframe_insert("default_value", frame=f0); d_.keyframe_insert("default_value", frame=f0)
+        c_.default_value = (0.75, 0.06, 0.05, 1); d_.default_value = d_.default_value * 1.8
+        c_.keyframe_insert("default_value", frame=f1); d_.keyframe_insert("default_value", frame=f1)
+
+# ---------------- MOCAP KIT: free CMU motion capture (CMU Graphics Lab + B. Hahne BVH port, free for any use) ----------------
+CMU_BVH_URL = "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/master/data/{subj:03d}/{trial}.bvh"
+MOCAP_LIB = {                       # action word -> CMU trial
+    "hurt_stomach": "91_26", "hurt_leg": "91_24", "limp": "77_19", "scared": "142_16", "crying": "79_72",
+    "fall": "90_16", "lie_down": "111_12", "get_up": "140_08", "walk": "02_01", "run": "02_03",
+    "shake_hands": "141_23", "comfort": "22_04", "wave": "143_19", "look_around": "86_01", "stretch": "42_01"}
+
+FX_LIST += ["mocap_" + k for k in MOCAP_LIB if "mocap_" + k not in FX_LIST]   # script tag {fx:mocap_scared} etc.
+
+def _hook_mocap(arm, bm, sf, lying):
+    """{fx:mocap_<action>} on a hook shot -> real human motion from the free CMU library on the actor for that shot.
+    Lying actors take it on the spine + head only (their arms are driven by the bed/grab IK)."""
+    n = 0
+    for f0, f1, fx in sf:
+        for x in fx:
+            if x.startswith("mocap_") and x[6:] in MOCAP_LIB:
+                try: n += mocap_apply(arm, bm, MOCAP_LIB[x[6:]], f0, f1, parts=("spine", "head") if lying else ("spine", "head", "arms", "legs"),
+                                      weight=0.6 if lying else 1.0)
+                except Exception as e: print("mocap failed", x, e); traceback.print_exc()
+    return n
+
+def mocap_dir():
+    d = os.path.join(bpy.utils.user_resource("DATAFILES"), "shorts_studio_mocap")
+    os.makedirs(d, exist_ok=True); return d
+
+def mocap_fetch(trial):
+    """Download one CMU BVH (cached). Returns the local path or None."""
+    p = os.path.join(mocap_dir(), trial + ".bvh")
+    if os.path.exists(p) and os.path.getsize(p) > 1000: return p
+    url = CMU_BVH_URL.format(subj=int(trial.split("_")[0]), trial=trial)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "ShortsStudio"})
+        with urllib.request.urlopen(req, timeout=40) as r: data = r.read()
+        if len(data) < 1000 or not data.lstrip().startswith(b"HIERARCHY"): return None
+        open(p, "wb").write(data); return p
+    except Exception as e:
+        print("mocap fetch failed", trial, e); return None
+
+def bvh_parse(path):
+    """Tiny BVH reader -> (joints, frame_time, frames). joints: list of dict(name, parent, offset, channels)."""
+    tok = open(path, encoding="utf-8", errors="ignore").read().split()
+    i = 0; joints = []; stack = []
+    while i < len(tok):
+        t = tok[i]
+        if t in ("ROOT", "JOINT"):
+            joints.append(dict(name=tok[i + 1], parent=stack[-1] if stack else -1, offset=(0, 0, 0), channels=[])); i += 2
+        elif t == "End":
+            joints.append(dict(name=joints[stack[-1]]["name"] + "_end", parent=stack[-1], offset=(0, 0, 0), channels=[], end=True)); i += 2
+        elif t == "{": stack.append(len(joints) - 1); i += 1
+        elif t == "}": stack.pop(); i += 1
+        elif t == "OFFSET": joints[-1]["offset"] = tuple(float(x) for x in tok[i + 1:i + 4]); i += 4
+        elif t == "CHANNELS":
+            n = int(tok[i + 1]); joints[-1]["channels"] = tok[i + 2:i + 2 + n]; i += 2 + n
+        elif t == "MOTION": break
+        else: i += 1
+    nf = int(tok[tok.index("Frames:", i) + 1]); ft = float(tok[tok.index("Time:", i) + 1])
+    vals = [float(x) for x in tok[tok.index("Time:", i) + 2:]]
+    nch = sum(len(j["channels"]) for j in joints); nf = min(nf, len(vals) // max(1, nch))
+    frames = [vals[k * nch:(k + 1) * nch] for k in range(nf)]
+    return joints, ft, frames
+
+def bvh_positions(joints, frame):
+    """World positions of every joint for one BVH frame (forward kinematics)."""
+    from mathutils import Matrix, Vector
+    out = []; mats = []; c = 0
+    for j in joints:
+        loc = Vector(j["offset"]); R = Matrix.Identity(3)
+        for ch in j["channels"]:
+            v = frame[c]; c += 1
+            if ch == "Xposition": loc.x = v
+            elif ch == "Yposition": loc.y = v
+            elif ch == "Zposition": loc.z = v
+            elif ch.endswith("rotation"): R = R @ Matrix.Rotation(math.radians(v), 3, ch[0])
+        M = Matrix.Translation(loc) @ R.to_4x4()
+        if j["parent"] >= 0: M = mats[j["parent"]] @ M
+        mats.append(M); out.append(M.translation.copy())
+    return out
+
+# target bone -> (source joint, source child joint) for the usual CMU (cgspeed) names
+MOCAP_MAP = {"spine1": ("LowerBack", "Spine"), "spine2": ("Spine", "Spine1"), "spine3": ("Spine1", "Neck1"),
+             "neck": ("Neck1", "Head"), "head": ("Head", "Head_end"),
+             "clavl": ("LeftShoulder", "LeftArm"), "upperarml": ("LeftArm", "LeftForeArm"), "forearml": ("LeftForeArm", "LeftHand"),
+             "handl": ("LeftHand", "LeftFingerBase"),
+             "clavr": ("RightShoulder", "RightArm"), "upperarmr": ("RightArm", "RightForeArm"), "forearmr": ("RightForeArm", "RightHand"),
+             "handr": ("RightHand", "RightFingerBase"),
+             "thighl": ("LeftUpLeg", "LeftLeg"), "shinl": ("LeftLeg", "LeftFoot"), "footl": ("LeftFoot", "LeftToeBase"),
+             "thighr": ("RightUpLeg", "RightLeg"), "shinr": ("RightLeg", "RightFoot"), "footr": ("RightFoot", "RightToeBase")}
+
+def _body_frame(up, left):
+    from mathutils import Matrix
+    up = up.normalized(); left = (left - up * left.dot(up)).normalized(); fwd = left.cross(up)
+    return Matrix((left, up, fwd)).transposed()            # columns: left, up, forward
+
+def mocap_apply(arm, bm, trial, f0, f1, parts=("spine", "arms", "head"), weight=1.0, src_start=0.0, speed=1.0,
+                root_motion=False, step=2):
+    """Retarget a CMU clip onto ANY humanoid rig by matching bone DIRECTIONS in a body-relative frame.
+    Rest poses don't need to match (T-pose clip -> A-pose rig works). Keys rotation_quaternion on the chosen bones
+    between f0 and f1. Returns the number of keyed bones (0 = failed, caller keeps its procedural animation)."""
+    from mathutils import Quaternion, Vector
+    p = mocap_fetch(trial)
+    if not p: return 0
+    joints, ft, frames = bvh_parse(p)
+    idx = {j["name"]: k for k, j in enumerate(joints)}
+    for a, b in (("LeftHand", "LeftFingerBase"), ("RightHand", "RightFingerBase")):     # some files end the hand earlier
+        if b not in idx and a + "_end" in idx: idx[b] = idx[a + "_end"]
+    if "Neck1" not in idx and "Neck" in idx: idx["Neck1"] = idx["Head"] if "Head" in idx else idx["Neck"]
+    sel = []
+    for key_, (sa, sb) in MOCAP_MAP.items():
+        part = "spine" if key_.startswith("spine") else "head" if key_ in ("neck", "head") else "legs" if key_[:-1] in ("thigh", "shin", "foot") else "arms"
+        if part not in parts: continue
+        tb = (bm.get("spines") or [None] * 3)[int(key_[-1]) - 1] if key_.startswith("spine") and len(bm.get("spines") or []) >= int(key_[-1]) else \
+            bm.get(key_) if not key_.startswith("clav") else next((n for n in ("clavicle_" + key_[-1], "shoulder_" + key_[-1]) if n in arm.pose.bones), None)
+        if tb and tb in arm.pose.bones and sa in idx and sb in idx: sel.append((tb, idx[sa], idx[sb]))
+    if not sel: return 0
+    names = {n for n, _, _ in sel}
+    order = [pb_ for pb_ in arm.pose.bones if pb_.name in names]          # pose.bones is parent-first
+    ia = lambda n: idx.get(n)
+    def src_frame(pos):
+        up = pos[ia("Neck") if ia("Neck") is not None else ia("Spine1")] - pos[ia("Hips")]
+        left = pos[ia("LeftUpLeg")] - pos[ia("RightUpLeg")]
+        return _body_frame(up, left)
+    Mw = arm.matrix_world; Mw3 = Mw.to_3x3()
+    def tpos(n, tail=False):
+        b_ = arm.pose.bones[n]; return Mw @ (b_.tail if tail else b_.head)
+    bpy.context.scene.frame_set(f0); bpy.context.view_layer.update()
+    hips_t = (tpos(bm["thighl"]) + tpos(bm["thighr"])) / 2
+    B_t = _body_frame(tpos(bm["neck"]) - hips_t if "neck" in bm else tpos(bm["head"]) - hips_t, tpos(bm["thighl"]) - tpos(bm["thighr"]))
+    fps = bpy.context.scene.render.fps
+    for pb_ in order: pb_.rotation_mode = "QUATERNION"
+    for f in list(range(f0, f1 + 1, step)) + ([f1] if (f1 - f0) % step else []):
+        k = int(round((src_start + (f - f0) / fps * speed) / ft)) % max(1, len(frames))
+        pos = bvh_positions(joints, frames[k]); B_s = src_frame(pos); conv = B_t @ B_s.transposed()
+        world = {}                                                            # posed armature-space matrices we build
+        for pb_ in order:
+            tb = pb_.name; _, a, b = next(x for x in sel if x[0] == tb)
+            v_ = pos[b] - pos[a]
+            if v_.length < 1e-5: continue                                   # zero-length joint (CMU Neck/Shoulder sit on Spine1)
+            d = (Mw3.inverted() @ (conv @ v_)).normalized()
+            bone = pb_.bone; par = bone.parent
+            if par is not None:
+                Pw = world.get(par.name) or arm.pose.bones[par.name].matrix
+                base = Pw @ (par.matrix_local.inverted() @ bone.matrix_local)
+            else: base = bone.matrix_local.copy()
+            y0 = base.to_3x3().col[1].normalized()
+            q = y0.rotation_difference(d)
+            R_new = (q.to_matrix() @ base.to_3x3()).to_4x4(); R_new.translation = base.translation
+            world[tb] = R_new
+            basis = (base.inverted() @ R_new).to_quaternion()
+            if weight < 1.0: basis = Quaternion().slerp(basis, weight)
+            pb_.rotation_quaternion = basis; pb_.keyframe_insert("rotation_quaternion", frame=f)
+    return len(order)
+
+# ---------------- BODY KIT: procedural cells + blood-vessel world + clotting FX ----------------
+VES = {}
+
+def _mat_cell(name, col, rough=0.35, sss=0.35, emit=0.0):
+    m = principled_mat(name, col, rough=rough)
+    b = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    _sock(b, ["Subsurface Weight", "Subsurface"], sss); _sock(b, ["Subsurface Radius"], (1.0, 0.25, 0.15))
+    _sock(b, ["Sheen Weight", "Sheen"], 0.3)
+    if emit: _sock(b, ["Emission Color", "Emission"], (*col, 1)); _sock(b, ["Emission Strength"], emit)
+    return m
+
+def rbc_mesh(name="SS_RBC_mesh", diam=1.0, nr=18, nt=40):
+    """Biconcave red-blood-cell disc (Evans-Fung profile), lying flat in XY, smooth."""
+    import bmesh
+    me = D.meshes.get(name)
+    if me: return me
+    R = diam / 2
+    def h(rr):
+        x = min(rr / R, 1.0); return 0.5 * R * math.sqrt(max(0.0, 1 - x * x)) * (0.207 + 2.003 * x * x - 1.123 * x ** 4)
+    bm = bmesh.new(); ct = bm.verts.new((0, 0, h(0))); cb = bm.verts.new((0, 0, -h(0))); T, B = [], []
+    for i in range(1, nr + 1):
+        rr = R * i / nr; rt, rb = [], []
+        for j in range(nt):
+            a = 2 * math.pi * j / nt; x, y = rr * math.cos(a), rr * math.sin(a)
+            if i == nr: v = bm.verts.new((x, y, 0)); rt.append(v); rb.append(v)
+            else: rt.append(bm.verts.new((x, y, h(rr)))); rb.append(bm.verts.new((x, y, -h(rr))))
+        T.append(rt); B.append(rb)
+    for j in range(nt):
+        k = (j + 1) % nt
+        bm.faces.new((ct, T[0][j], T[0][k])); bm.faces.new((cb, B[0][k], B[0][j]))
+        for i in range(nr - 1):
+            bm.faces.new((T[i][j], T[i + 1][j], T[i + 1][k], T[i][k]))
+            if i < nr - 2: bm.faces.new((B[i][k], B[i + 1][k], B[i + 1][j], B[i][j]))
+            else: bm.faces.new((B[i][k], T[i + 1][k], T[i + 1][j], B[i][j]))
+    me = D.meshes.new(name); bm.normal_update(); bm.to_mesh(me); bm.free()
+    for f in me.polygons: f.use_smooth = True
+    me.materials.append(_mat_cell("SS_RBC", (0.55, 0.02, 0.03)))
+    return me
+
+def platelet_mesh(name="SS_Platelet_mesh"):
+    me = D.meshes.get(name)
+    if me: return me
+    me = _icosphere_mesh("SS_PL_ico", 3).copy(); me.name = name
+    me.materials.clear(); me.materials.append(_mat_cell("SS_Platelet", (0.85, 0.62, 0.42), rough=0.45, sss=0.2))
+    return me
+
+MPFB_MOD = "bl_ext.blender_org.mpfb"
+
+def ensure_mpfb():
+    """MPFB (MakeHuman for Blender, free, CC0 assets): install the extension + system assets + ARKit face units once."""
+    import addon_utils, importlib, zipfile
+    if not any(m.__name__ == MPFB_MOD for m in addon_utils.modules()):
+        try: bpy.ops.extensions.repo_sync(repo_index=0)
+        except Exception: pass
+        bpy.ops.extensions.package_install(repo_index=0, pkg_id="mpfb")
+    if MPFB_MOD not in bpy.context.preferences.addons: addon_utils.enable(MPFB_MOD, default_set=True)
+    LS = importlib.import_module(MPFB_MOD + ".services.locationservice").LocationService
+    data = LS.get_user_data()
+    for url, probe, zname in (("https://files2.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip", "skins", "system_assets.zip"),
+                              ("https://files2.makehumancommunity.org/functional/faceunits01.zip", os.path.join("targets", "faceunits"), "faceunits01.zip")):
+        if os.path.isdir(os.path.join(data, probe)): continue
+        set_status("MakeHuman assets download ho rahe hain (sirf pehli baar) ...")
+        zp = os.path.join(os.path.dirname(data), zname)
+        for u in (url, url.replace("files2.", "files.")):
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36"})
+                with urllib.request.urlopen(req, timeout=120) as r, open(zp, "wb") as f:
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b: break
+                        f.write(b)
+                break
+            except Exception as e: print("mpfb asset download", u, e)
+        with zipfile.ZipFile(zp) as z: z.extractall(data)
+    return data
+
+def mpfb_actor(desc, root):
+    """A real-looking clothed human with a game rig and ARKit face shape keys, built locally by MPFB."""
+    import importlib
+    d = (desc or "").lower()
+    data = ensure_mpfb()
+    P = MPFB_MOD + ".services."
+    HS = importlib.import_module(P + "humanservice").HumanService; FS = importlib.import_module(P + "faceservice").FaceService
+    TS = importlib.import_module(P + "targetservice").TargetService
+    fem = bool(re.search(r"\b(woman|women|female|girl|lady|mother|wife|she)\b", d))
+    age = 0.9 if re.search(r"\b(old|elderly|grand)", d) else (0.25 if re.search(r"\b(boy|girl|kid|child|teen)", d) else 0.55)
+    race = "african" if re.search(r"\b(african|black)\b", d) else ("asian" if re.search(r"\b(asian|chinese|japanese|indian|desi)\b", d) else "caucasian")
+    mac = TS.get_default_macro_info_dict(); mac.update(gender=0.0 if fem else 1.0, age=age, muscle=0.55, weight=0.5, height=0.5)
+    mac["race"] = {"asian": 0.0, "caucasian": 0.0, "african": 0.0}; mac["race"][race] = 1.0
+    if "indian" in d or "desi" in d: mac["race"] = {"asian": 0.45, "caucasian": 0.35, "african": 0.2}
+    stage = "old" if age > 0.8 else ("young" if age < 0.6 else "middleage")
+    skin = "%s_%s_%s" % (stage, race, "female" if fem else "male")
+    if not os.path.isdir(os.path.join(data, "skins", skin)): skin = "young_caucasian_%s" % ("female" if fem else "male")
+    hair = "bob02" if fem else "short02"
+    for rx_, hn in ((r"ponytail", "ponytail01"), (r"braid", "braid01"), (r"long hair|long-hair", "long01"), (r"afro", "afro01")):
+        if re.search(rx_, d) and os.path.isdir(os.path.join(data, "hair", hn)): hair = hn; break
+    clothes = "female_casualsuit01" if fem else "male_casualsuit01"   # plain, no logo
+    shoes = "shoes01" if re.search(r"\b(shoes?|sneakers?|rider|cyclist|runner)\b", d) else None
+    win = bpy.context.window_manager.windows[0]
+    area = next((a for a in win.screen.areas if a.type == "VIEW_3D"), win.screen.areas[0])
+    region = next((r for r in area.regions if r.type == "WINDOW"), area.regions[0])
+    def mhclo(folder, name):
+        p = os.path.join(data, folder, name)
+        f = [x for x in os.listdir(p) if x.endswith(".mhclo")] if os.path.isdir(p) else []
+        return os.path.join(p, f[0]) if f else None
+    before = set(D.objects)
+    with bpy.context.temp_override(window=win, area=area, region=region, scene=bpy.context.scene, view_layer=bpy.context.view_layer):
+        bm = HS.create_human(macro_detail_dict=mac)
+        HS.add_builtin_rig(bm, "game_engine")
+        HS.set_character_skin(os.path.join(data, "skins", skin, skin + ".mhmat"), bm, skin_type="MAKESKIN")
+        for folder, nm, typ in ((("eyes", "high-poly", "Eyes"), ("eyebrows", "eyebrow001", "Eyebrows"), ("eyelashes", "eyelashes01", "Eyelashes"),
+                                 ("teeth", "teeth_base", "Teeth"), ("hair", hair, "Hair"), ("clothes", clothes, "Clothes"))
+                                + ((("clothes", shoes, "Clothes"),) if shoes else ())):
+            f = mhclo(folder, nm)
+            if f:
+                try: HS.add_mhclo_asset(f, bm, asset_type=typ)
+                except Exception as e: print("mpfb asset", nm, e)
+        try:
+            FS.load_targets(bm, load_microsoft_visemes=False, load_meta_visemes=False, load_arkit_faceunits=True)
+            FS.interpolate_targets(bm)
+        except Exception as e: print("mpfb face", e)
+    C = coll("SS_ASSETS")
+    for o in [o for o in D.objects if o not in before]:
+        for c in list(o.users_collection): c.objects.unlink(o)
+        C.objects.link(o)
+        if o.parent is None: o.parent = root
+    return root
+
+def procedural_model(kind, name):
+    C = coll("SS_ASSETS"); root = D.objects.new("ROOT_" + slug(name), None); C.objects.link(root)
+    if kind == "human":
+        root.location = (0, 0, 0)
+        return mpfb_actor(name, root)
+    if kind == "splinter":
+        o = D.objects.new(slug(name), splinter_mesh()); C.objects.link(o); o.parent = root
+        o.modifiers.new("Smooth", "SUBSURF").levels = 1
+        return root
+    me = rbc_mesh() if kind == "rbc" else platelet_mesh()
+    o = D.objects.new(slug(name), me); C.objects.link(o); o.parent = root
+    if kind == "platelet": o.scale = (0.3, 0.3, 0.22)
+    sub = o.modifiers.new("Smooth", "SUBSURF"); sub.levels = 1; sub.render_levels = 2
+    root.location = (0, 0, 0)
+    return root
+
+def block_vessel(cam_size, frames, hero_root):
+    """Blood-vessel tunnel along X around the hero, fleshy wall, ~70 red cells flowing past, a wound spot on the +Y wall."""
+    import bmesh
+    C = coll("SS_VESSEL_ENV")
+    for o in list(C.objects): D.objects.remove(o, do_unlink=True)
+    Rv = 6.0 * cam_size; Lv = 70.0 * cam_size; nring, nseg = 140, 64
+    bm = bmesh.new(); rings = []
+    for i in range(nring + 1):
+        x = -Lv / 2 + Lv * i / nring; ring = []
+        for j in range(nseg):
+            a = 2 * math.pi * j / nseg
+            wob = 1.0 + 0.04 * math.sin(x * 0.7 / cam_size + a * 3) + 0.03 * math.cos(x * 0.31 / cam_size)
+            ring.append(bm.verts.new((x, Rv * wob * math.cos(a), Rv * wob * math.sin(a))))
+        rings.append(ring)
+    for i in range(nring):
+        for j in range(nseg):
+            k = (j + 1) % nseg
+            bm.faces.new((rings[i][j], rings[i][k], rings[i + 1][k], rings[i + 1][j]))    # normals point inward
+    me = D.meshes.new("SS_VESSEL"); bm.normal_update(); bm.to_mesh(me); bm.free()
+    for f in me.polygons: f.use_smooth = True
+    wall = D.materials.get("SS_VesselWall") or D.materials.new("SS_VesselWall")
+    try: wall.use_nodes = True
+    except Exception: pass
+    nt = wall.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled"); lk(b.outputs[0], out.inputs["Surface"])
+    tc = nt.nodes.new("ShaderNodeTexCoord"); nz = nt.nodes.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 0.9 / cam_size
+    nz.inputs["Detail"].default_value = 8.0; lk(tc.outputs["Object"], nz.inputs["Vector"])
+    ramp = nt.nodes.new("ShaderNodeValToRGB"); lk(nz.outputs["Fac"], ramp.inputs[0])
+    ramp.color_ramp.elements[0].color = (0.18, 0.005, 0.01, 1); ramp.color_ramp.elements[1].color = (0.6, 0.06, 0.07, 1)
+    b.inputs["Roughness"].default_value = 0.32
+    vor = nt.nodes.new("ShaderNodeTexVoronoi"); vor.feature = "DISTANCE_TO_EDGE"; vor.inputs["Scale"].default_value = 0.28 / cam_size
+    wq = nt.nodes.new("ShaderNodeTexNoise"); wq.inputs["Scale"].default_value = 0.6 / cam_size; wq.inputs["Detail"].default_value = 4.0
+    mixv = nt.nodes.new("ShaderNodeMix"); mixv.data_type = "VECTOR"; mixv.inputs["Factor"].default_value = 0.25
+    lk(tc.outputs["Object"], mixv.inputs[4]); lk(wq.outputs["Color"], mixv.inputs[5]); lk(mixv.outputs[1], vor.inputs["Vector"])
+    vr = nt.nodes.new("ShaderNodeValToRGB"); vr.color_ramp.elements[0].position = 0.0; vr.color_ramp.elements[1].position = 0.035
+    vr.color_ramp.elements[0].color = (0.09, 0.0, 0.03, 1); vr.color_ramp.elements[1].color = (1, 1, 1, 1)
+    lk(vor.outputs["Distance"], vr.inputs[0])
+    mul = nt.nodes.new("ShaderNodeMix"); mul.data_type = "RGBA"; mul.blend_type = "MULTIPLY"; mul.inputs["Factor"].default_value = 1.0
+    lk(ramp.outputs[0], mul.inputs[6]); lk(vr.outputs[0], mul.inputs[7]); lk(mul.outputs[2], b.inputs["Base Color"])
+    ramp.color_ramp.elements[0].color = (0.22, 0.012, 0.02, 1); ramp.color_ramp.elements[1].color = (0.75, 0.1, 0.1, 1)
+    _sock(b, ["Subsurface Weight", "Subsurface"], 0.5); _sock(b, ["Subsurface Radius"], (1.0, 0.2, 0.1))
+    _sock(b, ["Coat Weight", "Clearcoat"], 0.8); _sock(b, ["Coat Roughness", "Clearcoat Roughness"], 0.06)
+    bump = nt.nodes.new("ShaderNodeBump"); bump.inputs["Strength"].default_value = 0.35; lk(nz.outputs["Fac"], bump.inputs["Height"])
+    bump2 = nt.nodes.new("ShaderNodeBump"); bump2.inputs["Strength"].default_value = 0.6; bump2.invert = True
+    lk(vr.outputs[0], bump2.inputs["Height"]); lk(bump.outputs[0], bump2.inputs["Normal"]); lk(bump2.outputs[0], b.inputs["Normal"])
+    me.materials.append(wall)
+    tube = D.objects.new("SS_VESSEL", me); C.objects.link(tube)
+    import bmesh as _bm                                   # red haze inside the vessel (volumetric, scales with the squeeze)
+    vb = _bm.new(); _bm.ops.create_cone(vb, cap_ends=True, segments=32, radius1=Rv * 0.93, radius2=Rv * 0.93, depth=Lv)
+    vme = D.meshes.new("SS_VESSEL_HAZE"); vb.to_mesh(vme); vb.free()
+    hz = D.materials.get("SS_Haze") or D.materials.new("SS_Haze")
+    try: hz.use_nodes = True
+    except Exception: pass
+    hn = hz.node_tree; hn.nodes.clear(); ho = hn.nodes.new("ShaderNodeOutputMaterial"); pv = hn.nodes.new("ShaderNodeVolumePrincipled")
+    pv.inputs["Color"].default_value = (1.0, 0.35, 0.3, 1); pv.inputs["Density"].default_value = 0.016 / cam_size
+    _sock(pv, ["Anisotropy"], 0.5); hn.links.new(pv.outputs[0], ho.inputs["Volume"]); vme.materials.append(hz)
+    haze = D.objects.new("SS_VESSEL_HAZE", vme); C.objects.link(haze); haze.rotation_euler = (0, math.pi / 2, 0); haze.parent = tube
+    sc_ = bpy.context.scene
+    for a_, v_ in (("volumetric_end", 90.0 * cam_size), ("volumetric_samples", 64), ("volumetric_tile_size", "8")):
+        try: setattr(sc_.eevee, a_, v_)
+        except Exception: pass
+    wob0 = 1.0 + 0.04 * math.sin(0.0) + 0.03 * math.cos(0.0)
+    wound = __import__("mathutils").Vector((0.0, Rv * wob0 - 0.04 * cam_size, 0.0))
+    VES.update(tube=tube, R=Rv, wound=wound, cs=cam_size, frames=frames, sq=[], dc=__import__("mathutils").Vector((5.0 * cam_size, -0.6 * cam_size, 0.0)), wob=lambda x, a: 1.0 + 0.04 * math.sin(x * 0.7 / cam_size + a * 3) + 0.03 * math.cos(x * 0.31 / cam_size))
+    # flowing red cells (linked copies of the cell mesh), drifting along +X and tumbling
+    rnd = random.Random(3); flow = coll("SS_VESSEL_ENV"); me_c = rbc_mesh()
+    v = 1.3 * cam_size; T = frames / 30.0
+    for i in range(70):
+        o = D.objects.new("SS_FX_Flow_%02d" % i, me_c); flow.objects.link(o)
+        r = Rv * 0.78 * math.sqrt(rnd.random()); a = rnd.uniform(0, 2 * math.pi)
+        x0 = rnd.uniform(-Lv * 0.45, Lv * 0.2)
+        if abs(x0) < 2.0 * cam_size and r < 2.0 * cam_size: x0 -= 4.0 * cam_size          # keep the hero cell readable
+        o.location = (x0, r * math.cos(a), r * math.sin(a)); o.scale = (cam_size * rnd.uniform(0.85, 1.1),) * 3
+        o.rotation_euler = (rnd.uniform(0, 6.3), rnd.uniform(0, 6.3), rnd.uniform(0, 6.3))
+        o.keyframe_insert("location", frame=1); o.keyframe_insert("rotation_euler", frame=1)
+        o.location.x += v * T * rnd.uniform(0.8, 1.2)
+        o.rotation_euler = tuple(e + rnd.uniform(-3, 3) for e in o.rotation_euler)
+        o.keyframe_insert("location", frame=frames); o.keyframe_insert("rotation_euler", frame=frames)
+        for fc in fcurves(o):
+            for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+    if hero_root:                                           # the hero cell itself floats gently
+        hero_root.keyframe_insert("rotation_euler", frame=1)
+        hero_root.rotation_euler.x += 0.6; hero_root.rotation_euler.z += 1.2
+        hero_root.keyframe_insert("rotation_euler", frame=frames)
+    return tube
+
+def _wall_point(rnd, spread, inset=0.12):
+    """Random point on the inner wall around the wound (respects the current squeeze)."""
+    R = VES["R"] * VES.get("sqk", 1.0); cs = VES["cs"]
+    x = VES["wound"].x + rnd.uniform(-spread, spread) * cs
+    a = rnd.uniform(-spread, spread) * cs / R             # angle 0 = the +Y wall, where the wound is
+    w_ = VES.get("wob")
+    rr = (VES["R"] * (w_(x, a) if w_ else 0.97)) * VES.get("sqk", 1.0) - inset * cs     # ON the wall surface
+    return __import__("mathutils").Vector((x, rr * math.cos(a), rr * math.sin(a)))
+
+def wound_mesh(cs, R, wob):
+    """Patch of vessel wall (world coords, same texture space as the tube) with a torn opening.
+    Basis = closed slit; shape key 'Open' = torn lips curling in + dark depth."""
+    import bmesh
+    A, B = 1.9 * cs, 0.85 * cs                     # opening half-length (X) / half-height (around the wall)
+    nx, nz = 64, 40; X0, Z0 = 2.4 * A, 2.4 * B
+    bm = bmesh.new(); cols = {}; vs = []; keys = []; wc = []
+    for j in range(nz + 1):
+        row = []
+        for i in range(nx + 1):
+            x = -X0 + 2 * X0 * i / nx; zz = -Z0 + 2 * Z0 * j / nz
+            a = zz / R; rw = R * wob(x, a) - 0.012 * cs
+            u, w = x / A, zz / B; r = math.hypot(u, w)
+            edge = 1.0 + 0.16 * math.sin(7.0 * u + 1.3) * math.cos(3.0 * w) + 0.09 * math.sin(17.0 * u + 4.0 * w)
+            if r < 0.82 * edge:                         # dark inside of the tear
+                t = r / (0.82 * edge); d = -0.55 * cs * math.sqrt(max(0.0, 1 - t * t)); kind = 0
+            elif r < 1.3 * edge:                        # torn raw lips, curled inward
+                t = (r - 0.82 * edge) / (0.48 * edge); d = 0.24 * cs * math.sin(math.pi * t) * (1.0 + 0.4 * math.sin(11 * u)); kind = 1
+            else: d = 0.0; kind = 2
+            sm_ = lambda e0, e1, x_: max(0.0, min(1.0, (x_ - e0) / (e1 - e0))) ** 2 * (3 - 2 * max(0.0, min(1.0, (x_ - e0) / (e1 - e0))))
+            deep = 1.0 - sm_(0.68 * edge, 0.9 * edge, r); lipw = max(0.0, 1.0 - abs(r - 1.02 * edge) / (0.32 * edge)) * (1 - deep)
+            wc.append((deep, lipw))
+            ca, sa = math.cos(a), math.sin(a)
+            open_p = (x, (rw + d) * ca, (rw + d) * sa)  # d<0 = into the wall, d>0 = into the vessel
+            slit_a = (zz * (0.06 if kind < 2 else 1.0) if kind < 2 else zz) / R
+            cb, sb = math.cos(slit_a), math.sin(slit_a); rb = R * wob(x, slit_a) - 0.012 * cs
+            v = bm.verts.new((x, rb * cb, rb * sb)); row.append(v); keys.append(open_p); cols[v] = kind
+        vs.append(row)
+    for j in range(nz):
+        for i in range(nx):
+            f = bm.faces.new((vs[j][i], vs[j][i + 1], vs[j + 1][i + 1], vs[j + 1][i]))
+            f.smooth = True
+    me = D.meshes.new("SS_WOUND"); bm.normal_update(); bm.to_mesh(me); bm.free()
+    ca_ = me.color_attributes.new("wcol", "FLOAT_COLOR", "POINT")
+    for i_, (dp_, lp_) in enumerate(wc): ca_.data[i_].color = (dp_, lp_, 0.0, 1.0)
+    old = D.materials.get("SS_WoundMat")
+    if old: D.materials.remove(old)
+    wm = D.materials["SS_VesselWall"].copy(); wm.name = "SS_WoundMat"     # same wall shader, blended to raw lips + dark depth
+    nt = wm.node_tree; b = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+    src = b.inputs["Base Color"].links[0].from_socket
+    at = nt.nodes.new("ShaderNodeVertexColor"); at.layer_name = "wcol"; sp_ = nt.nodes.new("ShaderNodeSeparateColor")
+    nt.links.new(at.outputs["Color"], sp_.inputs[0])
+    m1 = nt.nodes.new("ShaderNodeMix"); m1.data_type = "RGBA"; nt.links.new(sp_.outputs[1], m1.inputs["Factor"])
+    nt.links.new(src, m1.inputs[6]); m1.inputs[7].default_value = (0.95, 0.38, 0.36, 1)
+    m2 = nt.nodes.new("ShaderNodeMix"); m2.data_type = "RGBA"; nt.links.new(sp_.outputs[0], m2.inputs["Factor"])
+    nt.links.new(m1.outputs[2], m2.inputs[6]); m2.inputs[7].default_value = (0.035, 0.0, 0.004, 1)
+    nt.links.new(m2.outputs[2], b.inputs["Base Color"])
+    me.materials.append(wm)
+    o = D.objects.new("SS_FX_Gash", me)
+    o.shape_key_add(name="Basis", from_mix=False); sk = o.shape_key_add(name="Open", from_mix=False)
+    for p, co in zip(sk.data, keys): p.co = co
+    return o
+
+def bfx_cut(f0, f1):
+    """The wall tears open (slit -> ragged hole with raw pink edges) + blood leaks out."""
+    cs = VES["cs"]; C = coll("SS_VESSEL_ENV")
+    old = D.objects.get("SS_FX_Gash")
+    if old: D.objects.remove(old, do_unlink=True)
+    g = wound_mesh(cs, VES["R"], VES["wob"]); C.objects.link(g); g.parent = VES["tube"]
+    kb = g.data.shape_keys.key_blocks["Open"]
+    kb.value = 0.0; kb.keyframe_insert("value", frame=f0)
+    kb.value = 1.0; kb.keyframe_insert("value", frame=f0 + 9)
+    key_visibility(g, [(f0, VES["frames"] + 1)], True)
+    drops = principled_mat("SS_Blood", (0.35, 0.0, 0.01), rough=0.2)
+    particle_fx("SS_FX_Bleed", tuple(VES["wound"]), 0.3 * cs, f0, f0 + 40, 60, 0.4 * cs, 0.3 * cs, 0.0, 50, drops, 0.06 * cs, 0.5, drag=0.4)
+
+def vessel_clear_view(frames):
+    from mathutils import Vector
+    s = bpy.context.scene; cs = VES["cs"]
+    bpy.context.view_layer.update()                       # focus targets were just moved: refresh matrix_world first
+    mk = sorted([m for m in s.timeline_markers if m.camera], key=lambda m: m.frame)
+    shots = [(m.frame, (mk[k + 1].frame - 1) if k + 1 < len(mk) else frames, m.camera) for k, m in enumerate(mk)]
+    def path(o):
+        fc = {f.array_index: f for f in fcurves(o) if f.data_path == "location"}
+        return (lambda t: Vector([fc[a].evaluate(t) if a in fc else o.location[a] for a in range(3)])) if fc else (lambda t: o.location.copy())
+    cam_pos = {}
+    for f0, f1, cam in shots:
+        if cam.name in cam_pos: continue
+        cl = next((c for c in cam.constraints if c.type == "COPY_LOCATION" and c.target), None)
+        p = path(cam)
+        if cl is None or not (cam.name.startswith("SS_CAM_") and "HOOK" not in cl.target.name): cam_pos[cam.name] = None; continue
+        base = cl.target.matrix_world.translation.copy()
+        cam_pos[cam.name] = lambda t, p=p, base=base: base + p(t)
+        cam_pos[cam.name + "#tgt"] = base
+    for o in [o for o in D.objects if o.name.startswith("SS_FX_Flow_")]:
+        p = path(o); hide = []
+        for f0, f1, cam in shots:
+            cp = cam_pos.get(cam.name)
+            if cp is None: continue
+            tg = cam_pos.get(cam.name + "#tgt")
+            def blocks(t):
+                c_, q = cp(t), p(t)
+                if (q - c_).length < 1.7 * cs: return True
+                if tg is None or q is None: return False
+                seg = tg - c_; L2 = seg.length_squared
+                if L2 < 1e-9: return False
+                u = max(0.0, min(1.0, (q - c_).dot(seg) / L2))      # in the line of sight to what the shot is about
+                return u < 0.92 and (c_ + seg * u - q).length < 0.9 * cs
+            if any(blocks(t) for t in range(f0, f1 + 1, 3)): hide.append((f0, f1 + 1))
+        if hide:
+            vis, cur = [], 1
+            for a, b in hide:
+                if a > cur: vis.append((cur, a))
+                cur = b
+            vis.append((cur, frames + 2))
+            key_visibility(o, vis, True)
+    # story cells (donors + their antibodies) are the subject: hide one only while it sits right in front of the lens
+    for d in VES.get("donors", []):
+        o = d["o"]; p = path(o); hide = []
+        for f0, f1, cam in shots:
+            cp = cam_pos.get(cam.name)
+            if cp is None: continue
+            if any((p(t) - cp(t)).length < 2.3 * cs for t in range(f0, f1 + 1, 3)): hide.append((f0, f1 + 1))
+        if not hide: continue
+        for ob in [o] + [ab for ab, _off in d.get("abs", [])]:
+            hfc = [fc for fc in fcurves(ob) if fc.data_path in ("hide_render", "hide_viewport")]
+            st = next((t for t in range(1, frames + 3) if hfc and hfc[0].evaluate(t) < 0.5), 1)
+            for fc in hfc:
+                try: fc.keyframe_points.clear()
+                except Exception: pass
+            vis, cur = [], st
+            for a_, b_ in hide:
+                if b_ <= cur: continue
+                if a_ > cur: vis.append((cur, a_))
+                cur = b_
+            vis.append((cur, frames + 2))
+            key_visibility(ob, vis, True)
+
+def bfx_squeeze(f0, f1):
+    """Vessel constricts (vasoconstriction): the tube narrows to 85% over ~1 s and stays."""
+    t = VES["tube"]; k = 0.85
+    t.keyframe_insert("scale", frame=1); t.keyframe_insert("scale", frame=f0)
+    t.scale = (1.0, k, k); t.keyframe_insert("scale", frame=f0 + 30); t.scale = (1, 1, 1)
+    VES["sqk"] = k
+    VES["wound"] = VES["wound"] * k                       # the wound patch is parented to the tube, it squeezes with it
+
+def platelet_active_mesh(name, seed):
+    """Own mesh per platelet: smooth lens-shaped disc; shape key 'Active' grows 7-10 pseudopod spikes."""
+    from mathutils import Vector
+    me = _icosphere_mesh("SS_PL_ico4", 4).copy(); me.name = name
+    for v in me.vertices: v.co = Vector((v.co.x, v.co.y, v.co.z * 0.38))
+    for p in me.polygons: p.use_smooth = True
+    m = D.materials.get("SS_PlateletGlow")
+    if m is None:
+        m = _mat_cell("SS_PlateletGlow", (0.98, 0.8, 0.5), rough=0.3, sss=0.45)
+        b = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        _sock(b, ["Emission Color", "Emission"], (1.0, 0.78, 0.45, 1)); _sock(b, ["Emission Strength"], 0.35)
+    me.materials.clear(); me.materials.append(m)
+    o = D.objects.new(name, me)
+    o.shape_key_add(name="Basis", from_mix=False); sk = o.shape_key_add(name="Active", from_mix=False)
+    rnd = random.Random(seed); dirs = []
+    for _ in range(rnd.randint(7, 10)):
+        a = rnd.uniform(0, 2 * math.pi); dirs.append((Vector((math.cos(a), math.sin(a), rnd.uniform(-0.25, 0.25))).normalized(), rnd.uniform(0.55, 1.05)))
+    for p, v in zip(sk.data, me.vertices):
+        n = Vector((v.co.x, v.co.y, v.co.z / 0.38)).normalized(); co = v.co.copy() * 1.1
+        for d, L in dirs:
+            t = n.dot(d)
+            if t > 0.95:                                    # thin, soft-tipped pseudopods (not shards)
+                q = (t - 0.95) / 0.05; co += d * L * (q * q * (3 - 2 * q))
+        p.co = co
+    sub = o.modifiers.new("Smooth", "SUBSURF"); sub.levels = 1; sub.render_levels = 2
+    return o
+
+def bfx_platelets(f0, f1):
+    """Platelets ride in with the blood flow, hit the torn wall, stick, then sprout spiky arms (activated)."""
+    from mathutils import Vector
+    cs = VES["cs"]; rnd = random.Random(f0); C = coll("SS_VESSEL_ENV")
+    n0 = len([o for o in C.objects if o.name.startswith("SS_FX_Plt_")])
+    N = 26
+    for i in range(N):
+        o = platelet_active_mesh("SS_FX_Plt_%02d" % (n0 + i), f0 + i); C.objects.link(o)
+        s0 = 0.17 * cs * rnd.uniform(0.85, 1.15); o.scale = (s0,) * 3
+        tgt = _wall_point(rnd, 1.25, 0.12)
+        start = tgt + Vector((-rnd.uniform(5, 9) * cs, -rnd.uniform(1.2, 3.0) * cs, rnd.uniform(-1.5, 1.5) * cs))
+        arrive = int(f0 + (f1 - f0) * (0.15 + 0.75 * i / N))
+        key_visibility(o, [(max(1, f0 - 2), VES["frames"] + 1)], True)
+        o.location = start; o.keyframe_insert("location", frame=max(1, f0 - 2))
+        o.location = tgt; o.keyframe_insert("location", frame=arrive)
+        o.rotation_euler = (rnd.uniform(0, 6), rnd.uniform(0, 6), 0); o.keyframe_insert("rotation_euler", frame=max(1, f0 - 2))
+        o.rotation_euler.z += 3.0; o.keyframe_insert("rotation_euler", frame=arrive)
+        kb = o.data.shape_keys.key_blocks["Active"]
+        kb.value = 0.0; kb.keyframe_insert("value", frame=arrive)
+        kb.value = 1.0; kb.keyframe_insert("value", frame=arrive + 16)
+
+def bfx_fibrin(f0, f1):
+    """Fibrin threads shoot across the wound one by one and weave a net (bevel grows 0 -> 1)."""
+    from mathutils import Vector
+    cs = VES["cs"]; rnd = random.Random(f0 + 5); C = coll("SS_VESSEL_ENV")
+    m = principled_mat("SS_Fibrin", (0.98, 0.9, 0.72), rough=0.25, emit=(1.0, 0.85, 0.6), emit_strength=1.1)
+    _sock(next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Sheen Weight", "Sheen"], 0.6)
+    n0 = len([o for o in C.objects if o.name.startswith("SS_FX_Fib_")])
+    NF = 44
+    for i in range(NF):
+        a = _wall_point(rnd, 1.7, 0.04); b = _wall_point(rnd, 1.7, 0.04)
+        sag = -rnd.uniform(0.15, 0.55) * cs
+        pts = [a.lerp(b, t) + Vector((rnd.uniform(-0.12, 0.12) * cs, sag * math.sin(math.pi * t), rnd.uniform(-0.12, 0.12) * cs))
+               for t in (0.0, 0.33, 0.66, 1.0)]
+        pts[0], pts[-1] = a, b
+        cu = D.curves.new("SS_FX_Fib_%02d" % (n0 + i), "CURVE"); cu.dimensions = "3D"
+        cu.bevel_depth = 0.011 * cs; cu.bevel_resolution = 3
+        sp = cu.splines.new("BEZIER"); sp.bezier_points.add(len(pts) - 1)
+        for bp, p in zip(sp.bezier_points, pts):
+            bp.co = p; bp.handle_left_type = bp.handle_right_type = "AUTO"
+        cu.materials.append(m)
+        o = D.objects.new(cu.name, cu); C.objects.link(o)
+        st = int(f0 + (f1 - f0) * 0.8 * i / NF)
+        cu.bevel_factor_end = 0.0; cu.keyframe_insert("bevel_factor_end", frame=st)
+        cu.bevel_factor_end = 1.0; cu.keyframe_insert("bevel_factor_end", frame=st + 14)
+
+def bfx_trap(f0, f1):
+    """A few red cells drift into the fibrin net at the wound and get stuck there."""
+    from mathutils import Vector
+    cs = VES["cs"]; rnd = random.Random(f0 + 9); C = coll("SS_VESSEL_ENV"); me = rbc_mesh()
+    for i in range(8):
+        o = D.objects.new("SS_FX_Trap_%02d" % i, me); C.objects.link(o); o.scale = (cs * 0.95,) * 3
+        tgt = _wall_point(rnd, 1.8, rnd.uniform(0.4, 0.9))
+        start = tgt + Vector((-rnd.uniform(4, 8) * cs, -rnd.uniform(1, 3) * cs, rnd.uniform(-1.5, 1.5) * cs))
+        arrive = int(f0 + (f1 - f0) * (0.3 + 0.6 * i / 8))
+        key_visibility(o, [(max(1, f0 - 2), VES["frames"] + 1)], True)
+        o.location = start; o.keyframe_insert("location", frame=max(1, f0 - 2))
+        o.location = tgt; o.keyframe_insert("location", frame=arrive)
+        o.rotation_euler = (rnd.uniform(0, 6), rnd.uniform(0, 6), rnd.uniform(0, 6)); o.keyframe_insert("rotation_euler", frame=f0)
+        o.rotation_euler.x += 1.5; o.keyframe_insert("rotation_euler", frame=arrive)
+
+def vessel_clamp(cam, tgt, k=0.72):
+    """Keep every camera key inside the vessel tube (radial distance from the X axis <= k * R)."""
+    lim = VES["R"] * VES.get("sqk", 1.0) * k; base = tgt.location
+    fcs = {fc.array_index: fc for fc in fcurves(cam) if fc.data_path == "location"}
+    if len(fcs) < 3: return
+    for n in range(len(fcs[0].keyframe_points)):
+        off = [fcs[a].keyframe_points[n].co[1] for a in range(3)]
+        y, z = base.y + off[1], base.z + off[2]; r = math.hypot(y, z)
+        if r <= lim: continue
+        sc = lim / r                                       # pull the camera radially back into the tube
+        for a, new in ((1, y * sc - base.y), (2, z * sc - base.z)):
+            kp = fcs[a].keyframe_points[n]; d = new - kp.co[1]
+            kp.co[1] += d; kp.handle_left[1] += d; kp.handle_right[1] += d
+
+def bfx_breakoff(f0, f1):
+    """A chunk of the clot (downstream side) tears loose and is carried away by the blood flow (embolus)."""
+    from mathutils import Vector
+    cs = VES["cs"]; w = VES["wound"]
+    parts = [o for o in D.objects if o.name.startswith(("SS_FX_Trap_", "SS_FX_Plt_"))]
+    s = bpy.context.scene
+    def pos(o, f):
+        s.frame_set(f); return o.matrix_world.translation.copy()
+    chunk = sorted(parts, key=lambda o: -(pos(o, f0).x - w.x))[:9]          # the downstream edge of the clot
+    fib = [o for o in D.objects if o.name.startswith("SS_FX_Fib_")][:6]
+    t0 = f0 + int((f1 - f0) * 0.25)
+    drift = Vector((7.0 * cs, -2.2 * cs, 0.4 * cs))
+    for o in chunk + fib:
+        p0 = o.location.copy(); o.keyframe_insert("location", frame=t0)
+        o.location = p0 + drift * 0.15; o.keyframe_insert("location", frame=t0 + 8)            # rips loose
+        o.location = p0 + drift; o.keyframe_insert("location", frame=f1 + 20)                # swept away downstream
+        o.rotation_euler.x += 1.2; o.keyframe_insert("rotation_euler", frame=f1 + 20)
+    s.frame_set(1)
+
+BODY_FX = {"cut": bfx_cut, "squeeze": bfx_squeeze, "platelets": bfx_platelets, "fibrin": bfx_fibrin, "trap": bfx_trap,
+           "breakoff": bfx_breakoff, "transfuse": bfx_transfuse, "antibodies": bfx_antibodies, "clump": bfx_clump, "burst": bfx_burst}
+
+def fx_glow(f0, f1, c, s):
+    ld, o = _light("SS_FX_Glow_%d" % f0, "POINT", c, (1.0, 0.35, 0.08), 0.3 * s)
+    ld.animation_data_clear(); peak = 400.0 * max(s, 0.1) ** 2
+    ld.energy = 0; ld.keyframe_insert("energy", frame=1); ld.keyframe_insert("energy", frame=max(1, f0 - 1))
+    k = 0
+    for fr in range(f0, f1, 8):
+        ld.energy = peak * (1.0 if k % 2 == 0 else 0.45); ld.keyframe_insert("energy", frame=fr); k += 1
+    ld.energy = 0; ld.keyframe_insert("energy", frame=f1 + 2)
+
+def cam_noise(cam, strength, scale, f0=None, f1=None):
+    for fc in fcurves(cam):
+        if fc.data_path != "location": continue
+        m = fc.modifiers.new("NOISE"); m.strength = strength; m.scale = scale; m.phase = random.uniform(0, 100)
+        if f0 is not None and f1 > f0:
+            m.use_restricted_range = True; m.frame_start = f0; m.frame_end = f1
+            m.blend_in = min(2, (f1 - f0) / 2); m.blend_out = min(8, (f1 - f0) / 2)
+
+def fx_shake(cam, f0, f1, s):
+    cam_noise(cam, 0.03 * s, 1.5, f0, min(f1, f0 + 16))
+
+def fx_punch(cam, f0):
+    cd = cam.data; base = cd.lens
+    cd.lens = base * 0.8; cd.keyframe_insert("lens", frame=f0)
+    cd.lens = base; cd.keyframe_insert("lens", frame=f0 + 6)
+
+def xray_mat():
+    m = D.materials.get("SS_XRay") or D.materials.new("SS_XRay")
+    try: m.use_nodes = True
+    except Exception: pass
+    nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); lw = nt.nodes.new("ShaderNodeLayerWeight")
+    lw.inputs["Blend"].default_value = 0.2
+    em = nt.nodes.new("ShaderNodeEmission"); em.inputs["Color"].default_value = (0.2, 0.55, 1.0, 1); em.inputs["Strength"].default_value = 1.4
+    tr = nt.nodes.new("ShaderNodeBsdfTransparent"); mx = nt.nodes.new("ShaderNodeMixShader")
+    pw = nt.nodes.new("ShaderNodeMath"); pw.operation = "POWER"; pw.inputs[1].default_value = 2.5     # see-through middle, glowing edges
+    lk(lw.outputs["Facing"], pw.inputs[0]); lk(pw.outputs[0], mx.inputs[0]); lk(tr.outputs[0], mx.inputs[1]); lk(em.outputs[0], mx.inputs[2])
+    lk(mx.outputs[0], out.inputs["Surface"])
+    try: m.surface_render_method = "BLENDED"
+    except Exception:
+        try: m.blend_method = "BLEND"
+        except Exception: pass
+    m.use_backface_culling = False
+    return m
+
+def key_visibility(o, ranges, visible_in_ranges):
+    def put(f, vis):
+        o.hide_render = not vis; o.hide_viewport = not vis
+        o.keyframe_insert("hide_render", frame=f); o.keyframe_insert("hide_viewport", frame=f)
+    put(1, not visible_in_ranges)
+    for a, b in ranges:
+        put(a, visible_in_ranges); put(b, not visible_in_ranges)
+
+def fx_xray(root, ranges):
+    gm = xray_mat(); G = coll("SS_FX")
+    for o in body_meshes(root):
+        g = D.objects.get("XR_" + o.name)
+        if g is None:
+            g = o.copy(); g.name = "XR_" + o.name; G.objects.link(g); g.animation_data_clear()
+        if len(g.material_slots) == 0: g.data.materials.append(None)
+        for sl in g.material_slots: sl.link = "OBJECT"; sl.material = gm
+        key_visibility(g, ranges, True); key_visibility(o, ranges, False)
+    for o in inside_objects(root):
+        key_visibility(o, ranges, True)
+
+def _arc_table(fn, total, n=2000):
+    xs = [total * i / n for i in range(n + 1)]; pts = [(x, fn(x)) for x in xs]; acc = [0.0]
+    for i in range(1, len(pts)):
+        acc.append(acc[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+    def at(s):
+        s = max(0.0, min(s, acc[-1]))
+        lo, hi = 0, len(acc) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if acc[mid] < s: lo = mid
+            else: hi = mid
+        t = 0 if acc[hi] == acc[lo] else (s - acc[lo]) / (acc[hi] - acc[lo])
+        return (pts[lo][0] + (pts[hi][0] - pts[lo][0]) * t, pts[lo][1] + (pts[hi][1] - pts[lo][1]) * t)
+    return at
+
+def fx_slither(root, f0, f1, flip=False, travel_k=0.85):
+    """Long body follows an S-shaped path (Curve modifier) while it moves forward. Returns info dict or None."""
+    meshes = body_meshes(root)
+    if not meshes: return None
+    vl = bpy.context.view_layer; vl.update()
+    mn, mx = bbox_world(meshes)
+    if (mx.y - mn.y) > (mx.x - mn.x): root.rotation_euler.z += math.pi / 2
+    if flip: root.rotation_euler.z += math.pi
+    vl.update(); mn, mx = bbox_world(meshes)
+    ctr = (mn + mx) / 2; root.location.x -= ctr.x; root.location.y -= ctr.y
+    vl.update(); mn, mx = bbox_world(meshes)
+    L = max(mx.x - mn.x, 0.05); travel = travel_k * L; A = 0.045 * L; lam = 0.55 * L; margin = 0.1 * L
+    total = L + travel + 2 * margin; x0 = mn.x - margin
+    def yfun(x): return A * min(1.0, x / (margin + 0.3 * L)) * math.sin(2 * math.pi * x / lam)
+    cu = D.curves.get("SS_PATH") or D.curves.new("SS_PATH", "CURVE"); cu.dimensions = "3D"; cu.splines.clear()
+    for a, v in (("twist_mode", "Z_UP"), ("use_path", True), ("use_stretch", False), ("use_deform_bounds", False)):
+        try: setattr(cu, a, v)
+        except Exception: pass
+    n = 90; sp = cu.splines.new("BEZIER"); sp.bezier_points.add(n - 1)
+    for i, bp in enumerate(sp.bezier_points):
+        x = total * i / (n - 1); bp.co = (x, yfun(x), 0.0); bp.handle_left_type = bp.handle_right_type = "AUTO"
+    path = D.objects.get("SS_PATH") or D.objects.new("SS_PATH", cu)
+    if path.name not in coll("SS_FX").objects: coll("SS_FX").objects.link(path)
+    path.location = (x0, 0, 0); path.hide_render = True
+    try: path.hide_set(True)          # eye-hide only: the Curve modifier still needs it evaluated
+    except Exception: pass
+    targets = meshes + [o for o in inside_objects(root) if o.type == "MESH"]
+    for o in targets:
+        md = o.modifiers.get("SS_Slither") or o.modifiers.new("SS_Slither", "CURVE")
+        md.object = path; md.deform_axis = "POS_X"
+    base_x = root.location.x
+    root.keyframe_insert("location", index=0, frame=f0)
+    root.location.x = base_x + travel; root.keyframe_insert("location", index=0, frame=f1)
+    root.location.x = base_x
+    for fc in fcurves(root):
+        if fc.data_path == "location":
+            for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+    # self-check: does the body really move along the path? if not, flip the bounds option and test again
+    sc = bpy.context.scene; keep = sc.frame_current
+    def moved():
+        sc.frame_set(f0); a, _ = bbox_world(meshes, True); sc.frame_set(f1); b, _ = bbox_world(meshes, True)
+        return (b.x - a.x) if a and b else 0.0
+    ok = moved() > 0.4 * travel
+    if not ok:
+        try: cu.use_deform_bounds = not cu.use_deform_bounds; ok = moved() > 0.4 * travel
+        except Exception: pass
+    if not ok:                                         # fallback: plain forward glide, no path bending
+        for o in targets:
+            md = o.modifiers.get("SS_Slither")
+            if md: o.modifiers.remove(md)
+    sc.frame_set(keep)
+    at = _arc_table(yfun, total) if ok else (lambda s_: (s_, 0.0))
+    return {"path": path, "x0": x0, "L": L, "travel": travel, "margin": margin, "at": at, "ok": ok,
+            "zmid": (mn.z + mx.z) / 2, "h": mx.z - mn.z, "f0": f0, "f1": f1}
+
+def slither_point(info, t, along=0.97):
+    """World point on the body (0 = tail, 1 = head) at progress t (0..1)."""
+    s = info["margin"] + along * info["L"] + info["travel"] * t
+    x, y = info["at"](s)
+    return (info["x0"] + x, y, info["zmid"])
+
+def place_prop_by_path(proot, info):
+    """Put the first prop right beside the path where the head starts, so the body rubs along it."""
+    bpy.context.view_layer.update()
+    pm = [o for o in proot.children_recursive if o.type == "MESH"]
+    if not pm: return
+    mn, mx = bbox_world(pm)
+    half_y = (mx.y - mn.y) / 2; ctr = (mn + mx) / 2
+    s = info["margin"] + info["L"] * 1.02
+    x, y = info["at"](s)
+    thick = max(info["h"], 0.005)
+    tx, ty = info["x0"] + x + (mx.x - mn.x) * 0.25, y + 0.045 * info["L"] + 0.6 * thick + half_y
+    proot.location.x += tx - ctr.x; proot.location.y += ty - ctr.y; proot.location.z += -mn.z
+
+def ghost_target(info):
+    g = D.objects.get("SS_GHOST") or D.objects.new("SS_GHOST", None)
+    if g.name not in coll("SS_CAMERAS").objects: coll("SS_CAMERAS").objects.link(g)
+    sx, sy = info["at"](info["margin"] + info["L"] * 0.5)
+    g.location = (info["x0"] + sx, sy, info["zmid"])
+    return g
+
+def oldskin_mat():
+    return principled_mat("SS_OldSkin", (0.8, 0.76, 0.64), rough=0.45, alpha=0.6, transmission=0.25)
+
+def fx_shed(root, info):
+    """Old skin = inflated, slightly open-fronted copy that stays where the snake started; the body crawls out of it."""
+    import numpy as np
+    sroot = D.objects.get("ROOT_OLDSKIN") or D.objects.new("ROOT_OLDSKIN", None)
+    if sroot.name not in coll("SS_FX").objects: coll("SS_FX").objects.link(sroot)
+    sc = bpy.context.scene; keep = sc.frame_current; sc.frame_set(1); bpy.context.view_layer.update()
+    sroot.matrix_world = root.matrix_world.copy()
+    gm = oldskin_mat(); thick = max(info["h"], 0.002)
+    for o in body_meshes(root):
+        nm = "OLD_" + o.name
+        if nm in D.objects: continue
+        sh = o.copy(); sh.data = o.data.copy(); sh.name = nm; sh.animation_data_clear()
+        coll("SS_FX").objects.link(sh)
+        sh.parent = sroot; sh.matrix_parent_inverse = o.matrix_parent_inverse.copy()
+        for md in list(sh.modifiers): sh.modifiers.remove(md)
+        nv = len(sh.data.vertices)
+        if nv:
+            co = np.empty(nv * 3, dtype=np.float32); sh.data.vertices.foreach_get("co", co); co = co.reshape(-1, 3)
+            M = np.array(o.matrix_world); wx = co @ M[0, :3] + M[0, 3]
+            cut = wx.max() - 0.04 * (wx.max() - wx.min())
+            vg = sh.vertex_groups.new(name="keep"); vg.add([int(i) for i in np.nonzero(wx < cut)[0]], 1.0, "REPLACE")
+            mk = sh.modifiers.new("Open", "MASK"); mk.vertex_group = "keep"
+        dp = sh.modifiers.new("Inflate", "DISPLACE"); dp.strength = 0.07 * thick; dp.mid_level = 0.0
+        if info.get("ok"):
+            cv = sh.modifiers.new("Path", "CURVE"); cv.object = info["path"]; cv.deform_axis = "POS_X"
+        if len(sh.material_slots) == 0: sh.data.materials.append(None)
+        for sl in sh.material_slots: sl.link = "OBJECT"; sl.material = gm
+    sc.frame_set(keep)
+
+def polish(cams, cam_size, hero, punch_frames):
+    """Zack-style finish: cool rim light behind the subject + subtle handheld drift + snap zoom on chosen cuts."""
+    p = S()
+    if not D.objects.get("SS_RIM"):
+        ld = D.lights.new("SS_RIM", "AREA"); ld.energy = 120.0 * (cam_size + 0.3) ** 2; ld.color = (0.65, 0.78, 1.0); ld.size = 0.6 * cam_size + 0.2
+        o = D.objects.new("SS_RIM", ld); coll("SS_LIGHTS").objects.link(o)
+        o.location = (hero.location.x - 1.1 * cam_size, hero.location.y + 1.4 * cam_size, hero.location.z + 0.9 * cam_size)
+        tr = o.constraints.new("TRACK_TO"); tr.target = hero; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+    if p.handheld:
+        for c in cams: cam_noise(c, 0.004 * cam_size, 28)
+    for cam, f0 in punch_frames: fx_punch(cam, f0)
+
+# --------------------------------------------------------------------------------------
+# 6) AUTO CHECK (bina AI "screenshot dekhna"): har shot ke 3 frame check + auto fix
+# --------------------------------------------------------------------------------------
+
+def _scale_cam(cam, k):
+    for fc in fcurves(cam):
+        if fc.data_path != "location": continue
+        for kp in fc.keyframe_points:
+            kp.co[1] *= k; kp.handle_left[1] *= k; kp.handle_right[1] *= k
+
+def _raise_cam(cam, dz):
+    for fc in fcurves(cam):
+        if fc.data_path == "location" and fc.array_index == 2:
+            for kp in fc.keyframe_points:
+                kp.co[1] += dz; kp.handle_left[1] += dz; kp.handle_right[1] += dz
+
+def _visible_twins(objs):
+    """During x-ray shots the real mesh is hidden and its XR_ copy is shown: measure whatever is visible."""
+    out = []
+    for o in objs:
+        if o.hide_viewport:
+            tw = D.objects.get("XR_" + o.name)
+            if tw is not None and not tw.hide_viewport: out.append(tw)
+        else:
+            out.append(o)
+    return out
+
+def _sample_points(objs, n=500):
+    import numpy as np
+    dg = bpy.context.evaluated_depsgraph_get(); chunks = []
+    for o in objs:
+        oe = o.evaluated_get(dg); me = getattr(oe, "data", None)
+        if me is None or not hasattr(me, "vertices") or len(me.vertices) == 0: continue
+        nv = len(me.vertices); co = np.empty(nv * 3, dtype=np.float32); me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)[::max(1, nv // n)]
+        M = np.array(oe.matrix_world, dtype=np.float64)
+        chunks.append(co @ M[:3, :3].T + M[:3, 3])
+    return np.concatenate(chunks) if chunks else None
+
+def _blocked(scene, cp, pts, hero_objs):
+    """Ray from camera to the hero: is something else (building, prop, wall) in the way? FX/ground are ignored."""
+    import numpy as np
+    from mathutils import Vector
+    dg = bpy.context.evaluated_depsgraph_get()
+    hero_names = {o.name for o in hero_objs} | {"XR_" + o.name for o in hero_objs}
+    tgt = Vector(np.median(pts, axis=0).tolist()); orig = Vector(cp)
+    d = tgt - orig; dist = d.length
+    if dist < 1e-4: return False
+    d.normalize(); travelled = 0.0
+    for _ in range(12):
+        hit, loc, nrm, idx, ob, mat = scene.ray_cast(dg, orig, d, distance=dist - travelled - 1e-3)
+        if not hit or ob is None: return False
+        n = ob.name
+        if n in hero_names or n.startswith(("SS_FX", "SS_GROUND", "OLD_")) or ob.get("ss_inside"):
+            step = (loc - orig).length + 1e-3; orig = loc + d * 1e-3; travelled += step
+            if n in hero_names: return False                  # reached the hero first: clear view
+            continue
+        return True
+    return False
+
+def auto_check(fix=True, passes=3):
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector
+    s = bpy.context.scene; p = S()
+    root = D.objects.get(p.hero_root) if p.hero_root else None
+    objs = body_meshes(root) + [o for o in D.objects if o.name.startswith("OLD_") and o.type == "MESH"]
+    ground = D.objects.get("SS_GROUND"); gz = ground.matrix_world.translation.z if ground else -1e9
+    markers = sorted([m for m in s.timeline_markers], key=lambda m: m.frame)
+    thin = max(p.cam_size / 6.0, 0.005)
+    keep = s.frame_current; log = []; nfix = 0; issues = []
+    for pas in range(passes):
+        issues = []
+        for i, m in enumerate(markers):
+            cam = m.camera
+            if cam is None: issues.append((m.name, "camera nahi laga", None, None)); continue
+            f_end = markers[i + 1].frame - 1 if i + 1 < len(markers) else s.frame_end
+            for fr in (m.frame + 2, (m.frame + f_end) // 2, max(m.frame, f_end - 1)):
+                s.frame_set(fr)
+                cp = cam.matrix_world.translation
+                if cp.z < gz + 0.2 * thin:
+                    issues.append((m.name, "f%d camera zameen ke neeche" % fr, cam, "low")); break
+                ctgt = next((cn.target for cn in cam.constraints if cn.type == "COPY_LOCATION" and cn.target), None)
+                if ctgt is not None and ctgt.name.startswith(("SS_FOCUS", "SS_GHOST")): continue
+                vis = _visible_twins(objs)
+                pts = _sample_points(vis) if vis else None
+                if pts is None or not len(pts): continue
+                import numpy as np
+                dmin = float(np.min(np.linalg.norm(pts - np.array(cp), axis=1)))
+                if _blocked(s, cp, pts, objs):
+                    issues.append((m.name, "f%d hero ke aage deewar/building aa rahi hai" % fr, cam, "blocked")); break
+                if dmin < 0.6 * thin:
+                    issues.append((m.name, "f%d camera hero ke andar/bahut paas" % fr, cam, "inside")); break
+                pr = [world_to_camera_view(s, cam, Vector(q)) for q in pts[::max(1, len(pts) // 300)]]
+                front = [q for q in pr if q.z > 0]
+                if not front:
+                    issues.append((m.name, "f%d hero camera ke peeche" % fr, cam, "behind")); break
+                inside = [q for q in front if 0 <= q.x <= 1 and 0 <= q.y <= 1]
+                if not inside:
+                    issues.append((m.name, "f%d hero frame se bahar" % fr, cam, "far")); break
+                area = (max(q.x for q in inside) - min(q.x for q in inside)) * (max(q.y for q in inside) - min(q.y for q in inside))
+                if area < 0.02 and len(inside) > 0.9 * len(front):
+                    issues.append((m.name, "f%d hero bahut chhota (%.0f%%)" % (fr, area * 100), cam, "far")); break
+                if ground and float(pts[:, 2].min()) < gz - 0.3 * thin and "SS_Slither" not in objs[0].modifiers:
+                    issues.append((m.name, "f%d hero zameen mein dhansa" % fr, None, "sunk")); break
+        if pas == 0: log += ["- %s: %s" % (a, b) for a, b, c, d in issues]
+        if not issues or not fix: break
+        done = set()
+        for name, msg, cam, kind in issues:
+            if cam is not None and cam.name in done: continue
+            if cam is not None: done.add(cam.name)
+            if kind == "far": _scale_cam(cam, 0.72); nfix += 1
+            elif kind == "inside": _scale_cam(cam, 1.5); nfix += 1
+            elif kind == "blocked": _scale_cam(cam, 0.65); nfix += 1
+            elif kind == "behind": _scale_cam(cam, -1.0); nfix += 1
+            elif kind == "low": _raise_cam(cam, 0.6 * thin); nfix += 1
+            elif kind == "sunk" and root:
+                pts = _sample_points(_visible_twins(objs)); root.location.z += (gz - float(pts[:, 2].min())); nfix += 1
+    s.frame_set(keep)
+    plan = current_plan() or {}
+    for sh in plan.get("shots", []):
+        d = float(sh.get("end", 0)) - float(sh.get("start", 0))
+        if d < 0.9 or d > 3.5: log.append("- shot %.1fs: %.1fs lamba (Zack style ~1-3s)" % (float(sh.get("start", 0)), d))
+    for im in D.images:
+        if im.source == "FILE" and not im.packed_file and im.filepath and not os.path.exists(bpy.path.abspath(im.filepath)):
+            log.append("- texture missing: " + im.filepath)
+    left = ["- %s: %s" % (a, b) for a, b, c, d in issues] if fix else []
+    txt = ("AUTO CHECK\nMile: %d  |  Auto-fix kiye: %d  |  Bache: %d\n\nMile the:\n%s\n\nAbhi bhi bache:\n%s\n"
+           % (len(log), nfix, len(left), "\n".join(log) or "- kuch nahi, sab theek", "\n".join(left) or "- kuch nahi"))
+    text_block("SS_CHECK", txt)
+    return len(log), nfix, len(left)
+
+# ---------------- DEEP CHECK: render every shot, look at the pixels, find weak frames and fix them ----------------
+_SS_CHECKING = [False]
+
+def _chk_render(s, fr, path, pct=25):
+    """Small EEVEE still of one frame (final look: lights, compositor) -> numpy RGB (H, W, 3) in 0..1."""
+    import numpy as np
+    r = s.render; s.frame_set(fr)
+    r.filepath = path
+    bpy.ops.render.render(write_still=True, scene=s.name)
+    im = bpy.data.images.load(path, check_existing=False)
+    w, h = im.size; a = np.empty(w * h * 4, dtype=np.float32); im.pixels.foreach_get(a)
+    D.images.remove(im)
+    return a.reshape(h, w, 4)[::-1, :, :3]
+
+def _chk_metrics(img):
+    import numpy as np
+    y = img[..., 0] * 0.2126 + img[..., 1] * 0.7152 + img[..., 2] * 0.0722
+    h, w = y.shape
+    lap = np.abs(4 * y[1:-1, 1:-1] - y[:-2, 1:-1] - y[2:, 1:-1] - y[1:-1, :-2] - y[1:-1, 2:])
+    hh, ww = lap.shape; c = lap[hh // 4: 3 * hh // 4, ww // 4: 3 * ww // 4]
+    edge = np.concatenate([lap[: hh // 6].ravel(), lap[-hh // 6:].ravel()])
+    return dict(mean=float(y.mean()), std=float(y.std()), clip=float((y > 0.97).mean()), black=float((y < 0.02).mean()),
+                sharp_c=float(c.mean()), sharp_e=float(edge.mean() + 1e-6), y=y)
+
+def _chk_subject(cam):
+    tr = next((c.target for c in cam.constraints if c.type in ("TRACK_TO", "DAMPED_TRACK") and c.target), None)
+    return tr or cam.data.dof.focus_object
+
+def _top(o):
+    while o is not None and o.parent is not None: o = o.parent
+    return o
+
+def _chk_fill_light(cam, f0, f1, dist):
+    nm = "SS_CHK_Fill_" + cam.name[-2:]
+    lo = D.objects.get(nm)
+    if lo is None:
+        ld = D.lights.new(nm, "AREA"); ld.size = max(0.3, dist * 0.6); ld.color = (1.0, 0.95, 0.9)
+        lo = D.objects.new(nm, ld); coll("SS_LIGHTS").objects.link(lo); lo.parent = cam; lo.location = (0.0, 0.15 * dist, 0.0)
+    lo.data.energy = lo.data.energy * 1.8 if lo.data.energy > 1 else 35.0 * dist * dist
+    key_visibility(lo, [(f0, f1 + 1)], True)
+    return lo
+
+def _chk_exposure(s, f0, f1, delta):
+    vs = s.view_settings
+    def val(f):
+        fc = next((c for c in fcurves(s) if c.data_path == "view_settings.exposure"), None)
+        return fc.evaluate(f) if fc else vs.exposure
+    a, b = f0 + 6, max(f0 + 7, f1 - 1)
+    pre, post = val(a - 1), val(b + 1)
+    for f, v in ((a - 1, pre), (a, val(a) + delta), (b, val(b) + delta), (b + 1, post)):
+        vs.exposure = v; s.keyframe_insert("view_settings.exposure", frame=f)
+
+def _chk_push(cam, f0, f1, k=0.85):
+    """Static shot: add a slow push-in over the shot (camera offset scales towards its target)."""
+    fc = {c.array_index: c for c in fcurves(cam) if c.data_path == "location"}
+    if not fc: return
+    for i in range(3):
+        kps = [kp for kp in fc[i].keyframe_points if f0 - 1 <= kp.co.x <= f1 + 1] if i in fc else []
+        if len(kps) >= 2: kps[-1].co.y *= k; kps[-1].handle_left.y *= k; kps[-1].handle_right.y *= k
+        if i in fc: fc[i].update()
+
+def _vision_review(path):
+    """Optional: if a free local vision model runs in Ollama (llava / moondream / llama3.2-vision), ask it to grade the frame."""
+    import base64
+    try:
+        tags = http_json("http://localhost:11434/api/tags")
+        mdl = next((m["name"] for m in tags.get("models", []) if re.search(r"llava|moondream|vision|bakllava|minicpm-v|gemma3", m["name"])), None)
+        if not mdl: return None
+        b64 = base64.b64encode(open(path, "rb").read()).decode()
+        body = json.dumps({"model": mdl, "stream": False, "images": [b64], "prompt":
+                           "You review frames of a 3D animated YouTube Short in the style of Zack D Films. Score this frame 1-10 and list "
+                           "its 3 biggest visual problems in under 40 words (lighting, framing, clarity, character pose, background)."}).encode()
+        req = urllib.request.Request("http://localhost:11434/api/generate", data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=90) as r: return json.loads(r.read().decode()).get("response", "").strip()
+    except Exception:
+        return None
+
+def deep_check(fix=True, passes=2, pct=25):
+    """Every shot: render 3 frames at low res and look at them. Finds black/dark/blown-out frames, wrong focus,
+    flat empty frames, frozen shots, and things standing between the camera and the subject. Fixes them, re-checks,
+    writes SS_CHECK_DEEP + a contact sheet of every shot in <project>/check/."""
+    import numpy as np
+    s = bpy.context.scene; r = s.render
+    keep = dict(pct=r.resolution_percentage, path=r.filepath, mt=getattr(r.image_settings, "media_type", None),
+                ff=r.image_settings.file_format, frame=s.frame_current, seq=r.use_sequencer)
+    d = os.path.join(project_dir(), "check"); os.makedirs(d, exist_ok=True)
+    mk = sorted([m for m in s.timeline_markers if m.camera], key=lambda m: m.frame)
+    shots = [(m.frame, (mk[k + 1].frame - 1) if k + 1 < len(mk) else s.frame_end, m.camera) for k, m in enumerate(mk)]
+    _SS_CHECKING[0] = True
+    report = {}; fixes = 0; todo = list(range(len(shots))); thumbs = {}
+    try:
+        try: r.image_settings.media_type = "IMAGE"
+        except Exception: pass
+        r.image_settings.file_format = "PNG"; r.resolution_percentage = pct; r.use_sequencer = False
+        for pas in range(passes):
+            again = []
+            for i in todo:
+                f0, f1, cam = shots[i]; s.camera = cam; probs = []
+                frs = [int(f0 + (f1 - f0) * t) for t in (0.15, 0.5, 0.85)]
+                ms = []
+                for j, fr in enumerate(frs):
+                    p = os.path.join(d, "shot%02d_%d.png" % (i + 1, j)); ms.append(_chk_metrics(_chk_render(s, fr, p, pct)))
+                    if j == 1: thumbs[i] = p
+                mid = ms[1]
+                sub = _chk_subject(cam); dist = 1.0
+                if sub is not None:
+                    s.frame_set(frs[1]); cp = cam.matrix_world.translation; tp = sub.matrix_world.translation
+                    dist = max(0.05, (tp - cp).length)
+                if min(m["mean"] for m in ms) < 0.06 or max(m["black"] for m in ms) > 0.6:
+                    probs.append("kaala / bahut andhera frame")
+                    if fix: _chk_fill_light(cam, f0, f1, dist); fixes += 1
+                elif mid["mean"] < 0.14:
+                    probs.append("andhera (%.0f%%)" % (mid["mean"] * 100))
+                    if fix: _chk_fill_light(cam, f0, f1, dist); fixes += 1
+                if mid["clip"] > 0.12:
+                    probs.append("zyada roshni, white jal gaya (%.0f%%)" % (mid["clip"] * 100))
+                    if fix: _chk_exposure(s, f0, f1, -0.6); fixes += 1
+                if mid["std"] < 0.035:
+                    probs.append("saada / khaali frame, kuch dikh nahi raha")
+                    if fix and sub is not None: _scale_cam(cam, 0.75); fixes += 1
+                if mid["sharp_c"] < 0.55 * mid["sharp_e"] and cam.data.dof.use_dof:
+                    probs.append("focus galat: beech dhundla, kinare sharp")
+                    if fix:
+                        if sub is not None and cam.data.dof.focus_object is not sub: cam.data.dof.focus_object = sub
+                        else: cam.data.dof.aperture_fstop = min(16.0, cam.data.dof.aperture_fstop * 2)
+                        fixes += 1
+                motion = float(np.mean(np.abs(ms[0]["y"] - ms[2]["y"])))
+                if motion < 0.006 and (f1 - f0) > 20:
+                    probs.append("shot ruka hua hai, kuch hil nahi raha")
+                    if fix: _chk_push(cam, f0, f1); fixes += 1
+                if sub is not None:                                        # something standing in front of the subject?
+                    s.frame_set(frs[1]); dg = bpy.context.evaluated_depsgraph_get()
+                    cp = cam.matrix_world.translation; tp = sub.matrix_world.translation; v = tp - cp
+                    hit, loc, nrm, idx, ob, mw = s.ray_cast(dg, cp, v.normalized(), distance=v.length)
+                    if hit and (loc - cp).length < 0.8 * v.length and _top(ob) is not _top(sub) and not ob.name.startswith(("SS_GROUND", "SS_VESSEL", "SS_SKIN")):
+                        sz = max(ob.dimensions) if ob.dimensions else 0
+                        probs.append("'%s' subject ke aage aa raha hai" % ob.name)
+                        if fix:
+                            if sz < 1.5 and not ob.children: key_visibility(ob, [(1, f0), (f1 + 1, s.frame_end + 2)], True)
+                            else: _scale_cam(cam, 0.7)
+                            fixes += 1
+                if (f1 - f0) / max(1, s.render.fps) > 3.6: probs.append("shot lamba hai (%.1fs) - Zack style 1-3s" % ((f1 - f0) / s.render.fps))
+                vr = _vision_review(thumbs[i]) if pas == 0 else None
+                score = max(1, 10 - 2 * len([x for x in probs if "lamba" not in x]))
+                old = report.get(i)
+                report[i] = dict(cam=cam.name, f0=f0, f1=f1, probs=old["probs"] if old else probs, left=probs, score=old["score"] if old else score,
+                                 after=score, ai=vr or (old or {}).get("ai"), fixed=(old or {}).get("fixed", 0) + (1 if (fix and probs) else 0))
+                if fix and [x for x in probs if "lamba" not in x]: again.append(i)
+            todo = again
+            if not todo or not fix: break
+        try:                                                            # contact sheet: one frame per shot
+            ims = [thumbs[i] for i in sorted(thumbs)]
+            if ims:
+                tiles = []
+                for p in ims:
+                    im = D.images.load(p, check_existing=False); w, h = im.size
+                    a = np.empty(w * h * 4, dtype=np.float32); im.pixels.foreach_get(a); D.images.remove(im); tiles.append(a.reshape(h, w, 4))
+                h, w = tiles[0].shape[:2]; cols = 6; rows = (len(tiles) + cols - 1) // cols
+                sheet = np.zeros((rows * h, cols * w, 4), dtype=np.float32); sheet[..., 3] = 1
+                for k, t in enumerate(tiles):
+                    rr, cc = rows - 1 - k // cols, k % cols
+                    if t.shape[:2] == (h, w): sheet[rr * h:(rr + 1) * h, cc * w:(cc + 1) * w] = t
+                out = D.images.new("SS_CheckSheet", cols * w, rows * h, alpha=True); out.pixels.foreach_set(sheet.ravel())
+                out.filepath_raw = os.path.join(d, "ALL_SHOTS.png"); out.file_format = "PNG"; out.save(); D.images.remove(out)
+        except Exception as e: print("sheet failed", e)
+    finally:
+        _SS_CHECKING[0] = False
+        if keep["mt"]:
+            try: r.image_settings.media_type = keep["mt"]
+            except Exception: pass
+        r.image_settings.file_format = keep["ff"]; r.resolution_percentage = keep["pct"]; r.filepath = keep["path"]; r.use_sequencer = keep["seq"]
+        s.frame_set(keep["frame"])
+        try: s.camera = shots[0][2]
+        except Exception: pass
+    lines = ["DEEP CHECK - har shot render karke dekha (3 frame/shot)", "Fix kiye: %d" % fixes,
+             "Saare shots ek saath: %s" % os.path.join(d, "ALL_SHOTS.png"), ""]
+    weak = 0
+    for i in sorted(report):
+        R_ = report[i]; bad = [x for x in R_["left"] if "lamba" not in x]; weak += 1 if bad else 0
+        lines.append("Shot %02d (%.1fs) %s  score %d/10%s" % (i + 1, (R_["f0"] - 1) / s.render.fps, R_["cam"], R_["score"],
+                     ("  -> fix ke baad %d/10" % R_["after"]) if R_["fixed"] else ""))
+        for x in R_["probs"]: lines.append("    - " + x + ("" if (x in R_["left"] or "lamba" in x) else "   [theek kiya]"))
+        if R_.get("ai"): lines.append("    AI ki raay: " + R_["ai"].replace("\n", " ")[:300])
+    text_block("SS_CHECK_DEEP", "\n".join(lines))
+    return len(report), fixes, weak
+
+# ---------------- CHARACTER CHECK: every frame -> face acting, hands, clothes; fixes what it can and says OK ----------------
+EMO_RULES = [   # (words in the line / fx, emotion, shape keys that must be active, minimum value)
+    (r"\b(pain|hurt|burn\w*|shak\w*|fever|grab\w*|ouch|sting\w*|ache|cramp|bleed\w*|stab\w*|wince)\b|pain|grab|ouch", "pain",
+     ("browDown", "eyeSquint", "mouthStretch"), 0.35),
+    (r"\b(flip\w*|danger\w*|scar\w*|fall\w*|crash\w*|shock\w*|panic\w*|wrong)\b|danger", "fear", ("eyeWide", "browInnerUp", "jawOpen"), 0.3),
+    (r"\b(push\w*|pull\w*|hard|lift\w*|strain\w*|squeez\w*)\b|pull|lift", "effort", ("browDown", "mouthPress"), 0.3),
+]
+
+def _actor_parts():
+    out = []
+    for arm in [o for o in D.objects if o.type == "ARMATURE"]:
+        kids = [c for c in arm.children_recursive if c.type == "MESH"]
+        body = next((c for c in kids if c.data.shape_keys and any(k.name.startswith("eyeBlink") for k in c.data.shape_keys.key_blocks)), None)
+        if body is None: continue
+        clothes = [c for c in kids if c is not body and re.search(r"suit|shirt|cloth|pants|jeans|dress|shoe", c.name.lower())]
+        out.append((arm, body, clothes))
+    return out
+
+def _visible(s, cam, p):
+    from bpy_extras.object_utils import world_to_camera_view
+    q = world_to_camera_view(s, cam, p)
+    return q.z > 0 and 0.03 <= q.x <= 0.97 and 0.03 <= q.y <= 0.97
+
+def _skey_fc(body, name):
+    return next((c for c in fcurves(body.data.shape_keys) if c.data_path == 'key_blocks["%s"].value' % name), None)
+
+def _skey_val(body, name, f):
+    c = _skey_fc(body, name)
+    if c is not None: return c.evaluate(f)
+    kb = body.data.shape_keys.key_blocks.get(name); return kb.value if kb else 0.0
+
+def _skey_pair(body, base):
+    kb = body.data.shape_keys.key_blocks
+    return [n for n in (base, base + "Left", base + "Right") if n in kb]
+
+def _set_key(body, name, f, v):
+    kb = body.data.shape_keys.key_blocks[name]; kb.value = v; kb.keyframe_insert("value", frame=int(f))
+
+def _mask_covered_skin(body, clothes):
+    """Hide the body skin that sits under clothes (MakeHuman 'delete group' idea), so skin can never poke through."""
+    import numpy as np
+    from mathutils.bvhtree import BVHTree
+    if not clothes or body.modifiers.get("SS_UnderClothes"): return 0
+    sc = bpy.context.scene; keep = sc.frame_current; sc.frame_set(1); dg = bpy.context.evaluated_depsgraph_get()
+    trees = []
+    for c in clothes:
+        ev = c.evaluated_get(dg); me = ev.to_mesh()
+        trees.append(BVHTree.FromPolygons([ev.matrix_world @ v.co for v in me.vertices], [tuple(p.vertices) for p in me.polygons]))
+        ev.to_mesh_clear()
+    evb = body.evaluated_get(dg); mb = evb.to_mesh(); Mw = evb.matrix_world
+    covered = []
+    for v in mb.vertices:
+        p = Mw @ v.co
+        for t in trees:
+            loc, nrm, idx, d = t.find_nearest(p, 0.035)
+            if loc is not None and ((p - loc).dot(nrm) < 0 or d < 0.012): covered.append(v.index); break
+    evb.to_mesh_clear(); sc.frame_set(keep)
+    if len(covered) < 50: return 0
+    vg = body.vertex_groups.get("SS_covered") or body.vertex_groups.new(name="SS_covered")
+    vg.add(covered, 1.0, "REPLACE")
+    md = body.modifiers.new("SS_UnderClothes", "MASK"); md.vertex_group = "SS_covered"; md.invert_vertex_group = True
+    return len(covered)
+
+def _rigid_bvh(o, cache):
+    from mathutils.bvhtree import BVHTree
+    if o.name in cache: return cache[o.name]
+    me = o.data; t = BVHTree.FromPolygons([v.co for v in me.vertices], [tuple(p.vertices) for p in me.polygons]) if me.polygons else None
+    cache[o.name] = t; return t
+
+def character_check(fix=True, only=None):
+    """Every frame of every shot where the character is on screen:
+       FACE  - expression matches the line (pain / fear / effort), face never frozen, blinks at least every ~4 s
+       HANDS - hands don't pass through props (bed, bike, rail...), IK hands really reach what they hold, free hands not frozen
+       CLOTHES - skin under the clothes is masked so it can't poke through; clothes vs props checked per frame
+    Fixes what it can, re-checks, and writes SS_CHECK_CHAR with OK / not OK per shot."""
+    import numpy as np
+    s = bpy.context.scene; fps = s.render.fps
+    actors = _actor_parts()
+    if not actors: text_block("SS_CHECK_CHAR", "CHARACTER CHECK\nKoi character nahi mila - check ki zaroorat nahi.\n\nRESULT: OK"); return 0, 0, 0
+    mk = sorted([m for m in s.timeline_markers if m.camera], key=lambda m: m.frame)
+    shots = [(m.frame, (mk[k + 1].frame - 1) if k + 1 < len(mk) else s.frame_end, m.camera, m.name) for k, m in enumerate(mk)]
+    plan = current_plan() or {}; pshots = plan.get("shots", [])
+    def line_for(f):
+        for sh in pshots:
+            if int(round(float(sh.get("start", 0)) * fps)) + 1 <= f < int(round(float(sh.get("end", 0)) * fps)) + 1:
+                return TAG_RE.sub("", sh.get("narration") or "") + " " + " ".join(sh.get("fx") or [])
+        return ""
+    keep = s.frame_current; fixes = 0; rep = []; bad_total = 0; bad_shots = []
+    for arm, body, clothes in actors:
+        n_mask = _mask_covered_skin(body, clothes) if (fix and only is None) else 0
+        if n_mask: fixes += 1; rep.append("Kapde: %d skin points kapdon ke neeche chhupaye (skin bahar nahi niklegi)" % n_mask)
+        bm = _bone_map(arm); headb = bm.get("head")
+        hand_vg = [g.index for g in body.vertex_groups if re.match(r"(hand|index|middle|ring|pinky|thumb)_", g.name)]
+        hverts = [v.index for v in body.data.vertices if any(g.group in hand_vg and g.weight > 0.5 for g in v.groups)][::25]
+        mine = set(arm.children_recursive)
+        props = [o for o in D.objects if o.type == "MESH" and o not in mine and not o.name.startswith(("SS_FX", "SS_VESSEL", "SS_GROUND", "SS_W_Grass", "SS_W_Path", "SS_H_Floor", "SS_H_Wall", "SS_H_Ceil", "SS_W_CoM", "SS_W_Balance", "SS_W_Contact", "SS_W_Arrow", "SS_CHK"))
+                 and o.data.polygons and len(o.data.vertices) < 60000 and max(o.dimensions) < 6]
+        mask = body.modifiers.get("SS_UnderClothes")
+        if mask: mask.show_viewport = False                          # keep vertex indices stable while we sample the hands
+        bvh = {}
+        ikh = {}
+        for side in ("l", "r"):
+            fb = bm.get("forearm" + side)
+            c = next((c for c in arm.pose.bones[fb].constraints if c.type == "IK" and c.target), None) if fb else None
+            if c: ikh[side] = c.target
+        reach = {sd: (arm.pose.bones[bm["upperarm" + sd]].length + arm.pose.bones[bm["forearm" + sd]].length) * arm.matrix_world.to_scale()[0]
+                 for sd in ("l", "r") if "upperarm" + sd in bm and "forearm" + sd in bm}
+        for f0, f1, cam, nm in shots:
+            if only is not None and nm not in only: continue
+            if cam.hide_render: continue
+            face_on = hands_on = 0; pen = {}; miss = 0; hpos = []
+            for f in range(f0, f1 + 1):                                  # EVERY frame
+                s.frame_set(f)
+                hp = arm.matrix_world @ arm.pose.bones[headb].head if headb else None
+                fv = hp is not None and _visible(s, cam, hp) and (cam.matrix_world.translation - hp).length < 6
+                face_on += fv
+                hb = [arm.matrix_world @ arm.pose.bones[bm["hand" + sd]].head for sd in ("l", "r") if "hand" + sd in bm]
+                hv = any(_visible(s, cam, p) for p in hb) and min((cam.matrix_world.translation - p).length for p in hb) < 6
+                hands_on += hv
+                if not hv: continue
+                hpos.append(np.array([list(p - (arm.matrix_world @ arm.pose.bones[bm["pelvis"]].head if "pelvis" in bm else hb[0])) for p in hb]).ravel())
+                for sd, tgt in ikh.items():
+                    if sd in reach and (tgt.matrix_world.translation - arm.matrix_world @ arm.pose.bones[bm["upperarm" + sd]].head).length > reach[sd] * 1.01: miss += 1
+                if f % 2 and hverts and props and any(o.visible_get() for o in props):                          # hand vs props (every 2nd frame: the mesh eval is the slow part)
+                    dg = bpy.context.evaluated_depsgraph_get(); ev = body.evaluated_get(dg); me = ev.to_mesh()
+                    pts = [ev.matrix_world @ me.vertices[i].co for i in hverts if i < len(me.vertices)]; ev.to_mesh_clear()
+                    lo = np.min(pts, axis=0) if pts else None; hi = np.max(pts, axis=0) if pts else None
+                    for o in props:
+                        bb = [o.matrix_world @ __import__("mathutils").Vector(c) for c in o.bound_box]
+                        bmn = np.min(bb, axis=0); bmx = np.max(bb, axis=0)
+                        if np.any(hi < bmn - 0.02) or np.any(lo > bmx + 0.02): continue
+                        t = _rigid_bvh(o, bvh)
+                        if t is None: continue
+                        inv = o.matrix_world.inverted()
+                        for p in pts:
+                            loc, nrm, idx, d = t.find_nearest(inv @ p, 0.05)
+                            if loc is not None and (inv @ p - loc).dot(nrm) < 0 and d > 0.006:
+                                pen[o.name] = max(pen.get(o.name, 0), d * o.matrix_world.to_scale()[0])
+            n = f1 - f0 + 1; probs = []
+            # ---- FACE
+            if face_on > 0.4 * n and body.data.shape_keys:
+                txt = line_for(f0).lower()
+                want = next(((emo, keys, mv) for rx, emo, keys, mv in EMO_RULES if re.search(rx, txt)), None)
+                fr_ = list(range(f0, f1 + 1, 2))
+                if want:
+                    emo, keys, mv = want
+                    have = max(max(_skey_val(body, k_, f) for k_ in sum((_skey_pair(body, k) for k in keys), [])) for f in fr_) if any(_skey_pair(body, k) for k in keys) else 1
+                    if have < mv:
+                        probs.append("chehra: '%s' expression chahiye tha, nahi hai" % emo)
+                        if fix:
+                            for k in keys:
+                                for kn in _skey_pair(body, k):
+                                    v0 = _skey_val(body, kn, f0)
+                                    _set_key(body, kn, f0, v0); _set_key(body, kn, f0 + 5, mv + 0.25); _set_key(body, kn, f1 - 3, mv + 0.2); _set_key(body, kn, f1 + 1, v0)
+                            fixes += 1
+                exprs = [kb.name for kb in body.data.shape_keys.key_blocks[1:] if re.match(r"(brow|eye|mouth|jaw|cheek|nose)", kb.name)]
+                var = sum(abs(_skey_val(body, k, fr_[j + 1]) - _skey_val(body, k, fr_[j])) for k in exprs for j in range(len(fr_) - 1))
+                if var < 0.08 and n > 40:
+                    probs.append("chehra: poore shot me jama hua (koi hal-chal nahi)")
+                    if fix:
+                        for k in ("browInnerUp", "mouthPress", "eyeSquint", "browDown"):
+                            for kn in _skey_pair(body, k):
+                                c = _skey_fc(body, kn)
+                                if c is None: _set_key(body, kn, f0, _skey_val(body, kn, f0)); c = _skey_fc(body, kn)
+                                md = c.modifiers.new("NOISE"); md.strength = 0.16; md.scale = 9 + len(kn) % 5; md.phase = (f0 + len(kn)) % 50
+                                md.use_restricted_range = True; md.frame_start = f0; md.frame_end = f1; md.blend_in = 3; md.blend_out = 3
+                        fixes += 1
+                bl = _skey_pair(body, "eyeBlink")
+                if bl and not re.search(r"sleep|asleep|eyes closed", txt + " " + line_for(f0)):
+                    if n > 3 * fps and not any(_skey_val(body, bl[0], f) > 0.7 for f in range(f0, f1 + 1)):
+                        probs.append("chehra: %0.1fs tak palak nahi jhapki" % (n / fps))
+                        if fix:
+                            for fb_ in range(f0 + 20, f1 - 6, int(3.2 * fps)):
+                                for kn in bl:
+                                    v = _skey_val(body, kn, fb_)
+                                    _set_key(body, kn, fb_, v); _set_key(body, kn, fb_ + 3, 1.0); _set_key(body, kn, fb_ + 6, v)
+                            fixes += 1
+            # ---- HANDS
+            if hands_on > 0.3 * n:
+                for o_, d in pen.items():
+                    probs.append("haath '%s' ke andar ghus raha (%.0f mm)" % (o_, d * 1000))
+                    if fix:
+                        for sd, tgt in ikh.items():                   # lift the IK hand off the surface
+                            tgt.location.z += (d + 0.008) / max(1e-6, tgt.matrix_world.to_scale()[2]); fixes += 1
+                if miss > 0.2 * n:
+                    probs.append("haath pakadne wali cheez tak nahi pahunch raha")
+                    if fix and HOOK.get("type") == "wheelie":
+                        try: _wheelie_reach(arm, HOOK.get("segs", [])); fixes += 1
+                        except Exception as e: print("reach", e)
+                if len(hpos) > 30 and not ikh:
+                    mv_ = float(np.max(np.ptp(np.array(hpos), axis=0)))
+                    if mv_ < 0.01: probs.append("haath poore shot me bilkul ruke hue")
+            # ---- CLOTHES
+            if clothes and not body.modifiers.get("SS_UnderClothes"): probs.append("kapde: skin bahar nikal sakti hai (mask nahi laga)")
+            if probs: bad_total += 1; bad_shots.append(nm)
+            rep.append("%s (%.1fs-%.1fs): %s" % (nm, (f0 - 1) / fps, f1 / fps, "OK" if not probs else "; ".join(probs)))
+        if mask: mask.show_viewport = True
+    s.frame_set(keep)
+    if fix and fixes and bad_shots:                                   # second look, only at the shots we touched
+        n2, f2, left = character_check(fix=False, only=set(bad_shots))
+        body_txt = bpy.data.texts.get("SS_CHECK_CHAR").as_string() if bpy.data.texts.get("SS_CHECK_CHAR") else ""
+        txt = ("CHARACTER CHECK (har frame: chehra, haath, kapde)\nFix kiye: %d\n\nPehli baar mila:\n%s\n\nFix ke baad dobara check:\n%s"
+               % (fixes, "\n".join("  " + r for r in rep), body_txt.split("\n", 2)[-1] if body_txt else ""))
+        text_block("SS_CHECK_CHAR", txt + ("\n\nRESULT: OK - saare shots theek" if left == 0 else "\n\nRESULT: %d shot(s) me abhi bhi dikkat" % left))
+        return len(shots), fixes, left
+    text_block("SS_CHECK_CHAR", "CHARACTER CHECK (har frame)\n" + "\n".join("  " + r for r in rep) +
+               ("\n\nRESULT: OK - saare shots theek" if bad_total == 0 else "\n\nRESULT: %d shot(s) me dikkat" % bad_total))
+    return len(shots), fixes, bad_total
+
+def full_check(fix=True):
+    """Frames (light/focus/framing/motion) + character (face/hands/clothes, every frame). One verdict: OK or what's left."""
+    dn, dfix, dweak = deep_check(fix=fix)
+    try: cn, cfix, cleft = character_check(fix=fix)
+    except Exception as e: print("character check failed", e); traceback.print_exc(); cn = cfix = 0; cleft = -1
+    ok = dweak == 0 and cleft == 0
+    a = bpy.data.texts.get("SS_CHECK_DEEP"); b = bpy.data.texts.get("SS_CHECK_CHAR")
+    text_block("SS_CHECK_ALL", ("FINAL: OK - har shot aur har frame check ho gaya, sab theek\n\n" if ok else
+                                "FINAL: NOT OK - %d shot(s) frames me, %s character me abhi bhi dikkat (neeche dekho)\n\n"
+                                % (dweak, cleft if cleft >= 0 else "?")) + (a.as_string() if a else "") + "\n\n" + (b.as_string() if b else ""))
+    return ok, dfix + cfix, dweak + max(0, cleft)
+
+class SS_OT_deep_check(bpy.types.Operator):
+    bl_idname = "ss.deep_check"; bl_label = "Poora check: har frame + har shot"
+    bl_description = ("Har frame: chehre ka expression, palak, haath (ghusna/pahunchna/ruka), kapde se skin bahar. Har shot render: andhera, "
+                      "jala hua, focus, khaali frame, ruka shot, aage aati cheez. Khud theek karke dobara check karta hai, phir OK / NOT OK batata hai")
+    def execute(self, ctx):
+        main = next((x for x in D.scenes if x.name != "SS_EDIT"), ctx.scene); w = ctx.window; prev = w.scene; w.scene = main
+        try: ok, fx, weak = full_check(fix=True)
+        finally: w.scene = prev
+        if bpy.data.filepath: bpy.ops.wm.save_mainfile()
+        bpy.ops.ss.open_text(name="SS_CHECK_ALL")
+        set_status(("CHECK OK - sab theek (%d fix kiye)" % fx) if ok else ("CHECK: %d fix kiye, %d jagah abhi bhi dikkat - SS_CHECK_ALL dekho" % (fx, weak)))
+        return {"FINISHED"}
+
+class SS_OT_check(bpy.types.Operator):
+    bl_idname = "ss.check"; bl_label = "Auto check + fix"
+    bl_description = "Har shot ke 3 frame check: camera andar/zameen ke neeche/hero chhota/peeche - aur khud theek karta hai"
+    def execute(self, ctx):
+        found, fixed, left = auto_check(fix=S().auto_fix)
+        if bpy.data.filepath: bpy.ops.wm.save_mainfile()
+        set_status("Check: %d mile, %d fix, %d bache. SS_CHECK dekho." % (found, fixed, left)); return {"FINISHED"}
+
+# --------------------------------------------------------------------------------------
+# 7) BUILD SCENE from plan + downloaded assets (+ FX + polish + check)
+# --------------------------------------------------------------------------------------
+
+CAPTION_FONTS = [r"C:\Windows\Fonts\seguibl.ttf", r"C:\Windows\Fonts\arialbd.ttf",
+                 "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/Library/Fonts/Arial Bold.ttf"]
+
+def _caption_chunks(text, n=3):
+    w = [x for x in TAG_RE.sub("", text).split() if x]
+    out, i = [], 0
+    while i < len(w):
+        k = n if len(w) - i != n + 1 else 2           # never leave a single word alone
+        out.append(" ".join(w[i:i + k])); i += k
+    return out
+
+def _new_text_strip(strips, name, ch, f0, n):
+    try: return strips.new_effect(name=name, type="TEXT", channel=ch, frame_start=f0, length=n)
+    except TypeError: return strips.new_effect(name=name, type="TEXT", channel=ch, frame_start=f0, frame_end=f0 + n)
+
+def _set(o, names, val):
+    for a in names:
+        if hasattr(o, a):
+            try: setattr(o, a, val); return True
+            except Exception: pass
+    return False
+
+def block_captions(main, shots_frames, texts, frames):
+    """Edit scene SS_EDIT = 3D scene + Zack-style word captions (2-3 words, white bold, dark shadow, lower third) + sound."""
+    ed = D.scenes.get("SS_EDIT") or D.scenes.new("SS_EDIT")
+    R, r = main.render, ed.render
+    for a in ("resolution_x", "resolution_y", "resolution_percentage", "fps", "fps_base", "filepath"):
+        setattr(r, a, getattr(R, a))
+    try: r.image_settings.media_type = "VIDEO"
+    except Exception: pass
+    r.image_settings.file_format = "FFMPEG"
+    for a in ("format", "codec", "constant_rate_factor", "audio_codec", "audio_channels", "audio_bitrate"):
+        try: setattr(r.ffmpeg, a, getattr(R.ffmpeg, a))
+        except Exception: pass
+    ed.frame_start, ed.frame_end = 1, frames
+    r.use_sequencer = True
+    sed = ed.sequence_editor_create(); strips = sed.strips if hasattr(sed, "strips") else sed.sequences
+    for st in list(strips): strips.remove(st)
+    sc = strips.new_scene("SHOTS_3D", main, 4, 1)          # not "SS_": block_sound clears SS_ strips
+    _set(sc, ["frame_final_duration"], frames)
+    font = None
+    for fp in CAPTION_FONTS:
+        if os.path.exists(fp):
+            try: font = D.fonts.load(fp, check_existing=True); break
+            except Exception: pass
+    k = 0
+    for (f0, f1), txt in zip(shots_frames, texts):
+        chunks = _caption_chunks(txt)
+        if not chunks: continue
+        wts = [len(c) + 2 for c in chunks]; tot = float(sum(wts)); cur = f0
+        for j, (c, wv) in enumerate(zip(chunks, wts)):
+            n = max(4, int(round((f1 - f0 + 1) * wv / tot))) if j < len(chunks) - 1 else max(4, f1 + 1 - cur)
+            t = _new_text_strip(strips, "CAP_%03d" % k, 5, cur, n); k += 1; cur += n
+            t.text = c
+            _set(t, ["font_size"], 54)
+            _set(t, ["color"], (1, 1, 1, 1))
+            _set(t, ["use_bold"], True)
+            _set(t, ["use_shadow"], True); _set(t, ["shadow_color"], (0, 0, 0, 0.85))
+            _set(t, ["shadow_blur"], 0.6); _set(t, ["shadow_offset"], 0.03)
+            _set(t, ["use_outline"], True); _set(t, ["outline_color"], (0, 0, 0, 0.9)); _set(t, ["outline_width"], 0.06)
+            _set(t, ["location"], (0.5, 0.22))
+            _set(t, ["anchor_x", "align_x"], "CENTER"); _set(t, ["anchor_y", "align_y"], "CENTER")
+            _set(t, ["alignment_x"], "CENTER"); _set(t, ["wrap_width"], 0.9)
+            if font: _set(t, ["font"], font)
+    return ed
+
+def flash_cut(scene, f, strength=2.2):
+    """Zack white-flash transition: exposure spike on the cut frame."""
+    vs = scene.view_settings
+    if not any(fc.data_path == "view_settings.exposure" for fc in fcurves(scene)):
+        vs.exposure = 0.0; scene.keyframe_insert("view_settings.exposure", frame=1)
+    for fr, v in ((f - 1, 0.0), (f, strength), (f + 5, 0.0)):
+        vs.exposure = v; scene.keyframe_insert("view_settings.exposure", frame=max(1, fr))
+    vs.exposure = 0.0
+
+def align_long_axis_x(root):
+    """Turn the subject so its longest horizontal side runs along X, then centre it on the origin (keeps it on the ground)."""
+    ms = body_meshes(root)
+    if not ms: return
+    bpy.context.view_layer.update(); mn, mx = bbox_world(ms)
+    if (mx.y - mn.y) > (mx.x - mn.x) * 1.15:
+        root.rotation_euler.z += math.pi / 2
+        bpy.context.view_layer.update(); mn, mx = bbox_world(ms)
+    root.location.x -= (mn.x + mx.x) / 2; root.location.y -= (mn.y + mx.y) / 2
+
+def find_part(root, words):
+    """World point of a named part (object or material name contains a word), on the camera side (-y)."""
+    import numpy as np
+    pts = []
+    for o in body_meshes(root):
+        me = o.data; nv = len(me.vertices)
+        if not nv: continue
+        co = np.empty(nv * 3, dtype=np.float32); me.vertices.foreach_get("co", co); co = co.reshape(-1, 3)
+        if any(w in o.name.lower() for w in words):
+            sel = co
+        else:
+            idx = [i for i, sl in enumerate(o.material_slots) if sl.material and any(w in sl.material.name.lower() for w in words)]
+            if not idx or not len(me.polygons): continue
+            mi = np.empty(len(me.polygons), dtype=np.int32); me.polygons.foreach_get("material_index", mi)
+            ls = np.empty(len(me.polygons), dtype=np.int32); me.polygons.foreach_get("loop_start", ls)
+            lt = np.empty(len(me.polygons), dtype=np.int32); me.polygons.foreach_get("loop_total", lt)
+            lv = np.empty(len(me.loops), dtype=np.int32); me.loops.foreach_get("vertex_index", lv)
+            keep = np.isin(mi, idx)
+            if not keep.any(): continue
+            vids = np.unique(np.concatenate([lv[s:s + t] for s, t in zip(ls[keep], lt[keep])]))
+            sel = co[vids]
+        M = np.array(o.matrix_world, dtype=np.float64); pts.append(sel @ M[:3, :3].T + M[:3, 3])
+    if not pts: return None
+    P = np.concatenate(pts); cx, cy = P[:, 0].mean(), P[:, 1].mean()
+    side = P[(P[:, 1] < cy) & (P[:, 0] > cx)]
+    if len(side) < 10: side = P[P[:, 1] < cy] if (P[:, 1] < cy).sum() >= 10 else P
+    xs = side[:, 0]; h, e = np.histogram(xs, bins=24); k = int(h.argmax()); xc = (e[k] + e[k + 1]) / 2
+    near = side[np.abs(xs - xc) < (xs.max() - xs.min()) * 0.12 + 1e-6]      # densest cluster = the actual wheel
+    if len(near) < 10: near = side
+    c = near.mean(axis=0)
+    return (float(c[0]), float(np.percentile(near[:, 1], 10)), float(c[2]))
+
+def view3d_override():
+    wm = bpy.context.window_manager
+    for w in wm.windows:
+        for a in w.screen.areas:
+            if a.type == "VIEW_3D":
+                for r in a.regions:
+                    if r.type == "WINDOW": return dict(window=w, screen=w.screen, area=a, region=r)
+    if wm.windows: return dict(window=wm.windows[0], screen=wm.windows[0].screen)
+    return {}
+
+def run_ui(fn, *a):
+    ov = view3d_override()
+    if ov and hasattr(bpy.context, "temp_override"):
+        with bpy.context.temp_override(**ov): return fn(*a)
+    return fn(*a)
+
+def build_scene(plan):
+    p = S(); fps = 30
+    shots = plan.get("shots") or [{"start": 0, "end": p.duration, "camera": "side_track"}]
+    end_s = max(float(sh.get("end", 0)) for sh in shots) or p.duration
+    frames = int(round(end_s * fps))
+    env = plan.get("environment", "forest_floor"); env = env if env in ENVS else "forest_floor"
+    p.project_name = p.project_name or plan.get("project_name") or "Short"
+    path = os.path.join(project_dir(), slug(p.project_name) + "_WIP.blend")
+    if not bpy.data.filepath: bpy.ops.wm.save_as_mainfile(filepath=path)
+    block_render_setup(frames, fps)
+    got = {"hdri": None, "texture": None}; heroes = []
+    for c in p.candidates:
+        if not (c.use and c.local): continue
+        info = json.loads(c.local)
+        if c.kind == "hdri" and not got["hdri"]: got["hdri"] = info.get("hdri")
+        elif c.kind == "texture" and not got["texture"]: got["texture"] = info
+        elif c.kind == "model":
+            try:
+                root = import_model(info, c.size_m, c.title)
+                if root: heroes.append((c.need, c.role, root, c.size_m))
+            except Exception as e:
+                print("import failed", c.title, e)
+    block_world(env, got["hdri"])
+    wet = env == "city_night" or any("rain" in (sh.get("fx") or []) for sh in shots)
+    for nd in plan.get("subjects", []):                    # cells etc. the app models itself (no download needed)
+        kind = procedural_kind(nd.get("search") or nd.get("name"))
+        if kind and not any(h[1] == nd.get("role") for h in heroes):
+            try: heroes.append((nd.get("search"), nd.get("role", "hero"), procedural_model(kind, nd.get("name") or kind), float(nd.get("size_m", 1.0) or 1.0)))
+            except Exception as e: print("procedural failed", e); traceback.print_exc()
+    big = max([h[3] for h in heroes if h[1] != "inside"] or [1.0])
+    if env not in ("underwater", "blood_vessel", "skin_section"): block_ground(got["texture"], env, max(8.0, 12.0 * big), 1.6 / max(1.0, big / 1.3), wet)
+    if env in ("forest_floor", "desert", "underwater"): block_dust()
+    hero = hero_empty(); hero.animation_data_clear()
+    main = [h for h in heroes if h[1] == "hero"] or [h for h in heroes if h[1] != "inside"]
+    root = main[0][2] if main else None; size = main[0][3] if main else 1.0
+    p.hero_root = root.name if root else ""
+    for i, (nm, role, r, sz) in enumerate([h for h in heroes if h[1] == "prop" or (h in main[1:])]):
+        ang = i * 2.4 + 0.6; r.location.x += math.cos(ang) * (size + sz) * 0.55; r.location.y += math.sin(ang) * (size + sz) * 0.55 + 0.35 * size
+    for nm, role, r, sz in [h for h in heroes if h[1] == "inside"]:
+        if root:
+            bpy.context.view_layer.update()
+            r.parent = root; r.matrix_parent_inverse = root.matrix_world.inverted()
+            for o in [r] + list(r.children_recursive): o["ss_inside"] = True
+    # ---- shot frames + FX list
+    sf = []
+    for i, sh in enumerate(shots):
+        f0 = int(round(float(sh.get("start", 0)) * fps)) + 1
+        f1 = max(f0 + 10, int(round(float(sh.get("end", 0)) * fps)))
+        sf.append((f0, f1, [x for x in (sh.get("fx") or []) if x in FX_LIST]))
+    if root and env != "skin_section" and not any(("slither" in fx or "shed" in fx) for _, _, fx in sf):
+        try: align_long_axis_x(root)          # cameras are designed around a subject lying along X (side profile)
+        except Exception as e: print("align failed", e)
+    bpy.context.view_layer.update()
+    _pm = body_meshes(root)
+    pre = bbox_world(_pm) if _pm else (None, None)       # measure BEFORE any bending, so thin bodies stay thin
+    sl = [f0 for f0, f1, fx in sf if ("slither" in fx or "shed" in fx)]
+    info = None
+    if root and sl:
+        has_shed = any("shed" in fx for _, _, fx in sf)
+        info = fx_slither(root, min(sl), frames, p.flip_heading, 1.15 if has_shed else 0.85)
+        props = [h[2] for h in heroes if h[1] == "prop"]
+        if info and props:
+            try: place_prop_by_path(props[0], info)
+            except Exception as e: print("prop placement failed", e)
+        if info and any("shed" in fx for _, _, fx in sf): fx_shed(root, info)
+    # ---- subject size + camera target
+    bpy.context.view_layer.update()
+    meshes = body_meshes(root)
+    mn, mx = bbox_world(meshes) if meshes else (None, None)
+    if mn is not None:
+        dims = mx - mn; L = max(dims.x, dims.y, dims.z)
+        pd = (pre[1] - pre[0]) if pre[0] is not None else dims
+        thin = min(pd.x, pd.y, pd.z); Lp = max(pd.x, pd.y, pd.z)
+        cam_size = max(0.05, min(Lp, max(thin * 6, Lp * 0.15)))
+        ctr = (mn + mx) / 2
+    else:
+        cam_size, ctr = size, None
+    p.cam_size = cam_size
+    if info:
+        step = 6
+        for f in list(range(1, frames + 1, step)) + [frames]:
+            t = min(1.0, max(0.0, (f - info["f0"]) / max(1, info["f1"] - info["f0"])))
+            hero.location = slither_point(info, t); hero.keyframe_insert("location", frame=f)
+    else:
+        hero.location = (ctr.x, ctr.y, ctr.z) if ctr is not None else (0, 0, size * 0.15)
+    def fx_point(f):
+        if info:
+            t = min(1.0, max(0.0, (f - info["f0"]) / max(1, info["f1"] - info["f0"])))
+            return slither_point(info, t, 0.97)
+        if mn is not None: return ((mn.x + mx.x) / 2, (mn.y + mx.y) / 2, mx.z)
+        return tuple(hero.location)
+    # ---- cameras + markers
+    HOOK.clear(); HOOK["sf"] = sf
+    if plan.get("hook"):
+        act = [h for h in heroes if h[1] == "actor"]
+        try: block_hook(plan["hook"], act[0][2] if act else None, act[0][3] if act else 1.8, sf, frames)
+        except Exception as e: print("hook failed", e); traceback.print_exc()
+    SKIN.clear()
+    if env == "skin_section":
+        try: cam_size = block_skin(root, hero, frames); p.cam_size = cam_size
+        except Exception as e: print("skin failed", e); traceback.print_exc()
+    VES.clear()
+    if env == "blood_vessel":
+        try: block_vessel(cam_size, frames, root)
+        except Exception as e: print("vessel failed", e); traceback.print_exc()
+    s = bpy.context.scene; s.timeline_markers.clear(); cuts = []; cams = []; punch = []; events = []; xr = []
+    for i, sh in enumerate(shots):
+        f0, f1, fx = sf[i]
+        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift")):
+            cam = hook_camera(i, fx, f0, f1); cams.append(cam)
+            m = s.timeline_markers.new("%02d_hook" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
+            for x in fx:
+                if x == "shake": fx_shake(cam, f0, f1, 0.35)
+                elif x == "punch": punch.append((cam, f0))
+                events.append((f0, x, f1 - f0))
+            continue
+        if SKIN.get("ready"):
+            j = i                                          # FX run for the whole sentence, not just its first chunk
+            while j + 1 < len(shots) and not sf[j + 1][2] and (shots[j + 1].get("narration") or "")[:1].islower(): j += 1
+            h = i
+            while h > 0 and not sf[h][2] and (shots[h].get("narration") or "")[:1].islower(): h -= 1
+            cam = skin_camera(i, sf[h][2] if h != i else fx, f0, f1, alt=(h != i)); cams.append(cam)
+            m = s.timeline_markers.new("%02d_skin" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
+            for x in fx:
+                try:
+                    if x in SKIN_FX: SKIN_FX[x](f0, sf[j][1])
+                    elif x == "shake": fx_shake(cam, f0, f1, 0.4)
+                    elif x == "punch": punch.append((cam, f0))
+                    if x != "punch": events.append((f0, x, f1 - f0))
+                except Exception as e: print("skin FX failed", x, e); traceback.print_exc()
+            continue
+        kind = sh.get("camera", "side_track"); kind = kind if kind in CAM_PRESETS else "side_track"
+        c = fx_point(f0); focus = None
+        low_txt = (sh.get("narration") or "").lower()
+        dc_on = VES.get("tube") and any(x_ in ("transfuse", "antibodies", "clump", "burst") for _, _, fx_ in sf for x_ in fx_)
+        if dc_on and re.search(r"\b(cells?|antibod\w*|tags?|clumps?|glue\w*|burst\w*|holes?|blood|type|contents|kidneys?|vessels?|attack\w*|latch\w*)", low_txt):
+            focus = c = tuple(VES["dc"])
+        elif VES.get("tube") and re.search(r"\b(cut|wound|hole|torn|tear|wall|platelets?|plug|fibrin|threads?|net|clot|trapped|stick|block\w*|piece|breaks?|travel\w*|lungs?)", low_txt):
+            focus = c = tuple(VES["wound"])
+        if mn is not None and not info and re.search(r"\b(tires?|tyres?|wheels?|ground|floor|bottom|underneath)\b", low_txt):
+            wp = find_part(root, ("wheel", "tire", "tyre"))
+            c = wp if wp else (mn.x + (mx.x - mn.x) * 0.2, mn.y + (mx.y - mn.y) * 0.12, mn.z + (mx.z - mn.z) * 0.12)
+            c = (c[0], c[1], mn.z + (mx.z - mn.z) * 0.06)          # where the tyre touches the ground
+            focus = c
+        elif mn is not None and not info and re.search(r"\b(engine|bonnet|hood|antenna|roof)\b", low_txt):
+            c = (mx.x - (mx.x - mn.x) * 0.35, (mn.y + mx.y) / 2, mx.z) if re.search(r"\b(antenna|roof)\b", low_txt) \
+                else (mx.x - (mx.x - mn.x) * 0.15, (mn.y + mx.y) / 2, mn.z + (mx.z - mn.z) * 0.7)
+            focus = c
+        tgt, tsz = hero, cam_size
+        fxs = cam_size * 0.35 if focus is not None else cam_size
+        if focus is not None and VES.get("tube"):
+            fxs = cam_size; vfocus = True
+            if kind in ("top_down", "macro_orbit"): kind = "macro_push" if i % 2 else "side_track"
+        else: vfocus = False
+        if focus is not None:                                  # Zack: the camera goes to where the action is
+            ft = D.objects.get("SS_FOCUS_%02d" % (i + 1)) or D.objects.new("SS_FOCUS_%02d" % (i + 1), None)
+            if ft.name not in coll("SS_CAMERAS").objects: coll("SS_CAMERAS").objects.link(ft)
+            ft.location = focus; tgt, tsz = ft, (cam_size * 3.4 if vfocus else cam_size * 0.35)
+        if i == len(shots) - 1 and len(shots) > 2 and D.objects.get("ROOT_OLDSKIN") and info:
+            tgt, tsz = ghost_target(info), max(cam_size, info["L"] * 0.3)     # final reveal: the shed skin left behind
+        if VES.get("tube") and not vfocus and tgt is hero: tsz = cam_size * 1.9     # hero cell small in frame, flow around it
+        cam = make_camera("SS_CAM_%02d" % (i + 1), kind, f0, f1, tgt, tsz); cams.append(cam)
+        if VES.get("tube"):
+            cam.data.lens = 35 if vfocus else 45
+            vessel_clamp(cam, tgt)
+        m = s.timeline_markers.new("%02d_%s" % (i + 1, kind), frame=f0); m.camera = cam; cuts.append(f0)
+        for x in fx:
+            try:
+                if x == "sparks": fx_sparks(f0, f1, c, fxs)
+                elif x == "smoke": fx_smoke(f0, f1, c, fxs)
+                elif x == "mist": fx_mist(f0, f1, c, fxs)
+                elif x == "drops": fx_drops(f0, f1, c, fxs)
+                elif x == "flash": fx_flash(f0, f1, c, fxs)
+                elif x == "glow": fx_glow(f0, f1, c, fxs)
+                elif x == "lightning": fx_lightning(f0, f1, c, cam_size)
+                elif x in BODY_FX and VES.get("tube"):
+                    j_ = i                                 # body FX play over the whole sentence, not just its first chunk
+                    while j_ + 1 < len(shots) and not sf[j_ + 1][2] and (shots[j_ + 1].get("narration") or "")[:1].islower(): j_ += 1
+                    BODY_FX[x](f0, sf[j_][1])
+                elif x == "shake": fx_shake(cam, f0, f1, cam_size)
+                elif x == "punch": punch.append((cam, f0))
+                elif x == "xray": xr.append((f0, f1 + 1))
+                if x != "punch": events.append((f0, x, f1 - f0))
+            except Exception as e:
+                print("FX failed", x, e); traceback.print_exc()
+    # ---- MOVEMENT: drive / stop (the hero and everything attached to it travels together)
+    dv = [f0 for f0, f1, fx in sf if "drive" in fx]
+    if root and dv and not info:
+        f_go = 1 if dv[0] == sf[0][0] else dv[0]
+        st = [f0 for f0, f1, fx in sf if "stop" in fx and f0 > f_go]
+        try:
+            dist, spun = fx_drive(root, hero, f_go, st[0] if st else None, frames, fps)
+            if any("rain" in fx for _, _, fx in sf) and not D.objects.get("SS_FX_Rain"):
+                try: fx_rain(frames, fx_point(1), cam_size)
+                except Exception as e: print("rain failed", e)
+            sticky = [o for o in D.objects if o.name.startswith(("SS_FOCUS_", "SS_FX_")) and not o.name.endswith("_SRC")
+                      and o.name not in ("SS_FX_RainDrop",)]
+            stick_to(root, sticky)
+            ext = max(8.0, 12.0 * size)
+            g = D.objects.get("SS_GROUND")
+            sg = _front_sign(root)
+            x_lo, x_hi = (-ext - 40, dist + 60) if sg > 0 else (-dist - 60, ext + 40)
+            if g:
+                g.scale.x = (x_hi - x_lo) / (g.dimensions.x / max(g.scale.x, 1e-6)); g.location.x = (x_lo + x_hi) / 2
+            if env == "city_night":
+                block_city(x_lo, x_hi)
+                stop_x = sg * dist
+                city_lights([round(v / 22.0) * 22.0 + 4 for v in sorted({0.0, stop_x * 0.5, stop_x})])
+            set_status("Drive: %.0f m, %d wheels spinning" % (dist, spun))
+        except Exception as e:
+            print("drive failed", e); traceback.print_exc()
+    elif env == "city_night" and root:
+        try: block_city(-60, 60); city_lights([4.0])
+        except Exception as e: print("city failed", e)
+    if any("rain" in fx for _, _, fx in sf) and not D.objects.get("SS_FX_Rain"):
+        try: fx_rain(frames, fx_point(1), cam_size)
+        except Exception as e: print("rain failed", e); traceback.print_exc()
+    if xr and root:
+        try: fx_xray(root, xr)
+        except Exception as e: print("xray failed", e); traceback.print_exc()
+    s.camera = D.objects.get("SS_CAM_01")
+    polish(cams, cam_size, hero, punch)
+    block_compositor()
+    for f in HOOK.get("flash", []):
+        try: flash_cut(s, f, 3.0)
+        except Exception as e: print("flash failed", e)
+    for i, (f0, f1, fx) in enumerate(sf):
+        if (i > 0 and ("xray" in fx or "flash" in fx)) or "lightning" in fx:
+            try: flash_cut(s, f0)
+            except Exception as e: print("flash failed", e)
+    if VES.get("tube"):
+        try: vessel_clear_view(frames)
+        except Exception as e: print("clear view failed", e); traceback.print_exc()
+    edit = None
+    if p.captions:
+        try: edit = block_captions(s, [(a, b) for a, b, _ in sf], [sh.get("narration", "") for sh in shots], frames)
+        except Exception as e: print("captions failed", e); traceback.print_exc()
+    if s.sequence_editor:
+        st_ = s.sequence_editor.strips if hasattr(s.sequence_editor, "strips") else s.sequence_editor.sequences
+        for st in list(st_):
+            if st.name.startswith("SS_"): st_.remove(st)
+    try: block_sound(frames, cuts, env, fps, events, scene=edit)
+    except Exception as e: print("sound failed", e)
+    if edit is not None:                     # sound also in the 3D scene, so even a "Scene" render has audio
+        try: block_sound(frames, cuts, env, fps, events, scene=s); s.render.use_sequencer = True
+        except Exception as e: print("scene sound failed", e)
+    try: write_voiceover_text(shots, sf, fps)                # timed narration script for the user's own voice
+    except Exception as e: print("voiceover text failed", e); traceback.print_exc()
+    if getattr(p, "ai_voice", False):                          # optional: let the app speak it (off by default)
+        try: block_voiceover(shots, sf, fps, [x for x in (edit, s) if x])
+        except Exception as e: print("voiceover failed", e); traceback.print_exc()
+    for sc_ in [x for x in (s, edit) if x]:  # lock the final-render settings on both scenes
+        sc_.render.fps, sc_.render.fps_base = fps, 1
+        sc_.render.resolution_x, sc_.render.resolution_y, sc_.render.resolution_percentage = 1080, 1920, 100
+        sc_.frame_start, sc_.frame_end = 1, frames
+    if edit is not None:                     # open SS_EDIT so "Render Animation" gives the captioned + sound video
+        for w in bpy.context.window_manager.windows:
+            try: w.scene = edit
+            except Exception as e: print("scene switch", e)
+    for scr in D.screens:
+        for a in scr.areas:
+            if a.type == "VIEW_3D":
+                for spc in a.spaces:
+                    if spc.type == "VIEW_3D": spc.shading.type = "SOLID"   # keep viewport light, avoids freezes
+    if HOOK.get("bk"):
+        try: hook_blanket_refit()
+        except Exception as e: print("blanket refit failed", e)
+    s.frame_set(1)
+    bpy.ops.wm.save_mainfile()
+    for w in bpy.context.window_manager.windows: w.scene = s
+    found, fixed, left = auto_check(fix=p.auto_fix)
+    try: c_ok, dfix, dweak = full_check(fix=p.auto_fix)            # every frame (character) + every shot (render), fix, re-check
+    except Exception as e: print("full check failed", e); traceback.print_exc(); c_ok, dfix, dweak = False, 0, -1
+    if edit is not None:
+        for w in bpy.context.window_manager.windows: w.scene = edit
+    bpy.ops.wm.save_mainfile()
+    warn = []
+    if not root: warn.append("hero model nahi mila (Sketchfab token daalo ya HERO search badlo)")
+    if info and not info["ok"]: warn.append("slither path par nahi chala - SS_CHECK dekho")
+    return "Scene ready: %d shots, %d frames. %s %s%sRender NAHI kiya." % (
+        len(shots), frames, ("CHECK OK - har frame theek (%d fix kiye)." % dfix) if c_ok else ("CHECK: %d fix, %s jagah dikkat - SS_CHECK_ALL dekho." % (dfix, dweak)), ("WARN: " + "; ".join(warn) + ". ") if warn else "",
+        "SS_EDIT khula hai: seedha Render > Render Animation (30fps, 1080x1920, captions + sound). " if p.captions else "")
+
+class SS_OT_build(bpy.types.Operator):
+    bl_idname = "ss.build"; bl_label = "4. Scene + cameras + FX banao"
+    bl_description = "Render settings, world, light, ground, assets, cameras, FX, polish, compositor, sound aur auto check"
+    def execute(self, ctx):
+        plan = current_plan()
+        if not plan: self.report({"ERROR"}, "Pehle step 1"); return {"CANCELLED"}
+        try: set_status(build_scene(plan))
+        except Exception as e:
+            traceback.print_exc(); self.report({"ERROR"}, str(e)); set_status("Build error: %s" % e); return {"CANCELLED"}
+        return {"FINISHED"}
+
+# --------------------------------------------------------------------------------------
+# 9) TOPIC -> RESEARCH (Wikipedia, free) -> SCRIPT (free AI: Ollama local / Gemini free) -> AUTO build
+# --------------------------------------------------------------------------------------
+
+WIKI = "https://en.wikipedia.org/w/api.php?"
+
+WIKI_UA = {"User-Agent": "ShortsStudio/2.3 (Blender add-on for personal educational Shorts; contact: local user) python-urllib",
+           "Api-User-Agent": "ShortsStudio/2.3 (personal Blender add-on)"}
+
+def wiki_get(url):
+    """Polite Wikipedia call (Wikimedia UA policy): gap between requests, long back-off and retry on 429."""
+    for i in range(6):
+        time.sleep(0.6)
+        try: return http_json(url + "&maxlag=5", headers=WIKI_UA)
+        except Exception as e:
+            if ("429" in str(e) or "503" in str(e)) and i < 5: time.sleep(3.0 * (i + 1)); continue
+            raise
+
+def research_topic(topic, max_chars=7000):
+    """Free research: Wikipedia articles that really match the topic (most keywords covered), only the relevant paragraphs."""
+    stop = {"what", "happens", "does", "with", "your", "this", "that", "into", "when", "how", "why", "from", "the", "you",
+            "and", "would", "could", "there", "their", "have", "about", "they", "them", "were", "will"}
+    def stem(w):
+        if w.endswith("ss") or w in ("species", "series", "news", "physics", "lens"): return w
+        if w.endswith("ies") and len(w) > 5: return w[:-3] + "y"
+        if w.endswith("es") and len(w) >= 5 and w[-3] in "sxz": return w[:-2]
+        return w[:-1] if w.endswith("s") and len(w) > 4 else w
+    keys = [stem(w) for w in re.findall(r"[a-z]+", topic.lower()) if len(w) > 3 and w not in stop]
+    titles = []
+    for qq in (topic, " ".join(keys)):
+        if not qq.strip(): continue
+        q = urllib.parse.urlencode({"action": "query", "list": "search", "srsearch": qq, "format": "json", "srlimit": 5})
+        for h in wiki_get(WIKI + q).get("query", {}).get("search", []):
+            t = h["title"]
+            if re.search(r"\((film|movie|character|song|album|band|tv series|novel|video game|book|comics?|musician|musical|play|opera|game|franchise|show)", t.lower()): continue
+            if t not in titles and not t.lower().startswith(("list of", "lists of")) and "disambiguation" not in t.lower():
+                titles.append(t)
+    arts = []
+    for title in titles[:5]:
+        q = urllib.parse.urlencode({"action": "query", "prop": "extracts|description", "explaintext": 1, "titles": title,
+                                    "format": "json", "redirects": 1})
+        pages = wiki_get(WIKI + q).get("query", {}).get("pages", {})
+        desc = " ".join(pg.get("description", "") for pg in pages.values()).lower()
+        if re.search(r"\b(film|movie|album|song|director|actor|actress|singer|rapper|band|novel|book|video game|television|tv series|episode|character|footballer|politician)\b", desc):
+            continue                                       # pop-culture page with the same words, not the science
+        txt = " ".join(pg.get("extract", "") for pg in pages.values()); low = txt.lower()
+        cover = sum(1 for k in set(keys) if k in low)
+        paras = [p.strip() for p in txt.split("\n") if len(p.strip()) > 80]
+        def ps(p): pl = p.lower(); return sum(1 for k in set(keys) if k in pl) * 10 + sum(pl.count(k) for k in keys)
+        keep = [p for p in sorted(paras, key=lambda p: -ps(p)) if ps(p) >= 10][:6]
+        if keep: arts.append((cover * 100 + sum(ps(p) for p in keep), cover, title, keep))
+    need = min(2, len(set(keys))) if keys else 0
+    ranked = sorted(arts, key=lambda a: -a[0])
+    arts = [a for a in ranked if a[1] >= need][:3] or ranked[:2]
+    if arts: arts = [a for a in arts if a[0] >= 0.35 * arts[0][0]]          # drop weak, off-topic extras
+    chunks = ["[%s]\n%s" % (t, "\n".join(k)) for _, _, t, k in arts]
+    sources = ["https://en.wikipedia.org/wiki/" + urllib.parse.quote(t.replace(" ", "_")) for _, _, t, _ in arts]
+    text = "\n\n".join(chunks)[:max_chars]
+    if not text.strip(): raise RuntimeError("Wikipedia par is topic ka kuch nahi mila - topic thoda badal ke likho")
+    return text, sources
+
+SCRIPT_SYSTEM = """You write YouTube Shorts scripts in the exact style of Zack D Films, in a strict text format for a Blender add-on.
+STYLE: 25-35 seconds, 70-100 words, 10-14 short lines. Line 1 is the hook and already shows the most shocking moment
+("This is what happens when..." / "If you ... this happens."). Then a common belief or myth, the surprising truth,
+how it works step by step, one X-ray/inside moment, the most dramatic consequence, and a short punchline ending.
+Simple words a 12-year-old understands. Every line is something we can SHOW on screen.
+FACTS: use ONLY facts found in RESEARCH. No numbers or claims that are not in RESEARCH. No exaggeration.
+FORMAT (nothing else, no markdown, no explanations):
+TOPIC: <the question>
+TEMPLATE: <one of: TEMPLATES>
+ENV: <one of: ENVS>
+HERO: <search words for ONE free realistic 3D model, e.g. "realistic sedan car"> | <its real length in meters>
+PROP: <optional second model> | <meters>          (0-2 PROP lines)
+INSIDE: <optional model shown only in x-ray> | <meters>   (0-1 INSIDE line)
+<blank line>
+<script lines, one sentence per line, each may end with tags>
+TAGS: {fx:a,b} with a,b from: FXLIST  ;  {cam:x} with x from: CAMS
+Put {fx:...} on the lines where that effect is visible. Use xray on 1-2 lines that explain the inside. Use punch on the myth-busting line.
+Use rain/lightning only if the topic is about storms or electricity."""
+
+def script_prompt(topic, research):
+    sysmsg = (SCRIPT_SYSTEM.replace("TEMPLATES", ", ".join(TEMPLATES)).replace("ENVS", ", ".join(ENVS))
+              .replace("FXLIST", " ".join(FX_LIST)).replace("CAMS", " ".join(CAM_PRESETS)))
+    user = "TOPIC: %s\n\nRESEARCH (only use these facts):\n%s\n\nWrite the script now." % (topic, research)
+    return sysmsg, user
+
+def clean_ai_script(raw):
+    t = re.sub(r"^```[a-z]*\s*|\s*```$", "", raw.strip(), flags=re.M)
+    lines = []
+    for ln in t.splitlines():
+        s = ln.replace("**", "").replace("__", "").strip().strip("*").strip()
+        s = re.sub(r"^(\d+[.)]|[-*•])\s+", "", s)               # numbered / bulleted lines
+        if re.match(r"^(TAGS|NOTE|SOURCES?)\s*:", s, re.I): continue
+        lines.append(s)
+    return "\n".join(lines).strip() + "\n"
+
+def validate_script(text, p):
+    plan = plan_from_script(text, p)
+    hero = [x for x in plan["subjects"] if x["role"] == "hero"]
+    if not hero: raise RuntimeError("HERO line missing")
+    if not (6 <= len(plan["shots"]) <= 30): raise RuntimeError("needs 10-14 script lines, got %d shots" % len(plan["shots"]))
+    words = len(plan["voiceover"].split())
+    if not (45 <= words <= 140): raise RuntimeError("needs 70-100 words, got %d" % words)
+    return plan
+
+def start_auto(plan_text=None):
+    """The whole pipeline after a script exists: read -> find + download free assets -> build -> check -> save."""
+    if plan_text is not None: text_block("SS_SCRIPT", plan_text)
+    plan = read_script_to_plan()
+    if not bpy.data.filepath:
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(project_dir(), slug(S().project_name) + "_WIP.blend"))
+    def after_dl(ok):
+        try: set_status(run_ui(build_scene, plan))
+        except Exception as e:
+            traceback.print_exc(); set_status("Build error: %s" % e)
+    def after_find():
+        set_status("Download ho raha hai ..."); start_download(after_dl)
+    start_find(plan, after_find)
+
+class SS_OT_topic_auto(bpy.types.Operator):
+    bl_idname = "ss.topic_auto"; bl_label = "TOPIC SE POORI VIDEO"
+    bl_description = ("Sirf topic do: Wikipedia research -> free AI script (sirf research ke facts) -> assets download -> "
+                      "scene, cameras, FX, captions, sound -> check -> save. Render nahi")
+    def execute(self, ctx):
+        p = S(); topic = p.topic.strip()
+        if not topic: self.report({"ERROR"}, "Upar Topic likho"); return {"CANCELLED"}
+        cfg = ai_cfg()
+        if cfg["provider"] == "GEMINI" and not cfg["gemini_key"].strip():
+            self.report({"ERROR"}, "Preferences mein Gemini key daalo, ya AI ko Ollama par set karo"); return {"CANCELLED"}
+        if not cfg["sketchfab_token"].strip():
+            self.report({"WARNING"}, "Sketchfab token nahi hai - hero model sirf Poly Haven se milega")
+        holder = {}
+        def work():
+            research, sources = research_topic(topic)
+            sysmsg, user = script_prompt(topic, research)
+            last_err, text = None, ""
+            for attempt in range(3):
+                msg = user if not last_err else (user + "\n\nYour previous answer was rejected: %s\nPrevious answer:\n%s\nFix it." % (last_err, text))
+                try: raw = ai_chat(sysmsg, msg, cfg=cfg)
+                except Exception as e:
+                    if attempt == 0: return None, research, sources          # no AI reachable -> skeleton for the user
+                    raise
+                text = clean_ai_script(raw)
+                try:
+                    validate_script(text, holder["p"]); last_err = None; break
+                except Exception as e:
+                    last_err = str(e)
+            if last_err: raise RuntimeError("AI ki script 3 baar galat aayi: " + last_err)
+            src = "\n".join("# SOURCE: " + s for s in sources)
+            return text + "\n" + src + "\n", research, sources
+        holder["p"] = type("P", (), {"topic": p.topic, "template": p.template, "hero_search": p.hero_search, "hero_size": p.hero_size})
+        def done(res):
+            text, research, sources = res
+            text_block("SS_RESEARCH", "TOPIC: %s\n\nSOURCES:\n%s\n\n%s" % (topic, "\n".join(sources), research))
+            if text is None:
+                facts = "\n".join("# " + ln[:160] for ln in research.splitlines() if ln.strip())[:4000]
+                text_block("SS_SCRIPT", "TOPIC: %s\nTEMPLATE: %s\nHERO: realistic ??? | 1.0\n\n# AI nahi mila (Ollama band / Gemini key nahi).\n"
+                           "# Neeche research ke facts hain - inse 10-14 lines likho, phir 'SAB KHUD BANAO' dabao.\n%s\n"
+                           % (topic, p.template, facts))
+                set_status("AI nahi mila: research ho gayi, SS_SCRIPT mein facts rakh diye. Lines likh ke SAB KHUD BANAO dabao.")
+                return
+            try: run_ui(start_auto, text)
+            except Exception as e:
+                traceback.print_exc(); set_status("Error: %s" % e)
+        run_async("Research + script likh raha hai (AI)", work, done)
+        return {"FINISHED"}
+
+class SS_OT_auto(bpy.types.Operator):
+    bl_idname = "ss.auto"; bl_label = "SAB KHUD BANAO (meri script se)"
+    bl_description = "Script padho -> best free assets dhoondo + download -> scene, cameras, FX, sound -> auto check + fix -> save. Render nahi"
+    def execute(self, ctx):
+        try: start_auto()
+        except Exception as e: self.report({"ERROR"}, str(e)); return {"CANCELLED"}
+        return {"FINISHED"}
+
+# --------------------------------------------------------------------------------------
+# 8) CUSTOM ANIMATION (optional AI): AI writes bpy code, add-on runs it, auto-fixes errors (3 tries)
+# --------------------------------------------------------------------------------------
+
+CODE_SYSTEM = """You write Blender %s Python (bpy) code that runs inside the open scene.
+Context you can use:
+- Hero subject empty: bpy.data.objects['SS_HERO']. Downloaded models are children of empties named ROOT_<Name> in collection 'SS_ASSETS'.
+- Cameras SS_CAM_01.. already animated; timeline markers switch cameras. Scene is 30 fps, 9:16.
+- Helpers already defined: coll(name), set_interp(idb, 'LINEAR'|'BEZIER'|'CONSTANT'), fcurves(idb).
+Rules: realistic, smooth motion with easing; no teleporting, no clipping into the ground, no on-screen text;
+never call render or export operators; keyframe everything you animate; keep it under 150 lines.
+Return ONLY one python code block."""
+
+def scene_summary():
+    s = bpy.context.scene
+    objs = ["%s(%s) loc=%s" % (o.name, o.type, tuple(round(v, 2) for v in o.matrix_world.translation))
+            for o in s.objects if not o.name.startswith(("SS_CAM", "SS_DUST"))][:60]
+    shots = ["%d:%s" % (m.frame, m.name) for m in sorted(s.timeline_markers, key=lambda m: m.frame)]
+    return "Frames 1-%d. Objects:\n%s\nShots: %s" % (s.frame_end, "\n".join(objs), ", ".join(shots))
+
+def run_code(code):
+    if bpy.data.filepath: bpy.ops.wm.save_mainfile()        # always save before running AI code
+    ns = {"bpy": bpy, "math": math, "random": random, "coll": coll, "set_interp": set_interp, "fcurves": fcurves}
+    try:
+        from mathutils import Vector, Euler, Matrix, Quaternion
+        ns.update(Vector=Vector, Euler=Euler, Matrix=Matrix, Quaternion=Quaternion)
+    except Exception: pass
+    exec(compile(code, "SS_CODE", "exec"), ns)
+
+FORBIDDEN = ("render.render", "render.opengl", "os.remove", "shutil.rmtree", "subprocess", "wm.quit", "os.system")
+
+class SS_OT_ai_code(bpy.types.Operator):
+    bl_idname = "ss.ai_code"; bl_label = "5. Ye animation code likho + chalao"
+    bl_description = "AI bpy code likhta hai (Text editor: SS_CODE), file save karke chalata hai, error aaye toh khud theek karwata hai"
+    def execute(self, ctx):
+        p = S(); req = p.code_request.strip()
+        if not req: self.report({"ERROR"}, "Kya animate karna hai likho"); return {"CANCELLED"}
+        summary = scene_summary(); system = CODE_SYSTEM % bpy.app.version_string
+        state = {"try": 0, "msg": "Task: %s\n\nScene:\n%s" % (req, summary)}
+        cfg = ai_cfg()
+        def ask():
+            return extract_code(ai_chat(system, state["msg"], cfg=cfg))
+        def done(code):
+            state["try"] += 1
+            text_block("SS_CODE", code)
+            bad = [f for f in FORBIDDEN if f in code]
+            if bad:
+                set_status("Code mein mana kiya hua call mila (%s) - chalaya nahi. SS_CODE dekho." % bad[0]); return
+            if not p.auto_run:
+                set_status("Code SS_CODE mein ready hai. Dekh ke 'SS_CODE chalao' dabao."); return
+            try:
+                run_code(code); bpy.ops.wm.save_mainfile() if bpy.data.filepath else None
+                set_status("Animation code chal gaya (try %d). Viewport mein timeline scrub karke dekho." % state["try"])
+            except Exception:
+                err = traceback.format_exc(limit=3)
+                if state["try"] >= 3:
+                    set_status("3 try ke baad bhi error. SS_CODE aur console dekho."); print(err); return
+                state["msg"] = ("Task: %s\n\nScene:\n%s\n\nYour previous code:\n```python\n%s\n```\nIt failed with:\n%s\nFix it. Return the full corrected code."
+                                % (req, summary, code, err))
+                run_async("Error aaya, AI theek kar raha hai (try %d)" % (state["try"] + 1), ask, done)
+        run_async("AI code likh raha hai", ask, done)
+        return {"FINISHED"}
+
+class SS_OT_run_code(bpy.types.Operator):
+    bl_idname = "ss.run_code"; bl_label = "SS_CODE chalao"
+    def execute(self, ctx):
+        t = bpy.data.texts.get("SS_CODE")
+        if not t: return {"CANCELLED"}
+        try: run_code(t.as_string()); self.report({"INFO"}, "Chal gaya")
+        except Exception as e: self.report({"ERROR"}, str(e)); traceback.print_exc()
+        return {"FINISHED"}
+
+class SS_OT_voiceover_text(bpy.types.Operator):
+    bl_idname = "ss.voiceover_text"; bl_label = "5. Voiceover text (time ke saath)"
+    bl_description = "Har line ka start-end time + screen pe kya hai: apni awaaz record karke animation pe fit karo. voiceover.txt bhi save hota hai"
+    def execute(self, ctx):
+        try:
+            plan = read_script_to_plan(); fps = 30; shots = plan["shots"]; sf = []
+            for sh in shots:
+                f0 = int(round(float(sh.get("start", 0)) * fps)) + 1
+                sf.append((f0, max(f0 + 10, int(round(float(sh.get("end", 0)) * fps))), [x for x in (sh.get("fx") or []) if x in FX_LIST]))
+            write_voiceover_text(shots, sf, fps)
+        except Exception as e:
+            self.report({"ERROR"}, str(e)); return {"CANCELLED"}
+        bpy.ops.ss.open_text(name="SS_VOICEOVER"); set_status("Voiceover text ready: SS_VOICEOVER + voiceover.txt (project folder)")
+        return {"FINISHED"}
+
+class SS_OT_open_text(bpy.types.Operator):
+    bl_idname = "ss.open_text"; bl_label = "Text kholo"
+    name: StringProperty()
+    def execute(self, ctx):
+        t = bpy.data.texts.get(self.name)
+        if not t: return {"CANCELLED"}
+        for a in ctx.screen.areas:
+            if a.type == "TEXT_EDITOR": a.spaces.active.text = t; return {"FINISHED"}
+        bpy.ops.screen.area_split(direction="VERTICAL", factor=0.6)
+        a = ctx.screen.areas[-1]; a.type = "TEXT_EDITOR"; a.spaces.active.text = t
+        return {"FINISHED"}
+
+class SS_OT_test_ai(bpy.types.Operator):
+    bl_idname = "ss.test_ai"; bl_label = "AI connection test"
+    def execute(self, ctx):
+        cfg = ai_cfg()
+        run_async("AI test", lambda: ai_chat("Reply with exactly: OK", "ping", cfg=cfg)[:40], lambda r: set_status("AI se jawab: " + r))
+        return {"FINISHED"}
+
+# --------------------------------------------------------------------------------------
+# UI + settings
+# --------------------------------------------------------------------------------------
+
+class SS_Props(bpy.types.PropertyGroup):
+    template: EnumProperty(name="Template", items=[(k, v["label"], "") for k, v in TEMPLATES.items()])
+    topic: StringProperty(name="Topic", description="Jaise: How does a snake shed its skin?")
+    hero_search: StringProperty(name="Hero", description="Script mein HERO line na ho toh ye use hoga. Jaise: realistic snake")
+    hero_size: FloatProperty(name="Size m", default=1.0, min=0.005, max=100.0, description="Hero ki asli lambai (meter)")
+    flip_heading: BoolProperty(name="Hero ulta chal raha hai? (flip)", default=False)
+    auto_fix: BoolProperty(name="Auto fix", default=True)
+    handheld: BoolProperty(name="Handheld camera feel", default=True)
+    captions: BoolProperty(name="Captions (2-3 words, Zack style)", default=True)
+    show_ai: BoolProperty(name="AI tools (optional)", default=False)
+    duration: IntProperty(name="Seconds", default=30, min=10, max=60)
+    language: EnumProperty(name="Voiceover", items=[("English", "English", ""), ("Hindi", "Hindi", ""), ("Hinglish", "Hinglish", "")])
+    project_name: StringProperty(name="Project"); title: StringProperty(name="Title")
+    hero_root: StringProperty(); cam_size: FloatProperty(default=1.0)
+    status: StringProperty(default="Ready"); busy: BoolProperty(default=False)
+    candidates: CollectionProperty(type=SS_Candidate)
+    code_request: StringProperty(name="Animate", description="Jaise: make the snake slither forward along a gentle S curve for 3 seconds")
+    auto_run: BoolProperty(name="Auto-run + auto-fix", default=True)
+    mixamo_query: StringProperty(name="Mixamo", default="surprised")
+
+class SS_PT_main(bpy.types.Panel):
+    bl_label = "Shorts Studio"; bl_space_type = "VIEW_3D"; bl_region_type = "UI"; bl_category = "Shorts"
+    def draw(self, ctx):
+        p = S(); L = self.layout
+        box = L.box(); box.label(text=p.status, icon="TIME" if p.busy else "INFO")
+        # ---- AUTO (no AI)
+        tb = L.box(); tb.label(text="1 CLICK: sirf topic do", icon="LIGHT")
+        tb.prop(p, "topic", text="")
+        r = tb.row(); r.scale_y = 1.8; r.enabled = not p.busy; r.operator("ss.topic_auto", icon="SHADERFX")
+        if bpy.data.texts.get("SS_RESEARCH"): tb.operator("ss.open_text", text="Research + sources dekho").name = "SS_RESEARCH"
+        box = L.box(); box.label(text="Ya apni script se (bina AI)", icon="PLAY")
+        col = box.column(align=True)
+        col.prop(p, "template", text="")
+        col.operator("ss.new_script", icon="TEXT")
+        r = col.row(align=True); r.prop(p, "hero_search", text="Hero"); r.prop(p, "hero_size", text="m")
+        col.prop(p, "flip_heading"); r = col.row(align=True); r.prop(p, "auto_fix"); r.prop(p, "handheld")
+        col.prop(p, "captions")
+        big = box.row(); big.scale_y = 1.8; big.enabled = not p.busy
+        big.operator("ss.auto", icon="SHADERFX")
+        # ---- manual steps
+        col = L.column(align=True); col.label(text="Ya step-by-step:")
+        col.operator("ss.read_script", icon="TEXT")
+        if bpy.data.texts.get("SS_PACKAGE"):
+            col.operator("ss.open_text", text="Titles / Description / Hashtags dekho", icon="FILE_TEXT").name = "SS_PACKAGE"
+        col.operator("ss.find_assets", icon="VIEWZOOM")
+        last = None
+        for i, c in enumerate(p.candidates):
+            if c.need != last:
+                col.label(text="Need: %s (%s)" % (c.need, c.role), icon="OBJECT_DATA"); last = c.need
+            row = col.row(align=True); row.prop(c, "use", text="")
+            ic = thumb_icon(c)
+            if ic: row.template_icon(icon_value=ic, scale=2.0)
+            row.label(text="%s [%s] %s%s" % (c.title[:24], c.source[:2].upper(), ("%dk tris" % (c.faces // 1000)) if c.faces else "",
+                                              " OK" if c.local else ""))
+        if len(p.candidates): col.operator("ss.download_assets", icon="IMPORT")
+        r = col.row(align=True); r.prop(p, "mixamo_query", text="")
+        op = r.operator("ss.mixamo", text="", icon="URL"); op.query = p.mixamo_query
+        r.operator("ss.import_latest_fbx", text="", icon="ARMATURE_DATA")
+        col.operator("ss.build", icon="SCENE")
+        r = col.row(align=True); r.operator("ss.check", icon="CHECKMARK")
+        r.operator("ss.deep_check", text="Poora check", icon="RESTRICT_RENDER_OFF")
+        if bpy.data.texts.get("SS_CHECK_ALL"): r.operator("ss.open_text", text="", icon="TEXT").name = "SS_CHECK_ALL"
+        if bpy.data.texts.get("SS_CHECK"): r.operator("ss.open_text", text="Report").name = "SS_CHECK"
+        col.operator("ss.voiceover_text", icon="SPEAKER")                       # timed voiceover text for your own recording
+        if bpy.data.texts.get("SS_CREDITS"):
+            L.operator("ss.open_text", text="Credits (description mein daalo)", icon="COPYRIGHT").name = "SS_CREDITS"
+        # ---- optional AI
+        L.prop(p, "show_ai", icon="TRIA_DOWN" if p.show_ai else "TRIA_RIGHT", emboss=False)
+        if p.show_ai:
+            col = L.box().column(align=True)
+            r = col.row(align=True); r.prop(p, "duration"); r.prop(p, "language", text="")
+            col.operator("ss.plan", text="AI se script + title", icon="TEXT")
+            col.separator(); col.prop(p, "code_request", text=""); col.prop(p, "auto_run")
+            col.operator("ss.ai_code", icon="SCRIPT")
+            r = col.row(align=True); r.operator("ss.run_code", icon="PLAY")
+            r.operator("ss.open_text", text="Code dekho").name = "SS_CODE"
+        L.label(text="Render khud karo: Ctrl+F12", icon="RENDER_ANIMATION")
+
+class SS_Prefs(bpy.types.AddonPreferences):
+    bl_idname = ADDON_ID
+    ai_provider: EnumProperty(name="AI", items=[("OLLAMA", "Local (Ollama)", "Mac ya isi PC par Ollama"), ("GEMINI", "Gemini free API", "Google AI Studio key")])
+    ollama_url: StringProperty(name="Ollama URL", default="http://localhost:11434", description="Mac par chal raha ho toh http://<mac-ip>:11434")
+    ollama_model: StringProperty(name="Ollama model", default="qwen2.5-coder:14b")
+    gemini_key: StringProperty(name="Gemini key", subtype="PASSWORD")
+    gemini_model: StringProperty(name="Gemini model", default="gemini-flash-latest")
+    sketchfab_token: StringProperty(name="Sketchfab token", subtype="PASSWORD")
+    project_root: StringProperty(name="Projects folder", subtype="DIR_PATH", default="~/OneDrive/Documents/BlenderProjects")
+    tex_res: EnumProperty(name="Texture size", items=[("1k", "1K (fast)", ""), ("2k", "2K", ""), ("4k", "4K (heavy)", "")], default="2k")
+    def draw(self, ctx):
+        L = self.layout
+        L.prop(self, "ai_provider")
+        if self.ai_provider == "OLLAMA": L.prop(self, "ollama_url"); L.prop(self, "ollama_model")
+        else: L.prop(self, "gemini_key"); L.prop(self, "gemini_model")
+        L.operator("ss.test_ai")
+        L.prop(self, "sketchfab_token"); L.prop(self, "project_root"); L.prop(self, "tex_res")
+
+CLASSES = (SS_Candidate, SS_Props, SS_Prefs, SS_OT_plan, SS_OT_new_script, SS_OT_read_script, SS_OT_find_assets,
+           SS_OT_download_assets, SS_OT_mixamo, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
+           SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_open_text, SS_OT_test_ai, SS_PT_main)
+
+@bpy.app.handlers.persistent
+def _ss_lock_output(only_if_ss=True):
+    """Final-video settings on every Shorts Studio scene: 1080x1920 @100%, 30 fps, H.264 MP4 high quality + AAC sound."""
+    if only_if_ss and not bpy.data.scenes.get("SS_EDIT"): return
+    for sc in bpy.data.scenes:
+        r = sc.render
+        try:
+            r.fps, r.fps_base = 30, 1.0
+            r.resolution_x, r.resolution_y, r.resolution_percentage = 1080, 1920, 100
+            try: r.image_settings.media_type = "VIDEO"
+            except Exception: pass
+            r.image_settings.file_format = "FFMPEG"
+            r.ffmpeg.format = "MPEG4"; r.ffmpeg.codec = "H264"
+            r.ffmpeg.constant_rate_factor = "HIGH"; r.ffmpeg.ffmpeg_preset = "GOOD"
+            r.ffmpeg.audio_codec = "AAC"; r.ffmpeg.audio_bitrate = 192; r.ffmpeg.audio_channels = "STEREO"
+            r.use_sequencer = True
+        except Exception as e: print("Shorts Studio lock output:", e)
+
+def _ss_render_guard(scene, *a):
+    if not bpy.data.scenes.get("SS_EDIT") or _SS_CHECKING[0]: return
+    _ss_lock_output()
+    try:                                     # free the GPU: a Material/Rendered viewport during the render drops black frames
+        for scr in bpy.data.screens:
+            for ar in scr.areas:
+                if ar.type == "VIEW_3D":
+                    for sp in ar.spaces:
+                        if sp.type == "VIEW_3D" and sp.shading.type in ("MATERIAL", "RENDERED"): sp.shading.type = "SOLID"
+    except Exception as e: print("Shorts Studio viewport:", e)
+    if scene.name != "SS_EDIT":
+        print("Shorts Studio: WARNING - rendering '%s'. Captions only come from the SS_EDIT scene." % scene.name)
+
+@bpy.app.handlers.persistent
+def _ss_on_load(*a):
+    if not bpy.data.scenes.get("SS_EDIT"): return
+    _ss_lock_output()
+    for w in bpy.context.window_manager.windows:   # open straight on the captioned + sound edit
+        try: w.scene = bpy.data.scenes["SS_EDIT"]
+        except Exception: pass
+
+@bpy.app.handlers.persistent
+def _ss_on_save(*a):
+    _ss_lock_output()
+
+def register():
+    global _PREVIEWS
+    import bpy.utils.previews
+    _PREVIEWS = bpy.utils.previews.new()
+    if _ss_render_guard not in bpy.app.handlers.render_init: bpy.app.handlers.render_init.append(_ss_render_guard)
+    for h, lst in ((_ss_on_load, bpy.app.handlers.load_post), (_ss_on_save, bpy.app.handlers.save_pre)):
+        for old in [f for f in lst if getattr(f, "__name__", "") == h.__name__]: lst.remove(old)
+        lst.append(h)
+    for c in CLASSES: bpy.utils.register_class(c)
+    bpy.types.Scene.ss = PointerProperty(type=SS_Props)
+
+def unregister():
+    global _PREVIEWS
+    if _ss_render_guard in bpy.app.handlers.render_init: bpy.app.handlers.render_init.remove(_ss_render_guard)
+    for lst in (bpy.app.handlers.load_post, bpy.app.handlers.save_pre):
+        for old in [f for f in lst if getattr(f, "__name__", "") in ("_ss_on_load", "_ss_on_save")]: lst.remove(old)
+    del bpy.types.Scene.ss
+    for c in reversed(CLASSES): bpy.utils.unregister_class(c)
+    if _PREVIEWS is not None:
+        bpy.utils.previews.remove(_PREVIEWS); _PREVIEWS = None

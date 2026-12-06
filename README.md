@@ -1,0 +1,43 @@
+# Shorts Studio (Blender add-on)
+
+Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, character, camera, animation, captions, sound aur voiceover text. Video render nahi karta, sirf banake save karta hai.
+
+## Install (kisi bhi laptop pe)
+
+1. **Blender 5.3** install karo (kam se kam 4.2).
+2. Is repo se `release/shorts_studio-2.18.0.zip` download karo. Zip ko unzip **mat** karna.
+3. Blender me **Edit > Preferences > Get Extensions** kholo. Upar right ke chhote arrow (⌄) pe click karke **Install from Disk** chuno, phir zip select karo.
+4. Insaan wale characters ke liye **Get Extensions** me "MPFB" search karke **Install** karo (free hai).
+5. **Edit > Preferences > Add-ons > Shorts Studio** kholo:
+   - **AI:** "Gemini free API" chuno, aistudio.google.com se free key banao aur paste karo. "Test AI" dabao.
+   - **Projects folder:** jahan videos save honi chahiye.
+   - **Sketchfab token** (optional): zyada free 3D models ke liye.
+
+## Video kaise banaye
+
+1. 3D view me **N** dabao, phir right panel me **Shorts** tab kholo.
+2. Do tareeke hain:
+   - **Sirf topic se:** sabse upar ke box me topic likho, phir **TOPIC SE POORI VIDEO** dabao.
+   - **Apni script se:** **Script likho / kholo** dabao, script paste karo (examples `scripts/` folder me hain), phir **SAB KHUD BANAO** dabao.
+3. Build ke end me app khud **poora check** karta hai: har frame (chehra, haath, kapde) aur har shot (light, focus, framing). Status me **CHECK OK** ya **NOT OK** aata hai. Poori report `SS_CHECK_ALL` text me milti hai.
+4. **Voiceover text (time ke saath)** button dabao. Har line ka time milega, usi hisaab se apni awaaz record karo.
+5. Render ke liye **SS_EDIT** scene chuno, phir **Render > Render Animation** dabao (1080x1920, 30 fps, captions + sound).
+
+## Ready kits (`HOOK:` line)
+
+| HOOK | Scene |
+|---|---|
+| `sleep_pain` / `transfusion` | bed pe sota insaan, dard, IV drip |
+| `touch_pain` | fence ko chhoona, kaanta chubhna |
+| `wheelie` | cycle wheelie, park, balance graphics |
+| `hair_lift` | baal se crate uthana + magnified baal, keratin, root |
+
+Body ke andar ke environments (`ENV:`): `blood_vessel`, `skin_section`.
+
+## Folder
+
+- `shorts_studio/`: add-on ka source code
+- `release/`: install karne wala zip
+- `scripts/`: example scripts
+
+Free tools only. API keys code me nahi hain, wo sirf Blender preferences me rehti hain.

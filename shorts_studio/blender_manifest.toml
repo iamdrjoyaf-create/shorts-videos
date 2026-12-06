@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "shorts_studio"
+version = "2.18.0"
+name = "Shorts Studio"
+tagline = "Topic se script, title, assets aur cinematic Shorts scene"
+maintainer = "Shorts Studio"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+network = "AI (Ollama/Gemini) se script banana aur Poly Haven/Sketchfab se free assets download karna"
+files = "Assets, audio, credits aur .blend project folder mein save karna"
