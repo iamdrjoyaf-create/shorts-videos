@@ -6691,6 +6691,9 @@ def build_scene(plan):
         except Exception as e: print("blanket refit failed", e)
     try: n_sp = apply_screenplay(s, plan); print("shot-list applied:", n_sp)
     except Exception as e: print("shot-list failed", e); traceback.print_exc()
+    if HOOK.get("lion"):                          # mocap may have moved his arms/legs: check the gap to the lion once more
+        try: keep_apart(HOOK["lion"], _man_points, frames)
+        except Exception as e: print("clearance 2 failed", e)
     s.frame_set(1)
     bpy.ops.wm.save_mainfile()
     for w in bpy.context.window_manager.windows: w.scene = s
