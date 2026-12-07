@@ -3356,7 +3356,7 @@ def animal_clip(arm, acts, name, f0, f1, speed=1.0, track=0, blend=5):
     tr.mute = False
     st = tr.strips.new("%s_%d" % (name, f0), int(f0), a)
     st.scale = 1.0 / max(0.05, speed); clip = (a.frame_range[1] - a.frame_range[0]) * st.scale
-    st.repeat = max(1.0, (f1 - f0 + blend) / max(1.0, clip))
+    st.repeat = max(0.1, (f1 - f0 + blend) / max(1.0, clip))      # a slow clip may need less than one loop
     st.blend_in = st.blend_out = min(blend, (st.frame_end - st.frame_start) / 3)
     for at_ in ("extrapolation", "extend_mode"):          # renamed in Blender 5.x
         if hasattr(st, at_):
@@ -3590,8 +3590,11 @@ def _lion_animate(segs, frames):
     def clip(n, a, b, sp=1.0):
         nonlocal k
         if b > a:
-            n2, sp2 = gait_speed(lion, HOOK.get("stride", {}), n, a, b, sp)     # feet match the ground speed: no sliding
-            animal_clip(la, A, n2, a, b, sp2, k); k += 1
+            try:
+                n2, sp2 = gait_speed(lion, HOOK.get("stride", {}), n, a, b, sp)     # feet match the ground speed: no sliding
+                animal_clip(la, A, n2, a, b, sp2, k)
+            except Exception as e: print("lion clip", n, a, b, e)
+            k += 1
     base = la.animation_data.nla_tracks.get("SS_CLIP_BASE")                  # bottom layer: a near-still walk under everything,
     if base is None and A.get("Walk"):                                       # so no frame is ever left without a pose
         base = la.animation_data.nla_tracks.new(); base.name = "SS_CLIP_BASE"; base.mute = False
@@ -3711,8 +3714,8 @@ def lion_camera(i, fx, f0, f1, alt=False):
     tab = {"lsit": ("man", 30, (-3.4, -2.4, 0.5), (-2.8, -2.0, 0.35)), "lwatch": ("lionhead", 85, (3.0, -0.8, -0.05), (2.6, -0.7, -0.05)),
            "lstalk": ("lion", 40, (1.0, -4.2, -0.5), (0.6, -3.8, -0.5)), "lturn": ("face", 55, (1.1, 1.3, 0.05), (0.9, 1.05, 0.05)),
            "lcharge": ("lion", 32, (5.0, -1.6, -0.45), (3.2, -1.2, -0.4)), "lleap": ("mid", 28, (0.4, -6.0, 0.3), (0.0, -5.6, 0.3)),
-           "ldodge": ("man", 32, (2.8, -3.0, 0.1), (2.4, -2.6, 0.0)), "lmiss": ("edge", 30, (2.6, 2.4, 0.2), (2.0, 2.0, 0.1)),
-           "lstand": ("duel", 28, (-2.4, -2.9, -0.2), (-2.0, -2.5, -0.25)), "lback": ("duel", 30, (-2.0, -3.2, 0.1), (-2.4, -3.6, 0.2)),
+           "ldodge": ("man", 32, (2.8, -3.0, 0.1), (2.4, -2.6, 0.0)), "lmiss": ("lion", 30, (3.4, -1.3, -0.15), (2.9, -1.0, -0.2)),   # over the drop, looking back at its face
+           "lstand": ("duel", 28, (2.6, -2.6, -0.25), (2.3, -2.3, -0.3)), "lback": ("duel", 30, (2.9, -2.9, 0.0), (3.3, -3.3, 0.1)),  # side two-shot: man and lion both clear
            "lrelief": ("face", 50, (0.5, 1.6, 0.05), (0.3, 0.95, 0.02))}
     tn, lens, a, b = tab.get(x_, tab["lsit"])
     if tn not in T: tn = "man"
@@ -4690,7 +4693,7 @@ def ensure_mpfb():
         with zipfile.ZipFile(zp) as z: z.extractall(data)
     return data
 
-def mpfb_actor(desc, root):
+def mpfb_actor(desc, root, face=True, clothes_name=None):
     """A real-looking clothed human with a game rig and ARKit face shape keys, built locally by MPFB."""
     import importlib
     d = (desc or "").lower()
@@ -4710,7 +4713,7 @@ def mpfb_actor(desc, root):
     hair = "bob02" if fem else "short02"
     for rx_, hn in ((r"ponytail", "ponytail01"), (r"braid", "braid01"), (r"long hair|long-hair", "long01"), (r"afro", "afro01")):
         if re.search(rx_, d) and os.path.isdir(os.path.join(data, "hair", hn)): hair = hn; break
-    clothes = "female_casualsuit01" if fem else "male_casualsuit01"   # plain, no logo
+    clothes = clothes_name or ("female_casualsuit01" if fem else "male_casualsuit01")   # plain, no logo
     shoes = "shoes01" if re.search(r"\b(shoes?|sneakers?|rider|cyclist|runner)\b", d) else None
     win = bpy.context.window_manager.windows[0]
     area = next((a for a in win.screen.areas if a.type == "VIEW_3D"), win.screen.areas[0])
@@ -4731,10 +4734,11 @@ def mpfb_actor(desc, root):
             if f:
                 try: HS.add_mhclo_asset(f, bm, asset_type=typ)
                 except Exception as e: print("mpfb asset", nm, e)
-        try:
-            FS.load_targets(bm, load_microsoft_visemes=False, load_meta_visemes=False, load_arkit_faceunits=True)
-            FS.interpolate_targets(bm)
-        except Exception as e: print("mpfb face", e)
+        if face:
+            try:
+                FS.load_targets(bm, load_microsoft_visemes=False, load_meta_visemes=False, load_arkit_faceunits=True)
+                FS.interpolate_targets(bm)
+            except Exception as e: print("mpfb face", e)
     C = coll("SS_ASSETS")
     for o in [o for o in D.objects if o not in before]:
         for c in list(o.users_collection): c.objects.unlink(o)
