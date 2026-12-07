@@ -6279,12 +6279,13 @@ def character_check(fix=True, only=None):
                     pts = [ev.matrix_world @ me.vertices[i].co for i in hverts if i < len(me.vertices)]; ev.to_mesh_clear()
                     lo = np.min(pts, axis=0) if pts else None; hi = np.max(pts, axis=0) if pts else None
                     for o in props:
+                        if min(abs(v) for v in o.matrix_world.to_scale()) < 1e-4: continue     # hidden by scale 0 (e.g. the 4 m umbrella before its shot)
                         bb = [o.matrix_world @ __import__("mathutils").Vector(c) for c in o.bound_box]
                         bmn = np.min(bb, axis=0); bmx = np.max(bb, axis=0)
                         if np.any(hi < bmn - 0.02) or np.any(lo > bmx + 0.02): continue
                         t = _rigid_bvh(o, bvh)
                         if t is None: continue
-                        inv = o.matrix_world.inverted()
+                        inv = o.matrix_world.inverted_safe()
                         for p in pts:
                             loc, nrm, idx, d = t.find_nearest(inv @ p, 0.05)
                             if loc is not None and (inv @ p - loc).dot(nrm) < 0 and d > 0.006:
