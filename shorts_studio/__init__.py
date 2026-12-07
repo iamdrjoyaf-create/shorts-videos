@@ -3342,8 +3342,10 @@ def animal_clip(arm, acts, name, f0, f1, speed=1.0, track=0, blend=5):
     a = acts.get(name)
     if a is None: return None
     ad = arm.animation_data or arm.animation_data_create()
-    while len(ad.nla_tracks) < 2: ad.nla_tracks.new()
-    tr = ad.nla_tracks[track % 2]
+    nm_ = ("SS_CLIP_A", "SS_CLIP_B")[track % 2]          # own tracks: the glTF importer fills the stack with muted stash tracks
+    tr = ad.nla_tracks.get(nm_)
+    if tr is None: tr = ad.nla_tracks.new(); tr.name = nm_
+    tr.mute = False
     st = tr.strips.new("%s_%d" % (name, f0), int(f0), a)
     st.scale = 1.0 / max(0.05, speed); clip = (a.frame_range[1] - a.frame_range[0]) * st.scale
     st.repeat = max(1.0, (f1 - f0 + blend) / max(1.0, clip))
@@ -3465,7 +3467,8 @@ def block_hook_lion(hook, actor_root, actor_h, sf, frames):
     if HOOK.get("lion"):
         try: HOOK["stride"] = animal_strides(HOOK["lion"], HOOK["larm"], HOOK["lacts"])
         except Exception as e: print("stride measure failed", e); HOOK["stride"] = {}
-    _lion_animate(segs, frames)
+    try: _lion_animate(segs, frames)
+    except Exception as e: print("lion animate failed", e); traceback.print_exc()
     try: n_ = keep_apart(HOOK.get("lion"), _man_points, frames); print("lion clearance: %d frames pushed" % n_)
     except Exception as e: print("clearance failed", e); traceback.print_exc()
 
