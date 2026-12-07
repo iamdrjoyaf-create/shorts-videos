@@ -1714,6 +1714,7 @@ def block_hook(hook, actor_root, actor_h, sf, frames):
     if (hook or {}).get("type") == "hair_lift": return block_hook_hair(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "quake": return block_hook_quake(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "lion_attack": return block_hook_lion(hook, actor_root, actor_h, sf, frames)
+    if (hook or {}).get("type") == "roof_jump": return block_hook_roof(hook, actor_root, actor_h, sf, frames)
     O = Vector(HOOK_AT); H = actor_h or 1.8
     def fr(name):                                       # first shot with that hook fx -> (f0, f1)
         for f0, f1, fx in sf:
@@ -2050,6 +2051,11 @@ def _hook_face(meshes, f_pain, frames, sleep=True, f_grab=None, end=None):
 
 def hook_camera(i, fx, f0, f1):
     T = HOOK["T"]
+    if HOOK.get("type") == "roof_jump":
+        if not any(x in RJ_FX for x in fx):
+            prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in RJ_FX]
+            return roof_camera(i, prev[-1:] or ["rstand"], f0, f1, alt=True)
+        return roof_camera(i, fx, f0, f1)
     if HOOK.get("type") == "lion_attack":
         if not any(x in LION_FX for x in fx):
             prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in LION_FX]
@@ -3735,6 +3741,321 @@ def lion_camera(i, fx, f0, f1, alt=False):
         cam.location = v; cam.keyframe_insert("location", frame=f)
     if x_ in ("lcharge", "ldodge", "lmiss", "lstand"):
         for idx in range(3): _noise_on(cam, "location", idx, 0.035, 2.0, f0, f1, idx * 7.0 + i)
+    return cam
+
+# ---------------- ROOF JUMP KIT (v2.25): a man jumps off a 10-storey roof holding an umbrella ----------------
+# Facts used by the example script: big rain umbrella ~1.7 m wide; it would need >= 4 m (and never flip) for a safe
+# 5 m/s landing (Univ. of Leicester, Physics Special Topics 2023); MythBusters: umbrellas slowed the fall, landing still deadly.
+RJ_FX = ("rstand", "rlook", "rjump", "rfall", "rsize", "rflip", "rfast", "rfreeze", "rgiant")
+FX_LIST += [x for x in RJ_FX if x not in FX_LIST]
+HOOK_FX = tuple(HOOK_FX) + tuple(x for x in RJ_FX if x not in HOOK_FX)
+
+def _day_facade():
+    m = D.materials.get("SS_RJ_Facade")
+    if m: return m
+    m = D.materials.new("SS_RJ_Facade"); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled"); lk(b.outputs[0], out.inputs["Surface"])
+    tc = nt.nodes.new("ShaderNodeTexCoord"); sep = nt.nodes.new("ShaderNodeSeparateXYZ"); lk(tc.outputs["Object"], sep.inputs[0])
+    uu = nt.nodes.new("ShaderNodeMath"); uu.operation = "ADD"; lk(sep.outputs[0], uu.inputs[0]); lk(sep.outputs[1], uu.inputs[1])
+    cmb = nt.nodes.new("ShaderNodeCombineXYZ"); lk(uu.outputs[0], cmb.inputs[0]); lk(sep.outputs[2], cmb.inputs[1])
+    br = nt.nodes.new("ShaderNodeTexBrick")
+    for k, v in (("Scale", 1.0), ("Mortar Size", 0.55), ("Brick Width", 1.6), ("Row Height", 3.0), ("Mortar Smooth", 0.0)):
+        if k in br.inputs: br.inputs[k].default_value = v
+    try: br.offset = 0.0; br.squash = 1.0
+    except Exception: pass
+    br.inputs["Color1"].default_value = (0.05, 0.08, 0.12, 1); br.inputs["Color2"].default_value = (0.07, 0.1, 0.14, 1)
+    br.inputs["Mortar"].default_value = (0.62, 0.58, 0.52, 1); lk(cmb.outputs[0], br.inputs["Vector"])
+    lk(br.outputs["Color"], b.inputs["Base Color"])
+    rr = nt.nodes.new("ShaderNodeMapRange"); rr.inputs["To Min"].default_value = 0.85; rr.inputs["To Max"].default_value = 0.08
+    lk(br.outputs["Fac"], rr.inputs["Value"]); lk(rr.outputs[0], b.inputs["Roughness"])          # glass windows shiny, concrete matte
+    return m
+
+def _umbrella(name, C, R=0.85, col=(0.75, 0.04, 0.05)):
+    """Procedural umbrella, handle bottom at the origin, shaft up +Z. Canopy has a shape key 'Inside' (flipped by wind)."""
+    import bmesh
+    from mathutils import Vector
+    root = D.objects.new(name, None); C.objects.link(root)
+    met = principled_mat("SS_RJ_Metal", (0.2, 0.2, 0.22), rough=0.3); _sock(next(n for n in met.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 1.0)
+    sh = _cyl_obj(name + "_Shaft", C, 0.009, 0.95, 10); sh.location = (0, 0, 0.475); sh.parent = root; sh.data.materials.append(met)
+    hd = principled_mat("SS_RJ_Handle", (0.08, 0.05, 0.03), rough=0.5)
+    cu = D.curves.new(name + "_Hook", "CURVE"); cu.dimensions = "3D"; cu.bevel_depth = 0.016; cu.bevel_resolution = 3
+    sp = cu.splines.new("BEZIER"); sp.bezier_points.add(2)
+    for bp, co in zip(sp.bezier_points, ((0, 0, 0.12), (0, 0, -0.02), (0.08, 0, -0.03))):
+        bp.co = co; bp.handle_left_type = bp.handle_right_type = "AUTO"
+    cu.materials.append(hd); hk = D.objects.new(name + "_Hook", cu); C.objects.link(hk); hk.parent = root
+    fab = D.materials.get("SS_RJ_Fabric")
+    if fab is None:
+        fab = principled_mat("SS_RJ_Fabric", col, rough=0.55); nt = fab.node_tree; b = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        _sock(b, ["Sheen Weight", "Sheen"], 0.5)
+        try: fab.use_backface_culling = False
+        except Exception: pass
+    nr, ns = 14, 64; h = 0.32 * R / 0.85; top = 0.98
+    bm = bmesh.new(); rows = []
+    tip = bm.verts.new((0, 0, top + 0.01))
+    for i in range(1, nr + 1):
+        t = i / nr; row = []
+        for j in range(ns):
+            a = 2 * math.pi * j / ns; scal = 1.0 - 0.07 * t ** 3 * abs(math.sin(4 * a)) ** 0.5     # scalloped edge between the 8 ribs
+            r = R * t * scal; z = top - h * t * t + 0.02 * t ** 3 * (1 - abs(math.cos(4 * a)))
+            row.append(bm.verts.new((r * math.cos(a), r * math.sin(a), z)))
+        rows.append(row)
+    for j in range(ns): bm.faces.new((tip, rows[0][j], rows[0][(j + 1) % ns]))
+    for i in range(nr - 1):
+        for j in range(ns):
+            k = (j + 1) % ns; bm.faces.new((rows[i][j], rows[i + 1][j], rows[i + 1][k], rows[i][k]))
+    me = D.meshes.new(name + "_Canopy"); bm.to_mesh(me); bm.free(); me.materials.append(fab)
+    for p in me.polygons: p.use_smooth = True
+    can = D.objects.new(name + "_Canopy", me); C.objects.link(can); can.parent = root
+    so = can.modifiers.new("Thick", "SOLIDIFY"); so.thickness = 0.004
+    can.shape_key_add(name="Basis", from_mix=False); kb = can.shape_key_add(name="Inside", from_mix=False)
+    for v, pv in zip(kb.data, me.vertices):                         # wind pushes the rim up past the top: a bowl, ribs bent
+        x, y, z = pv.co; r = math.hypot(x, y); t = r / R
+        if r > 1e-5:
+            k_ = 0.82 + 0.05 * math.sin(7 * math.atan2(y, x)); v.co = (x * k_, y * k_, top + 0.55 * t ** 1.5 * (R / 0.85) + 0.04 * math.sin(5 * math.atan2(y, x)) * t)
+    for k in range(8):                                               # ribs (dark lines from the top to the rim)
+        a = 2 * math.pi * k / 8
+        rb = _cyl_obj(name + "_Rib%d" % k, C, 0.004, R * 1.02, 6); rb.data.materials.append(met); rb.parent = can
+        rb.location = (0.5 * R * math.cos(a), 0.5 * R * math.sin(a), top - 0.45 * h); rb.rotation_euler = (0, math.radians(90) - 0.36 * (0.85 / R) * 0.8, a)
+        rb.hide_render = rb.hide_viewport = True                     # (kept off: they cannot follow the flip shape key)
+    root["ss_canopy"] = can.name
+    return root, can
+
+def _measure_bar(name, C, width, label, parent, z):
+    """White dimension line with end ticks and a big label - the Zack-style size callout."""
+    m = principled_mat("SS_RJ_Measure", (1, 1, 1), rough=0.4, emit=(1, 1, 1), emit_strength=2.5)
+    root = D.objects.new(name, None); C.objects.link(root); root.parent = parent; root.location = (0, 0, z)
+    bar = _box(name + "_Bar", C, (0, 0, 0), (width, 0.012, 0.012), m); bar.parent = root
+    for sx in (-1, 1):
+        tk = _box(name + "_Tick", C, (sx * width / 2, 0, 0), (0.012, 0.012, 0.12), m); tk.parent = root
+    cu = D.curves.new(name + "_Txt", "FONT"); cu.body = label; cu.size = 0.22 * max(1.0, width / 1.7) ** 0.5; cu.align_x = "CENTER"
+    cu.extrude = 0.004; tx = D.objects.new(name + "_Txt", cu); C.objects.link(tx); tx.parent = root; tx.location = (0, 0, 0.1)
+    tx.rotation_euler = (math.radians(90), 0, 0); cu.materials.append(m)
+    return root
+
+def _rj_fall_curve(z0, z1, f_a, f_flip, f_b, R=0.85):
+    """Physical fall (gravity + drag of body + umbrella; less drag once it flips), time-stretched to fit the shots.
+    Returns {frame: (z, speed m/s)}."""
+    g, m = 9.81, 78.0; rho = 1.2
+    k_open = 0.5 * rho * (1.42 * math.pi * R * R + 1.0 * 0.7)        # umbrella (Cd 1.42, from the Leicester paper) + body
+    k_flip = 0.5 * rho * (0.45 * math.pi * (0.8 * R) ** 2 + 1.0 * 0.7)
+    dt = 0.005; t = 0.0; z = z0; v = 0.0; samples = [(0.0, z, 0.0)]; t_flip = None
+    frac_flip = (f_flip - f_a) / max(1, f_b - f_a)
+    while z > z1:
+        prog = (z0 - z) / max(1e-6, z0 - z1); k = k_open if prog < frac_flip else k_flip
+        if prog >= frac_flip and t_flip is None: t_flip = t
+        a = g - k * v * v / m; v += a * dt; z -= v * dt; t += dt; samples.append((t, z, v))
+    T = samples[-1][0]; out = {}
+    for f in range(f_a, f_b + 1):
+        tt = T * (f - f_a) / max(1, f_b - f_a)
+        s = min(samples, key=lambda q: abs(q[0] - tt)); out[f] = (max(z1, s[1]), s[2])
+    return out
+
+def block_hook_roof(hook, actor_root, actor_h, sf, frames):
+    from mathutils import Vector, Matrix
+    C = coll("SS_HOOK"); O = Vector(HOOK_AT); H = actor_h or 1.78; T = {}
+    BH = 30.0                                                          # 10 storeys
+    def tgt(name, loc, parent=None):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.location = loc
+        if parent is not None: e.parent = parent; e.matrix_parent_inverse = parent.matrix_world.inverted()
+        T[name] = e; return e
+    # ---------------- the street and the buildings ----------------
+    fac = _day_facade(); conc = _set_mat("SS_RJ_Concrete", (0.5, 0.48, 0.45), 0.85, 0.25, 3)
+    asph = _set_mat("SS_RJ_Asphalt", (0.07, 0.07, 0.075), 0.7, 0.3, 18); side = _set_mat("SS_RJ_Side", (0.36, 0.35, 0.34), 0.8, 0.2, 10)
+    line = principled_mat("SS_RJ_Line", (0.85, 0.82, 0.7), rough=0.5)
+    _box("SS_RJ_Road", C, O + Vector((0, -16, -0.05)), (160, 10, 0.1), asph)
+    _box("SS_RJ_SideNear", C, O + Vector((0, -9, 0.06)), (160, 4, 0.12), side)
+    _box("SS_RJ_SideFar", C, O + Vector((0, -23, 0.06)), (160, 4, 0.12), side)
+    for x in range(-70, 71, 9): _box("SS_RJ_Dash", C, O + Vector((x, -16, 0.004)), (3, 0.14, 0.01), line)
+    _box("SS_RJ_Main", C, O + Vector((0, 0, BH / 2)), (14, 14, BH), fac)
+    _box("SS_RJ_Roof", C, O + Vector((0, 0, BH + 0.05)), (14, 14, 0.1), conc)
+    for nm, loc, dims in (("PF", (0, -6.85, BH + 0.35), (14, 0.3, 0.6)), ("PL", (-6.85, 0, BH + 0.35), (0.3, 14, 0.6)), ("PR", (6.85, 0, BH + 0.35), (0.3, 14, 0.6))):
+        _box("SS_RJ_Parapet" + nm, C, O + Vector(loc), dims, conc)
+    rnd = random.Random(12)
+    for k, x in enumerate((-22, -36, 21, 36, -52, 52)):                  # neighbours on our side
+        h = rnd.uniform(18, 42); _box("SS_RJ_Nb%d" % k, C, O + Vector((x, rnd.uniform(-1, 2), h / 2)), (rnd.uniform(11, 15), 14, h), fac)
+    for k, x in enumerate(range(-60, 61, 15)):                           # the other side of the street
+        h = rnd.uniform(15, 45); _box("SS_RJ_Op%d" % k, C, O + Vector((x, -32 - rnd.uniform(0, 2), h / 2)), (rnd.uniform(12, 14.5), 14, h), fac)
+    _box("SS_RJ_Ground", C, O + Vector((0, 0, -0.12)), (400, 400, 0.1), _set_mat("SS_RJ_Dirt", (0.25, 0.24, 0.22), 0.9, 0.2, 2))
+    sun = D.lights.new("SS_RJ_Sun", "SUN"); sun.energy = 4.0; sun.color = (1.0, 0.93, 0.82); sun.angle = math.radians(1.5)
+    so = D.objects.new("SS_RJ_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(50), 0, math.radians(-25))
+    # ---------------- the man (faces the street = -Y) ----------------
+    man = D.objects.new("SS_RJ_Man", None); C.objects.link(man); man.rotation_mode = "XYZ"
+    edge = O + Vector((0, -6.85, BH + 0.65)); man.location = edge; man.rotation_euler.z = -math.pi / 2
+    arm = None; bm_ = {}
+    if actor_root:
+        kids = [actor_root] + list(actor_root.children_recursive)
+        for o in kids:
+            for c in list(o.users_collection): c.objects.unlink(o)
+            C.objects.link(o)
+        arm = next((o for o in kids if o.type == "ARMATURE"), None); meshes = [o for o in kids if o.type == "MESH"]
+        bpy.context.view_layer.update()
+        pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+        k_ = H / max(1e-6, max(p.z for p in pts) - min(p.z for p in pts)); actor_root.scale = tuple(v * k_ for v in actor_root.scale)
+        bpy.context.view_layer.update(); bm_ = _bone_map(arm) if arm else {}
+        if arm and all(x in bm_ for x in ("head", "upperarml", "upperarmr", "thighl", "thighr", "forearml", "forearmr")):
+            up = (_wpos(arm, bm_["head"]) - (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2).normalized()
+            left = _wpos(arm, bm_["upperarml"]) - _wpos(arm, bm_["upperarmr"]); left = (left - up * left.dot(up)).normalized()
+            Rm = Matrix((left, up, left.cross(up))).transposed().inverted()
+            actor_root.matrix_world = (Matrix(((0, 0, 1), (1, 0, 0), (0, 1, 0))) @ Rm).to_4x4() @ actor_root.matrix_world   # faces +X
+            bpy.context.view_layer.update()
+            pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+            pel = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2
+            actor_root.location += Vector((-pel.x, -pel.y, -min(p.z for p in pts)))
+            bpy.context.view_layer.update()
+            Mw = actor_root.matrix_world.copy(); actor_root.parent = man; actor_root.matrix_parent_inverse = Matrix.Identity(4)
+            actor_root.matrix_world = man.matrix_world @ Mw
+    # umbrella held over the head with both hands (man-local: +X forward, +Y left)
+    umb, can = _umbrella("SS_RJ_Umbrella", C)
+    umb.parent = man; umb.location = (0.12, 0.0, H - 0.12)
+    big, bcan = _umbrella("SS_RJ_BigUmbrella", C, R=2.0)
+    big.parent = man; big.location = (0.12, 0.0, H - 0.12); big.scale = (0, 0, 0)
+    tgt("umb", O, can); T["umb"].parent = can; T["umb"].matrix_parent_inverse = Matrix.Identity(4); T["umb"].location = (0, 0, 0.8)
+    if arm and bm_:
+        def empty(nm, loc, par):
+            e = D.objects.new(nm, None); C.objects.link(e); e.parent = par; e.location = loc; e.empty_display_size = 0.04; return e
+        for s_, z_, el in (("r", 0.02, -0.7), ("l", 0.14, 0.7)):
+            hand_t = empty("SS_RJ_Hand_" + s_, (0, 0, z_ + 0.06), umb); pole = empty("SS_RJ_Elbow_" + s_, (0.0, el, H - 0.25), man)
+            c = arm.pose.bones[bm_["forearm" + s_]].constraints.new("IK"); c.target = hand_t; c.pole_target = pole; c.chain_count = 2
+            c.pole_angle = math.radians(-90)
+        try:
+            fg = {s_: _finger_bones(arm, s_) for s_ in "lr"}
+            for s_ in "lr":
+                hp = arm.pose.bones.get(bm_.get("hand" + s_) or "")
+                if hp: hand_pose_keys(arm, s_, "fist", 1, _curl_axes(arm, fg[s_], hp, s_), fg[s_])
+        except Exception as e: print("umbrella grip fingers", e)
+        tgt("face", O); e = T["face"]; e.parent = arm; e.parent_type = "BONE"; e.parent_bone = bm_["head"]
+        bpy.context.view_layer.update(); e.matrix_world = Matrix.Translation(arm.matrix_world @ arm.pose.bones[bm_["head"]].head + Vector((0, -0.07, 0.07)))
+        tgt("man", O); e = T["man"]; e.parent = arm; e.parent_type = "BONE"; e.parent_bone = (bm_.get("spines") or [bm_["head"]])[-1]
+        bpy.context.view_layer.update(); e.matrix_world = Matrix.Translation(arm.matrix_world @ arm.pose.bones[(bm_.get("spines") or [bm_["head"]])[-1]].head)
+    else:
+        tgt("face", edge + Vector((0, 0, H * 0.92)), man); tgt("man", edge + Vector((0, 0, H * 0.55)), man)
+    tgt("street", O + Vector((0, -10, 0.3)))
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="roof_jump", man=man, arm=arm, bm=bm_, umb=umb, can=can, big=big, BH=BH, edge=edge)
+    segs = []
+    for f0, f1, fx in sf:
+        x_ = next((x for x in fx if x in RJ_FX), None)
+        if x_ is None and segs: segs[-1][2] = f1; continue
+        segs.append([x_ or "rstand", f0, f1])
+    HOOK["segs"] = segs
+    try: _roof_animate(segs, frames)
+    except Exception as e: print("roof animate failed", e); traceback.print_exc()
+
+def _roof_animate(segs, frames):
+    from mathutils import Vector
+    H_ = HOOK; man = H_["man"]; O = H_["O"]; edge = H_["edge"]; BH = H_["BH"]; arm = H_.get("arm"); bm = H_.get("bm", {})
+    def S(n, d): return next(((a, b) for x, a, b in segs if x == n), d)
+    jp = S("rjump", (90, 130)); fl = S("rfall", (jp[1] + 1, jp[1] + 60)); fp = S("rflip", (fl[1] + 40, fl[1] + 80)); fs_ = S("rfast", (fp[1] + 1, fp[1] + 50))
+    fz = S("rfreeze", (fs_[1] + 1, fs_[1] + 60)); gi = S("rgiant", (fz[1] + 1, frames))
+    t_off = jp[0] + 12                                                 # feet leave the edge
+    def key(f, p):
+        man.location = p; man.keyframe_insert("location", frame=int(f))
+    key(1, edge); key(jp[0] + 4, edge)
+    key(jp[0] + 8, edge + Vector((0, 0, -0.12)))                         # crouch
+    key(t_off, edge + Vector((0, -0.6, 0.35)))                           # push off, up and out
+    z0 = edge.z + 0.35; z_end = O.z + 2.4
+    curve = _rj_fall_curve(z0, z_end, t_off, fp[0] + 4, fz[0])
+    for f in range(t_off, fz[0] + 1, 2):
+        z, v = curve[f]; drift = -0.6 - 2.2 * (1 - math.exp(-(f - t_off) / 40.0))
+        key(f, Vector((edge.x, edge.y + drift, z)))
+    key(fz[1], man.location.copy())                                      # FREEZE: hangs in the air, camera orbits
+    H_["speed"] = max(v for z, v in curve.values())
+    for fc in fcurves(man):                                              # linear through the dense physics keys, hold on freeze
+        if fc.data_path == "location":
+            for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+    # the "safe" version: a 4 m umbrella, slow and gentle all the way down (~5 m/s, slowed for the story)
+    g0 = gi[0]; pz = O.z + 14.0
+    man.location = Vector((edge.x, edge.y - 3.2, pz)); man.keyframe_insert("location", frame=g0)
+    man.location = Vector((edge.x, edge.y - 3.2, O.z + 0.12)); man.keyframe_insert("location", frame=max(g0 + 10, gi[1] - 8))
+    for fc in fcurves(man):
+        if fc.data_path == "location":
+            for kp in fc.keyframe_points:
+                if kp.co.x >= g0 - 1: kp.interpolation = "BEZIER"
+            for kp in fc.keyframe_points:
+                if abs(kp.co.x - fz[1]) < 0.5: kp.interpolation = "CONSTANT"
+    umb, big, can = H_["umb"], H_["big"], H_["can"]
+    for f, s in ((g0 - 1, 1.0), (g0, 0.0)): umb.scale = (s, s, s); umb.keyframe_insert("scale", frame=f)
+    for f, s in ((g0 - 1, 0.0), (g0, 1.0)): big.scale = (s, s, s); big.keyframe_insert("scale", frame=f)
+    for o in (umb, big):
+        for fc in fcurves(o):
+            for kp in fc.keyframe_points: kp.interpolation = "CONSTANT"
+    kb = can.data.shape_keys.key_blocks["Inside"]                       # the flip: a gust bends it inside out in ~6 frames
+    for f, v in ((1, 0.0), (fp[0] + 2, 0.0), (fp[0] + 5, 0.55), (fp[0] + 8, 1.05), (fp[0] + 11, 0.95)):
+        kb.value = v; kb.keyframe_insert("value", frame=f)
+    for i_ in range(2):                                                  # canopy flutters in the wind while falling
+        _noise_on(can, "rotation_euler", i_, math.radians(5 if i_ == 0 else 4), 3.0, t_off, fz[0], 3.0 + i_ * 9)
+        _noise_on(H_["big"], "rotation_euler", i_, math.radians(2), 9.0, g0, frames, 7.0 + i_ * 5)
+    # size callouts
+    C = coll("SS_HOOK")
+    ms = S("rsize", None)
+    if ms:
+        bar = _measure_bar("SS_RJ_Size", C, 1.7, "1.7 m", umb, 0.7); key_visibility(bar, [(ms[0], ms[1] + 1)], True)
+        for o in bar.children_recursive: key_visibility(o, [(ms[0], ms[1] + 1)], True)
+    bar2 = _measure_bar("SS_RJ_Size4", C, 4.0 / 2.35, "4 m", big, 0.7)        # inside the big umbrella (scaled x2.35)
+    for o in [bar2] + list(bar2.children_recursive): key_visibility(o, [(g0 + 6, frames + 1)], True)
+    # body: real mocap on the legs / back (arms stay on the umbrella through IK)
+    if arm and bm:
+        def clip(words, a, b, start_name, parts=("spine", "head", "legs"), speed=1.0):
+            for trial, desc in pick_mocap(words, n=4):
+                src = bvh_source(trial)
+                if src is None: continue
+                try:
+                    if mocap_apply_src(arm, bm, src, a, b, parts=parts, root_motion=False, src_start=_best_start(src, start_name), speed=speed, step=2):
+                        H_.setdefault("mocap", []).append("%s %d-%d" % (src["name"], a, b)); return True
+                except Exception as e: print("roof mocap", e)
+            return False
+        clip(["relaxed", "stand"], 1, jp[0] - 1, "relief")
+        clip(["jump forward", "jump"], jp[0], t_off + 8, "jump")
+        clip(["fall", "falling", "flail"], t_off + 9, fz[0], "fall", speed=0.5)
+        clip(["swing", "dangle", "relaxed"], g0, frames, "relief", parts=("legs", "spine"), speed=0.6)
+        body = next((cc for cc in arm.children_recursive if cc.type == "MESH" and cc.data.shape_keys and "eyeWideLeft" in cc.data.shape_keys.key_blocks), None)
+        if body:
+            kbs = body.data.shape_keys.key_blocks
+            def face(f, **kv):
+                for base, v in kv.items():
+                    for n in (base, base + "Left", base + "Right"):
+                        if n in kbs: kbs[n].value = v; kbs[n].keyframe_insert("value", frame=int(f))
+            calm = dict(eyeWide=0, browInnerUp=0, jawOpen=0, mouthStretch=0, mouthSmile=0, browDown=0, eyeSquint=0, mouthFunnel=0)
+            face(1, **dict(calm, mouthSmile=0.55, eyeSquint=0.2))                                     # confident
+            face(jp[0] - 6, **dict(calm, mouthSmile=0.4, browDown=0.3))
+            face(t_off + 6, **dict(calm, eyeWide=0.9, browInnerUp=0.9, jawOpen=0.35, mouthFunnel=0.3))   # whoa
+            face(fp[0] + 8, **dict(calm, eyeWide=1.0, browInnerUp=1.0, jawOpen=0.85, mouthStretch=0.8))  # screaming
+            face(g0 + 4, **dict(calm, browInnerUp=0.4, mouthSmile=0.5))                                # calm under the big one
+
+def roof_camera(i, fx, f0, f1, alt=False):
+    T = HOOK["T"]; x_ = next((x for x in fx if x in RJ_FX), "rstand")
+    tab = {"rstand": ("face", 40, (1.1, -1.5, -0.25), (0.85, -1.15, -0.2)),          # confident face, umbrella over him
+           "rlook":  ("street", 22, None, None),                                    # over his shoulder, straight down 10 floors
+           "rjump":  ("man", 26, (4.2, 0.8, 0.6), (3.6, -1.2, -0.6)),
+           "rfall":  ("man", 24, (1.6, -2.3, -2.2), (1.3, -2.0, -1.9)),             # camera falls with him, looking up
+           "rsize":  ("umb", 32, (1.4, -2.0, -0.7), (1.2, -1.7, -0.6)),
+           "rflip":  ("umb", 35, (0.9, -1.4, 0.6), (0.75, -1.2, 0.45)),
+           "rfast":  ("man", 22, (2.4, -3.6, -6.5), (1.8, -2.6, -3.2)),             # from below: the street rushing up at him
+           "rfreeze": ("man", 30, None, None),
+           "rgiant": ("man", 30, (5.5, -9.0, -1.2), (4.2, -7.0, -1.6))}
+    tn, lens, a, b = tab.get(x_, tab["rstand"])
+    if tn not in T: tn = "man"
+    if alt and a is not None: a, b = b, tuple(v * 1.1 for v in b)
+    cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
+    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ in ("rstand", "rflip", "rsize") else 5.6
+    if x_ == "rlook":
+        cam.animation_data_clear(); cam.constraints.clear()
+        ed = HOOK["edge"]
+        for f, off in ((f0, (0.4, 0.9, 1.5)), (f1, (0.25, 0.55, 1.35))):
+            cam.location = ed + __import__("mathutils").Vector(off); cam.keyframe_insert("location", frame=f)
+        tr = cam.constraints.new("TRACK_TO"); tr.target = T["street"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+        cam.data.dof.use_dof = False
+    elif x_ == "rfreeze":
+        cam.animation_data_clear()
+        for k in range(9):
+            t = k / 8; f = int(f0 + (f1 - f0) * t); az = math.radians(-120 + 100 * t); r = 3.2
+            cam.location = (r * math.cos(az), r * math.sin(az), 0.4 + 0.6 * t); cam.keyframe_insert("location", frame=f)
+        set_interp(cam, "BEZIER")
+    else:
+        for f, v in ((f0, a), (f1, b)):
+            cam.location = v; cam.keyframe_insert("location", frame=f)
+    if x_ in ("rfall", "rflip", "rfast"):
+        for idx in range(3): _noise_on(cam, "location", idx, 0.05, 2.5, f0, f1, idx * 5.0 + i)
+    if x_ in ("rfall", "rfast", "rflip"): cam.data.dof.use_dof = False
     return cam
 
 # ---------------- TOUCH HOOK: actor standing at an old wooden fence, slides his hand, gets stabbed, pulls back ----------------
@@ -7442,7 +7763,7 @@ def build_scene(plan):
     s = bpy.context.scene; s.timeline_markers.clear(); cuts = []; cams = []; punch = []; events = []; xr = []; grp = []
     for i, sh in enumerate(shots):
         f0, f1, fx = sf[i]
-        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake", "lion_attack")):
+        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake", "lion_attack", "roof_jump")):
             cam = hook_camera(i, fx, f0, f1); cams.append(cam); grp.append("hook")
             m = s.timeline_markers.new("%02d_hook" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
             for x in fx:
@@ -8444,7 +8765,7 @@ def _is_sitting(arm, bm, f):
     leg = (hip - knee).length + (knee - foot).length
     return (hip.z - foot.z) < 0.7 * leg
 
-NO_MOTION_KITS = {"sleep_pain", "touch_pain", "transfusion", "wheelie", "hair_lift"}   # bed / bike / rope contact: kit keeps control
+NO_MOTION_KITS = {"sleep_pain", "touch_pain", "transfusion", "wheelie", "hair_lift", "roof_jump"}   # bed / bike / rope contact: kit keeps control
 
 def apply_actor_motion(s, plan, sp=None):
     """Every shot where the human DOES something (from the shot-list beats or the voiceover line) gets real motion capture
@@ -8553,6 +8874,7 @@ HOOK_KITS = {
     "hair_lift": "how much weight human hair can hold, a person lifted by their hair",
     "quake": "how earthquakes happen: plates, fault, waves, a street shaking",
     "lion_attack": "a lion stalks a man sitting at a valley edge, charges, he dives aside, relief",
+    "roof_jump": "a man jumps off a tall building roof holding an umbrella like a parachute; it flips; freeze before the ground",
 }
 STORY_HINT = re.compile(r"\b(a|the|an)\s+(man|woman|boy|girl|kid|child|person|guy|lion|tiger|dog|cat|shark|bear|snake)\b.*\b("
                         r"attack|attacks|saves?|runs?|falls?|jumps?|chases?|fights?|escapes?|sits?|walks?|finds?|meets?|dodges?|bites?)",
