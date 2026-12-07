@@ -1569,18 +1569,18 @@ def city_materials():
     nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
     out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled")
     b.inputs["Base Color"].default_value = (0.035, 0.035, 0.04, 1); b.inputs["Roughness"].default_value = 0.7
-    tc = nt.nodes.new("ShaderNodeTexCoord"); br = nt.nodes.new("ShaderNodeTexBrick")
+    tc = nt.nodes.new("ShaderNodeNewGeometry"); br = nt.nodes.new("ShaderNodeTexBrick")
     for k, v in (("Scale", 1.0), ("Mortar Size", 0.75), ("Brick Width", 2.4), ("Row Height", 3.2), ("Mortar Smooth", 0.0)):
         if k in br.inputs: br.inputs[k].default_value = v
     br.inputs["Color1"].default_value = (1, 1, 1, 1); br.inputs["Color2"].default_value = (1, 1, 1, 1)
     br.inputs["Mortar"].default_value = (0, 0, 0, 1)
     try: br.offset = 0.0; br.squash = 1.0
     except Exception: pass
-    sep = nt.nodes.new("ShaderNodeSeparateXYZ"); lk(tc.outputs["Object"], sep.inputs[0])
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ"); lk(tc.outputs["Position"], sep.inputs[0])
     uu = nt.nodes.new("ShaderNodeMath"); uu.operation = "ADD"; lk(sep.outputs[0], uu.inputs[0]); lk(sep.outputs[1], uu.inputs[1])
     cmb = nt.nodes.new("ShaderNodeCombineXYZ"); lk(uu.outputs[0], cmb.inputs[0]); lk(sep.outputs[2], cmb.inputs[1])
     lk(cmb.outputs[0], br.inputs["Vector"])          # facades are vertical: windows run along (x+y, z), not (x, y)
-    nz = nt.nodes.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 1.7; lk(tc.outputs["Object"], nz.inputs["Vector"])
+    nz = nt.nodes.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 0.09; lk(tc.outputs["Position"], nz.inputs["Vector"])
     gt = nt.nodes.new("ShaderNodeMath"); gt.operation = "GREATER_THAN"; gt.inputs[1].default_value = 0.52; lk(nz.outputs["Fac"], gt.inputs[0])
     mul = nt.nodes.new("ShaderNodeMath"); mul.operation = "MULTIPLY"; lk(br.outputs["Color"], mul.inputs[0]); lk(gt.outputs[0], mul.inputs[1])
     mul2 = nt.nodes.new("ShaderNodeMath"); mul2.operation = "MULTIPLY"; mul2.inputs[1].default_value = 6.0; lk(mul.outputs[0], mul2.inputs[0])
@@ -3755,7 +3755,7 @@ def _day_facade():
     if m: return m
     m = D.materials.new("SS_RJ_Facade"); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
     out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled"); lk(b.outputs[0], out.inputs["Surface"])
-    tc = nt.nodes.new("ShaderNodeTexCoord"); sep = nt.nodes.new("ShaderNodeSeparateXYZ"); lk(tc.outputs["Object"], sep.inputs[0])
+    tc = nt.nodes.new("ShaderNodeNewGeometry"); sep = nt.nodes.new("ShaderNodeSeparateXYZ"); lk(tc.outputs["Position"], sep.inputs[0])   # metres, not the box's unit coords
     uu = nt.nodes.new("ShaderNodeMath"); uu.operation = "ADD"; lk(sep.outputs[0], uu.inputs[0]); lk(sep.outputs[1], uu.inputs[1])
     cmb = nt.nodes.new("ShaderNodeCombineXYZ"); lk(uu.outputs[0], cmb.inputs[0]); lk(sep.outputs[2], cmb.inputs[1])
     br = nt.nodes.new("ShaderNodeTexBrick")
@@ -3829,7 +3829,7 @@ def _measure_bar(name, C, width, label, parent, z):
         tk = _box(name + "_Tick", C, (sx * width / 2, 0, 0), (0.012, 0.012, 0.12), m); tk.parent = root
     cu = D.curves.new(name + "_Txt", "FONT"); cu.body = label; cu.size = 0.22 * max(1.0, width / 1.7) ** 0.5; cu.align_x = "CENTER"
     cu.extrude = 0.004; tx = D.objects.new(name + "_Txt", cu); C.objects.link(tx); tx.parent = root; tx.location = (0, 0, 0.1)
-    tx.rotation_euler = (math.radians(90), 0, 0); cu.materials.append(m)
+    tx.rotation_euler = (math.radians(90), 0, math.radians(180)); cu.materials.append(m)
     return root
 
 def _rj_fall_curve(z0, z1, f_a, f_flip, f_b, R=0.85):
@@ -4029,7 +4029,7 @@ def roof_camera(i, fx, f0, f1, alt=False):
            "rfall":  ("man", 24, (1.6, -2.3, -2.2), (1.3, -2.0, -1.9)),             # camera falls with him, looking up
            "rsize":  ("umb", 32, (1.4, -2.0, -0.7), (1.2, -1.7, -0.6)),
            "rflip":  ("umb", 35, (0.9, -1.4, 0.6), (0.75, -1.2, 0.45)),
-           "rfast":  ("man", 22, (2.4, -3.6, -6.5), (1.8, -2.6, -3.2)),             # from below: the street rushing up at him
+           "rfast":  ("man", 24, (1.6, -2.4, -3.8), (1.2, -1.8, -2.4)),             # from below: the street rushing up at him
            "rfreeze": ("man", 30, None, None),
            "rgiant": ("man", 30, (5.5, -9.0, -1.2), (4.2, -7.0, -1.6))}
     tn, lens, a, b = tab.get(x_, tab["rstand"])
@@ -4040,7 +4040,7 @@ def roof_camera(i, fx, f0, f1, alt=False):
     if x_ == "rlook":
         cam.animation_data_clear(); cam.constraints.clear()
         ed = HOOK["edge"]
-        for f, off in ((f0, (0.4, 0.9, 1.5)), (f1, (0.25, 0.55, 1.35))):
+        for f, off in ((f0, (0.55, -0.45, 1.25)), (f1, (0.4, -0.6, 1.05))):          # hanging just past the edge, beside him
             cam.location = ed + __import__("mathutils").Vector(off); cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["street"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
         cam.data.dof.use_dof = False
