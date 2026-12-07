@@ -4718,7 +4718,7 @@ def mpfb_actor(desc, root, face=True, clothes_name=None):
     for rx_, hn in ((r"ponytail", "ponytail01"), (r"braid", "braid01"), (r"long hair|long-hair", "long01"), (r"afro", "afro01")):
         if re.search(rx_, d) and os.path.isdir(os.path.join(data, "hair", hn)): hair = hn; break
     clothes = clothes_name or ("female_casualsuit01" if fem else "male_casualsuit01")   # plain, no logo
-    shoes = "shoes01" if re.search(r"\b(shoes?|sneakers?|rider|cyclist|runner)\b", d) else None
+    shoes = None if re.search(r"\b(barefoot|bare feet)\b", d) else ("shoes06" if fem else "shoes01")     # people wear shoes unless told
     win = bpy.context.window_manager.windows[0]
     area = next((a for a in win.screen.areas if a.type == "VIEW_3D"), win.screen.areas[0])
     region = next((r for r in area.regions if r.type == "WINDOW"), area.regions[0])
@@ -6948,6 +6948,13 @@ def pre_set(s, plan, env, heroes, frames):
             bagm = principled_mat("SS_SET_IVBag", (0.9, 0.92, 0.95), rough=0.2, alpha=0.6, transmission=0.6)
             _box("SS_SET_IVBag", C, O + Vector((1.2, 0.88, 1.7)), (0.14, 0.05, 0.22), bagm, bevel=0.02)
         _set_items(C, R, O, spec, rnd)
+    if not (spec.get("stadium") or spec.get("trench")):         # rooms: the open sides show a calm wall colour, not the garage HDRI
+        w = s.world
+        if w and w.node_tree:
+            for n_ in list(w.node_tree.nodes):
+                if n_.type == "TEX_ENVIRONMENT": w.node_tree.nodes.remove(n_)
+            for n_ in w.node_tree.nodes:
+                if n_.type == "BACKGROUND": n_.inputs["Color"].default_value = (*[c * 0.55 for c in spec["walls"]], 1); n_.inputs["Strength"].default_value = 0.7
     look = spec.get("light")
     if look in ("warm", "day", "cold") and not plan.get("mood"): plan["mood"] = {"warm": "warm", "cold": "science", "day": "day"}[look]
     if look == "flood" and not plan.get("mood"): plan["mood"] = "night"
