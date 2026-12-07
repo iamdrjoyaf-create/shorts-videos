@@ -7119,62 +7119,81 @@ def _bake_fluid(dom):
         try: bpy.ops.fluid.bake_all()
         except Exception as e: print("fluid bake", e)
 
-def fx_fire(f0, f1, c, s, cam=None, text=""):
-    """Real fire + smoke (Mantaflow, small low-res domain, baked into the project's cache folder)."""
-    from mathutils import Vector
-    F = coll("SS_FX"); s_ = max(0.25, s)
+def _fluid_domain(name, loc, scale, kind, res, cache, fa, fb):
     import bmesh
-    bm = bmesh.new(); bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.18 * s_); me = D.meshes.new("SS_FX_FireSrc"); bm.to_mesh(me); bm.free()
-    em = D.objects.new("SS_FX_FireSrc_%d" % f0, me); F.objects.link(em); em.location = c
-    with bpy.context.temp_override(**_ctx_obj(em)):
-        for o in bpy.context.view_layer.objects: o.select_set(False)
-        em.select_set(True); bpy.context.view_layer.objects.active = em
-        bpy.ops.object.quick_smoke(style="BOTH")
-    dom = next((o for o in D.objects if o.name.startswith("Smoke Domain") and "ss_done" not in o), None)
-    if dom is None: return 0
-    dom["ss_done"] = True; dom.name = "SS_FX_FireDomain_%d" % f0
-    for c_ in list(dom.users_collection): c_.objects.unlink(dom)
-    F.objects.link(dom)
-    dom.location = Vector(c) + Vector((0, 0, 1.2 * s_)); dom.scale = (1.0 * s_, 1.0 * s_, 1.7 * s_)
-    ds = dom.modifiers["Fluid"].domain_settings
-    ds.resolution_max = 48; ds.use_adaptive_domain = False
-    ds.cache_directory = os.path.join(project_dir(), "cache", "fire_%d" % f0); ds.cache_type = "ALL"
-    ds.cache_frame_start = max(1, f0 - 30); ds.cache_frame_end = f1 + 10
-    try: ds.flame_vorticity = 0.6; ds.burning_rate = 0.8; ds.flame_smoke = 1.2; ds.vorticity = 0.15
+    bm = bmesh.new(); bmesh.ops.create_cube(bm, size=2.0); me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    dom = D.objects.new(name, me); coll("SS_FX").objects.link(dom); dom.location = loc; dom.scale = scale
+    md = dom.modifiers.new("Fluid", "FLUID"); md.fluid_type = "DOMAIN"; ds = md.domain_settings
+    ds.domain_type = kind; ds.resolution_max = res; ds.cache_type = "ALL"; ds.cache_directory = cache
+    ds.cache_frame_start = fa; ds.cache_frame_end = fb
+    return dom, ds
+
+def _fluid_flow(o, kind, behavior="INFLOW"):
+    md = o.modifiers.new("Fluid", "FLUID"); md.fluid_type = "FLOW"; fs = md.flow_settings
+    fs.flow_type = kind; fs.flow_behavior = behavior; return fs
+
+def _fire_material():
+    m = D.materials.get("SS_FireVolume")
+    if m: return m
+    m = D.materials.new("SS_FireVolume"); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); pv = nt.nodes.new("ShaderNodeVolumePrincipled")
+    pv.inputs["Color"].default_value = (0.12, 0.12, 0.12, 1); pv.inputs["Density"].default_value = 4.0
+    fl = nt.nodes.new("ShaderNodeAttribute"); fl.attribute_name = "flame"
+    rp = nt.nodes.new("ShaderNodeValToRGB"); E = rp.color_ramp.elements
+    E[0].position, E[0].color = 0.0, (0, 0, 0, 1); E[1].position, E[1].color = 1.0, (1.0, 0.85, 0.35, 1)
+    e = E.new(0.35); e.color = (1.0, 0.25, 0.02, 1)
+    lk(fl.outputs["Fac"], rp.inputs[0]); lk(rp.outputs[0], pv.inputs["Emission Color"])
+    mu = nt.nodes.new("ShaderNodeMath"); mu.operation = "MULTIPLY"; mu.inputs[1].default_value = 14.0
+    lk(fl.outputs["Fac"], mu.inputs[0]); lk(mu.outputs[0], pv.inputs["Emission Strength"])
+    lk(pv.outputs[0], out.inputs["Volume"])
+    return m
+
+def fx_fire(f0, f1, c, s, cam=None, text=""):
+    """Real fire + smoke (Mantaflow gas, small low-res domain, baked into the project's cache folder)."""
+    from mathutils import Vector
+    import bmesh
+    if any(o.name.startswith("SS_FX_FireDomain") and abs(o.get("ss_f1", -999) - f0) < 4 for o in D.objects):
+        o = next(o for o in D.objects if o.name.startswith("SS_FX_FireDomain") and abs(o.get("ss_f1", -999) - f0) < 4)
+        o.modifiers["Fluid"].domain_settings.cache_frame_end = f1 + 10; o["ss_f1"] = f1        # next sentence: same fire keeps burning
+        _bake_fluid(o); return 1
+    F = coll("SS_FX"); s_ = max(0.25, s)
+    bm = bmesh.new(); bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.16 * s_); me = D.meshes.new("SS_FX_FireSrc"); bm.to_mesh(me); bm.free()
+    em = D.objects.new("SS_FX_FireSrc_%d" % f0, me); F.objects.link(em); em.location = c; em.hide_render = True; em.display_type = "WIRE"
+    fs = _fluid_flow(em, "BOTH"); fs.fuel_amount = 1.5; fs.temperature = 1.5
+    try: fs.surface_distance = 0.8
     except Exception: pass
-    fs = em.modifiers["Fluid"].flow_settings; fs.flow_type = "BOTH"; fs.flow_behavior = "INFLOW"; fs.fuel_amount = 1.4
-    try: fs.surface_distance = 0.6
-    except Exception: pass
-    em.hide_render = True
+    dom, ds = _fluid_domain("SS_FX_FireDomain_%d" % f0, Vector(c) + Vector((0, 0, 0.95 * s_)), (0.8 * s_, 0.8 * s_, 1.2 * s_), "GAS", 48,
+                            os.path.join(project_dir(), "cache", "fire_%d" % f0), max(1, f0 - 30), f1 + 10)
+    for a, v in (("flame_vorticity", 0.6), ("burning_rate", 0.75), ("flame_smoke", 1.0), ("vorticity", 0.12), ("use_dissolve_smoke", True), ("dissolve_speed", 40)):
+        try: setattr(ds, a, v)
+        except Exception: pass
+    dom.data.materials.append(_fire_material()); dom["ss_glow"] = True; dom["ss_f1"] = f1
+    ld = D.lights.new("SS_FX_FireLight_%d" % f0, "POINT"); ld.color = (1.0, 0.45, 0.12); ld.shadow_soft_size = 0.3 * s_
+    lo = D.objects.new("SS_FX_FireLight_%d" % f0, ld); F.objects.link(lo); lo.location = Vector(c) + Vector((0, 0, 0.4 * s_))
+    ld.energy = 0; ld.keyframe_insert("energy", frame=max(1, f0 - 1))
+    for k, fr in enumerate(range(f0 + 4, f1 + 600, 5)):
+        ld.energy = 160.0 * s_ * s_ * (1.0 if k % 2 else 0.7); ld.keyframe_insert("energy", frame=fr)
+        if fr > bpy.context.scene.frame_end: break
     _bake_fluid(dom)
     return 1
 
 def fx_pour(f0, f1, c, s, cam=None, text=""):
-    """Water poured from above, splashing on the ground (FLIP liquid, small domain, mesh)."""
+    """Water poured from above, splashing on the ground (FLIP liquid, small domain, meshed)."""
     from mathutils import Vector
     F = coll("SS_FX"); s_ = max(0.3, s)
-    em = D.objects.new("SS_FX_PourSrc_%d" % f0, _cyl_obj("tmp", F, 0.05 * s_, 0.1 * s_).data); F.objects.link(em)
-    D.objects.remove(D.objects["tmp"], do_unlink=True)
-    em.location = Vector(c) + Vector((0, 0, 1.0 * s_))
-    with bpy.context.temp_override(**_ctx_obj(em)):
-        for o in bpy.context.view_layer.objects: o.select_set(False)
-        em.select_set(True); bpy.context.view_layer.objects.active = em
-        bpy.ops.object.quick_liquid()
-    dom = next((o for o in D.objects if o.name.startswith("Liquid Domain") and "ss_done" not in o), None)
-    if dom is None: return 0
-    dom["ss_done"] = True; dom.name = "SS_FX_PourDomain_%d" % f0
-    for c_ in list(dom.users_collection): c_.objects.unlink(dom)
-    F.objects.link(dom)
-    gz = Vector(c).z - 0.0
-    dom.scale = (0.7 * s_, 0.7 * s_, 0.65 * s_); dom.location = (c[0], c[1], gz + 0.65 * s_)
-    ds = dom.modifiers["Fluid"].domain_settings
-    ds.resolution_max = 56; ds.use_mesh = True; ds.cache_type = "ALL"
-    ds.cache_directory = os.path.join(project_dir(), "cache", "pour_%d" % f0); ds.cache_frame_start = max(1, f0 - 5); ds.cache_frame_end = f1 + 5
-    fs = em.modifiers["Fluid"].flow_settings; fs.flow_type = "LIQUID"; fs.flow_behavior = "INFLOW"; fs.use_initial_velocity = True
-    fs.velocity_coord = (0, 0, -1.5)
-    em.hide_render = True
-    wm = principled_mat("SS_Water", (0.8, 0.9, 1.0), rough=0.03, transmission=1.0, ior=1.33)
-    dom.data.materials.clear(); dom.data.materials.append(wm)
+    em = _cyl_obj("SS_FX_PourSrc_%d" % f0, F, 0.05 * s_, 0.12 * s_); em.location = Vector(c) + Vector((0.15 * s_, 0, 0.95 * s_)); em.hide_render = True
+    fs = _fluid_flow(em, "LIQUID"); fs.use_initial_velocity = True; fs.velocity_coord = (-0.4, 0, -1.2)
+    em.modifiers["Fluid"].flow_settings.use_plane_init = False
+    for f, v in ((max(1, f0 - 1), False), (f0, True), (f1 - 10, True), (f1 - 9, False)):     # pour only during the shot
+        try: em.modifiers["Fluid"].flow_settings.use_flow = v; em.modifiers["Fluid"].flow_settings.keyframe_insert("use_flow", frame=f)
+        except Exception: break
+    gz = Vector(c).z
+    dom, ds = _fluid_domain("SS_FX_PourDomain_%d" % f0, (c[0], c[1], gz + 0.55 * s_), (0.6 * s_, 0.6 * s_, 0.55 * s_), "LIQUID", 56,
+                            os.path.join(project_dir(), "cache", "pour_%d" % f0), max(1, f0 - 2), f1 + 15)
+    ds.use_mesh = True
+    try: ds.mesh_scale = 2
+    except Exception: pass
+    dom.data.materials.append(principled_mat("SS_Water", (0.85, 0.93, 1.0), rough=0.03, transmission=1.0, ior=1.33)); dom["ss_glow"] = True
     _bake_fluid(dom)
     return 1
 
