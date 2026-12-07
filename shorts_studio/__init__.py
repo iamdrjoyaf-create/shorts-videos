@@ -1042,6 +1042,10 @@ PROP: fallen tree log | 1.6
 #   cameras: macro_push macro_orbit side_track low_track focus_pull pull_back top_down whip_in
 #   fx: xray sparks smoke mist drops flash shake glow slither shed punch
 # FX khud bhi pakde jaate hain words se (spray->mist, explode->flash, inside->xray, shed->shed ...)
+# NAYA (2.25):  STYLE: long_take | cuts     MOOD: night | warm | science | day
+#   CROWD: 8 | cheer      SET: living_room | kitchen | classroom | hospital | stadium | trench      SPACE: earth | moon | mars | sun | reentry
+#   fx: fire pour debris confetti glowdots arrows   haath: hand_point hand_grab hand_pinch hand_hold hand_fist hand_write
+#   do log saath: shake_hands pull_up pass_object pull_arm      {take:new} = yahan hard cut (long take me)
 
 When a snake's skin gets too tight, it doesn't tear it off. It rubs its nose on something rough.
 The old skin splits right at the lips. Then the snake slowly crawls forward.
@@ -7046,10 +7050,13 @@ def pre_space(s, plan, env, heroes, frames):
             body.data.materials.append(_tex_mat("SS_SPACE_%sM" % kind, img, rough=0.75) if img else principled_mat("SS_SPACE_%sM" % kind, (0.4, 0.4, 0.4)))
         sun = D.lights.new("SS_SPACE_Sun", "SUN"); sun.energy = 4.0; sun.angle = math.radians(0.6)
         so = D.objects.new("SS_SPACE_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(55), 0, math.radians(-60))
-    rot_axis = 0 if kind == "reentry" else 2
-    body.rotation_euler[rot_axis] = 0; body.keyframe_insert("rotation_euler", index=rot_axis, frame=1)
-    body.rotation_euler[rot_axis] = math.radians(14 if kind == "reentry" else (8 if kind != "sun" else 3))
-    body.keyframe_insert("rotation_euler", index=rot_axis, frame=frames); set_interp(body, "LINEAR")
+    if kind == "reentry":                    # equator up (oceans + land under the capsule, not the polar ice), rolling past
+        body.rotation_euler = (math.radians(90), 0, math.radians(200)); body.keyframe_insert("rotation_euler", index=0, frame=1)
+        body.rotation_euler.x = math.radians(97); body.keyframe_insert("rotation_euler", index=0, frame=frames)
+    else:
+        body.rotation_euler.z = 0; body.keyframe_insert("rotation_euler", index=2, frame=1)
+        body.rotation_euler.z = math.radians(8 if kind != "sun" else 3); body.keyframe_insert("rotation_euler", index=2, frame=frames)
+    set_interp(body, "LINEAR")
     if kind == "reentry": _reentry_capsule(C, frames, heroes)
     else: heroes.append((kind, "hero", root, 2 * R))
     plan["space_kind"] = kind
@@ -7082,6 +7089,22 @@ def _reentry_capsule(C, frames, heroes):
     heroes.insert(0, ("capsule", "hero", root, 2.2))
 
 EXTRAS_PRE.append(("space", pre_space))
+
+def kit_space_cams(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events):
+    """Reentry: every camera sits above the capsule looking down past it, so the curve of the Earth fills the background.
+    The last shot pulls far back: tiny capsule, huge planet (the scale reveal)."""
+    if plan.get("space_kind") != "reentry": return
+    from mathutils import Vector
+    n = len(shots)
+    for i in range(n):
+        if grp[i] != "norm": continue
+        last = i == n - 1 and n > 2
+        az = math.radians(-115 + 38 * i); el = math.radians(24 if last else 32 + 6 * (i % 2)); d = 15.0 if last else 5.2 + 1.3 * (i % 3)
+        def off(dd, a): return (dd * math.cos(el) * math.cos(a), dd * math.cos(el) * math.sin(a), dd * math.sin(el))
+        _reaim_cam(cams[i], hero, (off(d, az), off(d * (1.35 if last else 0.85), az + math.radians(12))), sf[i][0], sf[i][1], lens=28 if last else 38)
+        cams[i].data.dof.aperture_fstop = 8.0
+
+EXTRAS.append(("space_cams", kit_space_cams))
 
 # ---------------- VFX (v2.25): fire, water pour, debris, confetti ----------------
 def _ctx_obj(o):
@@ -7632,6 +7655,19 @@ def research_topic(topic, max_chars=7000):
     if not text.strip(): raise RuntimeError("Wikipedia par is topic ka kuch nahi mila - topic thoda badal ke likho")
     return text, sources
 
+APP_CAN = """WHAT THE APP CAN BUILD (write ONLY things from this list - anything else will not appear on screen):
+- ONE hero model from the free web libraries (HERO line), 0-2 props (PROP lines). A human hero: HERO: mpfb man | 1.78 (or woman / old man / indian man).
+- real motion capture for a human: walk, run, fall, get up, sit down, look around, turn around, point, wave, clap, scared, relief, dive aside, crawl, climb, jump.
+- hand close-ups (camera on the hand): {fx:hand_point} {fx:hand_grab} {fx:hand_pinch} {fx:hand_hold} {fx:hand_fist} {fx:hand_open} {fx:hand_write}
+- two people recorded together: {fx:shake_hands} {fx:pull_up} {fx:pass_object} {fx:pull_arm}. NO hugs, kisses, fights, wrestling.
+- a crowd behind the hero: CROWD: <4-12> | cheer / clap / wave / look / scared / walk
+- big sets: SET: living_room | kitchen | classroom | hospital | stadium | trench
+- space: SPACE: earth | moon | mars | sun | reentry   (no HERO line needed)
+- effects: {fx:fire} (real flames + smoke) {fx:pour} (water) {fx:debris} (a wall breaks into pieces) {fx:confetti} {fx:sparks} {fx:smoke}
+  {fx:lightning} {fx:rain} {fx:glowdots} (glowing particles: pus, germs, energy) {fx:arrows} (glowing force / pressure arrows) {fx:xray}
+- look: MOOD: night | warm | science | day      camera: STYLE: long_take (science: one camera that glides, 1-2 cuts) | cuts (stories)
+"""
+
 SCRIPT_SYSTEM = """You write YouTube Shorts scripts in the exact style of Zack D Films, in a strict text format for a Blender add-on.
 STYLE: 25-35 seconds, 70-100 words, 10-14 short lines. Line 1 is the hook and already shows the most shocking moment
 ("This is what happens when..." / "If you ... this happens."). Then a common belief or myth, the surprising truth,
@@ -7654,7 +7690,7 @@ Put {fx:...} on the lines where that effect is visible. Use xray on 1-2 lines th
 Use rain/lightning only if the topic is about storms or electricity."""
 
 def script_prompt(topic, research):
-    sysmsg = (SCRIPT_SYSTEM.replace("TEMPLATES", ", ".join(TEMPLATES)).replace("ENVS", ", ".join(ENVS))
+    sysmsg = APP_CAN + "\n" + (SCRIPT_SYSTEM.replace("TEMPLATES", ", ".join(TEMPLATES)).replace("ENVS", ", ".join(ENVS))
               .replace("FXLIST", " ".join(FX_LIST)).replace("CAMS", " ".join(CAM_PRESETS)))
     user = "TOPIC: %s\n\nRESEARCH (only use these facts):\n%s\n\nWrite the script now." % (topic, research)
     return sysmsg, user
@@ -7672,7 +7708,7 @@ def clean_ai_script(raw):
 def validate_script(text, p):
     plan = plan_from_script(text, p)
     hero = [x for x in plan["subjects"] if x["role"] == "hero"]
-    if not hero: raise RuntimeError("HERO line missing")
+    if not hero and not plan.get("space"): raise RuntimeError("HERO line missing")
     if not (6 <= len(plan["shots"]) <= 30): raise RuntimeError("needs 10-14 script lines, got %d shots" % len(plan["shots"]))
     words = len(plan["voiceover"].split())
     if not (45 <= words <= 140): raise RuntimeError("needs 70-100 words, got %d" % words)
@@ -8566,7 +8602,7 @@ def story_prompt(topic, research, kit):
     else:
         kl = "no ready kit fits, so tell it with ONE hero model and camera moves; do not need humans acting."
         hl = ""
-    sysmsg = (STORY_SYSTEM.replace("KITLINE", kl).replace("HOOKLINES", hl).replace("TEMPLATES", ", ".join(TEMPLATES))
+    sysmsg = APP_CAN + "\n" + (STORY_SYSTEM.replace("KITLINE", kl).replace("HOOKLINES", hl).replace("TEMPLATES", ", ".join(TEMPLATES))
               .replace("ENVS", ", ".join(ENVS)).replace("FXLIST", " ".join(FX_LIST)).replace("CAMS", " ".join(CAM_PRESETS)))
     user = "TITLE: %s\n\nRESEARCH (real-world details to keep it believable):\n%s\n\nWrite the script now." % (topic, research or "(none)")
     return sysmsg, user
