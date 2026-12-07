@@ -113,3 +113,14 @@ Build ~5 min + full check ~5 min. MCP call 140 s pe timeout ho jaata hai jab Ble
 ## 10. GitHub
 - Repo: `iamdrjoyaf-create/shorts-videos`
 - Naye account ko access: repo **Settings > Collaborators > Add people** me naye GitHub account ka naam daalo (ya repo public karo). Naye Claude account me GitHub connect karke ye repo jodo.
+
+## 11. User ki maang: "jo bhi banvana chahun wo ban jaye" (13 Videos compilation dekh ke)
+Zack ki compilation me jo cheezein hain aur app me abhi nahi hain, unka free tareeka (is order me banao, har ek Blender me test karke):
+1. **Bheed / kai characters:** MPFB se 5-10 alag characters (kapde, baal, skin, height alag), har ek pe alag CMU mocap clip (cheer, clap, walk, look). Ek `CROWD:` script line.
+2. **Haath ke close-up kaam** (likhna, pakadna, stuffing, lighter): haath ke pose library (open, grab, pinch, point, hold pen) + IK se cheez tak le jaana; ungliyon ke pose `_bone_map` se. Camera sirf haath pe.
+3. **Characters ka aapas me milna** (handshake, hug, tackle): CMU me do-insaan clips hain (subject 18-23, 141 "shake hands", "hug"); dono characters pe ek hi clip ke do subjects lagao.
+4. **Bade sets** (stadium, kitchen, trench, hospital, living room): Poly Haven + Sketchfab (user ka token) + BlenderKit free assets; script me `SET:` line, set kit me layout + roshni.
+5. **VFX:** aag/dhuan/dhamaka (Mantaflow chhota domain, low res), paani daalna (fluid), malba (cell fracture + rigid body), confetti/particles. Laptop slow hai: chhote domain, bake cache.
+6. **Space shots:** suraj (emission + noise), dharti (free NASA textures), atmosphere glow, re-entry aag.
+7. Har nayi cheez ke liye script AI ko list do ki kya bana sakta hai, taaki wo wahi likhe jo app bana sake.
+Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi banegi, par ye sab "theek-thaak se achha" tak jaa sakta hai.
