@@ -3770,6 +3770,7 @@ def _day_facade():
     br.inputs["Color1"].default_value = (0.05, 0.08, 0.12, 1); br.inputs["Color2"].default_value = (0.07, 0.1, 0.14, 1)
     br.inputs["Mortar"].default_value = (0.62, 0.58, 0.52, 1); lk(cmb.outputs[0], br.inputs["Vector"])
     lk(br.outputs["Color"], b.inputs["Base Color"])
+    _sock(b, ["Specular IOR Level", "Specular"], 0.25)                 # no hot sun blob on the wall
     rr = nt.nodes.new("ShaderNodeMapRange"); rr.inputs["To Min"].default_value = 0.85; rr.inputs["To Max"].default_value = 0.08
     lk(br.outputs["Fac"], rr.inputs["Value"]); lk(rr.outputs[0], b.inputs["Roughness"])          # glass windows shiny, concrete matte
     return m
@@ -3880,7 +3881,7 @@ def block_hook_roof(hook, actor_root, actor_h, sf, frames):
     for k, x in enumerate(range(-60, 61, 15)):                           # the other side of the street
         h = rnd.uniform(15, 45); _box("SS_RJ_Op%d" % k, C, O + Vector((x, -32 - rnd.uniform(0, 2), h / 2)), (rnd.uniform(12, 14.5), 14, h), fac)
     _box("SS_RJ_Ground", C, O + Vector((0, 0, -0.12)), (400, 400, 0.1), _set_mat("SS_RJ_Dirt", (0.25, 0.24, 0.22), 0.9, 0.2, 2))
-    sun = D.lights.new("SS_RJ_Sun", "SUN"); sun.energy = 4.0; sun.color = (1.0, 0.93, 0.82); sun.angle = math.radians(1.5)
+    sun = D.lights.new("SS_RJ_Sun", "SUN"); sun.energy = 4.0; sun.color = (1.0, 0.93, 0.82); sun.angle = math.radians(4.0)
     so = D.objects.new("SS_RJ_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(50), 0, math.radians(-25))
     # ---------------- the man (faces the street = -Y) ----------------
     man = D.objects.new("SS_RJ_Man", None); C.objects.link(man); man.rotation_mode = "XYZ"
@@ -3992,8 +3993,17 @@ def _roof_animate(segs, frames):
     for i_ in range(2):                                                  # canopy flutters in the wind while falling
         _noise_on(can, "rotation_euler", i_, math.radians(5 if i_ == 0 else 4), 3.0, t_off, fz[0], 3.0 + i_ * 9)
         _noise_on(H_["big"], "rotation_euler", i_, math.radians(2), 9.0, g0, frames, 7.0 + i_ * 5)
-    # size callouts
+    # face fill under the giant canopy (Zack never leaves the hero's face in a black shadow)
     C = coll("SS_HOOK")
+    fl = D.lights.new("SS_RJ_Fill", "AREA"); fl.size = 1.5; fl.color = (1.0, 0.92, 0.84)
+    fo = D.objects.new("SS_RJ_Fill", fl); C.objects.link(fo)
+    cl_ = fo.constraints.new("COPY_LOCATION"); cl_.target = man; cl_.use_offset = True; fo.location = (1.2, -2.2, 1.0)
+    tk_ = fo.constraints.new("TRACK_TO"); tk_.target = H_["T"].get("face") or man; tk_.track_axis = "TRACK_NEGATIVE_Z"; tk_.up_axis = "UP_Y"
+    for f, e_ in ((1, 0.0), (fp[0], 0.0), (fp[0] + 1, 120.0), (g0 - 1, 120.0), (g0, 450.0)):
+        fl.energy = e_; fl.keyframe_insert("energy", frame=f)
+    for fc in fcurves(fl):
+        for kp in fc.keyframe_points: kp.interpolation = "CONSTANT"
+    # size callouts
     ms = S("rsize", None)
     if ms:                                                               # clean Zack callout across the rim, label under it
         bar = zack_measure("SS_RJ_Size", C, 1.7, "1.7 m", umb, (0, 0, 0.64), label_size=0.24, below=True)
@@ -4057,7 +4067,7 @@ def roof_camera(i, fx, f0, f1, alt=False):
     if x_ == "rlook":
         cam.animation_data_clear(); cam.constraints.clear()
         ed = HOOK["edge"]; H_ = HOOK.get("H", 1.78)
-        for f, off in ((f0, (0.06, -0.3, H_ * 1.02)), (f1, (0.08, -0.48, H_ * 0.98))):   # his own eyes, leaning out over the edge
+        for f, off in ((f0, (0.05, -0.62, H_ * 1.05)), (f1, (0.07, -0.82, H_ * 1.0))):   # his own eyes, leaning out over the edge
             cam.location = ed + __import__("mathutils").Vector(off); cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["street"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
         cam.data.dof.use_dof = False; cam["ss_pov"] = True
