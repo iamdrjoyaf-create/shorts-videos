@@ -3908,7 +3908,7 @@ def block_hook_roof(hook, actor_root, actor_h, sf, frames):
     umb, can = _umbrella("SS_RJ_Umbrella", C)
     umb.parent = man; umb.location = (0.1, 0.0, H - 0.06)            # hands just above the head (within arm reach), face clear
     big, bcan = _umbrella("SS_RJ_BigUmbrella", C, R=2.0)
-    big.parent = man; big.location = (0.1, 0.0, H - 0.06); big.scale = (0, 0, 0)
+    big.parent = man; big.location = (0.1, 0.0, H - 0.24); big.scale = (0, 0, 0)
     tgt("umb", O, can); T["umb"].parent = can; T["umb"].matrix_parent_inverse = Matrix.Identity(4); T["umb"].location = (0, 0, 0.8)
     if arm and bm_:
         def empty(nm, loc, par):
@@ -3973,11 +3973,15 @@ def _roof_animate(segs, frames):
             for kp in fc.keyframe_points:
                 if abs(kp.co.x - fz[1]) < 0.5: kp.interpolation = "CONSTANT"
     umb, big, can = H_["umb"], H_["big"], H_["can"]
+    z_hold = umb.location.z                                              # hanging: the body drops below the hands, so the grip comes down
+    for f, dz in ((t_off - 6, 0.0), (t_off + 4, -0.18)):
+        umb.location.z = z_hold + dz; umb.keyframe_insert("location", index=2, frame=f)
     for f, s in ((g0 - 1, 1.0), (g0, 0.0)): umb.scale = (s, s, s); umb.keyframe_insert("scale", frame=f)
     for f, s in ((g0 - 1, 0.0), (g0, 1.0)): big.scale = (s, s, s); big.keyframe_insert("scale", frame=f)
     for o in (umb, big):
         for fc in fcurves(o):
-            for kp in fc.keyframe_points: kp.interpolation = "CONSTANT"
+            if fc.data_path == "scale":
+                for kp in fc.keyframe_points: kp.interpolation = "CONSTANT"
     kb = can.data.shape_keys.key_blocks["Inside"]                       # the flip: a gust bends it inside out in ~6 frames
     for f, v in ((1, 0.0), (fp[0] + 2, 0.0), (fp[0] + 5, 0.55), (fp[0] + 8, 1.05), (fp[0] + 11, 0.95)):
         kb.value = v; kb.keyframe_insert("value", frame=f)
