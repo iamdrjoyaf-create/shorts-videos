@@ -5,7 +5,7 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 ## Install (kisi bhi laptop pe)
 
 1. **Blender 5.3** install karo (kam se kam 4.2).
-2. Is repo se `release/shorts_studio-2.24.0.zip` download karo. Zip ko unzip **mat** karna.
+2. Is repo se `release/shorts_studio-2.25.0.zip` download karo. Zip ko unzip **mat** karna.
 3. Blender me **Edit > Preferences > Get Extensions** kholo. Upar right ke chhote arrow (⌄) pe click karke **Install from Disk** chuno, phir zip select karo.
 4. Insaan wale characters ke liye **Get Extensions** me "MPFB" search karke **Install** karo (free hai).
 5. **Edit > Preferences > Add-ons > Shorts Studio** kholo:
@@ -36,6 +36,20 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 
 Iske liye ek free AI chahiye: Gemini API key (Preferences > Shorts Studio), ya laptop pe Ollama.
 
+
+## Naya in 2.25
+
+- **Long take (science):** `STYLE: long_take` (skin / khoon ki nali / body ke andar wale topics me khud on). Ek chalti camera, 30 s me 1-2 cut. `{take:new}` = yahan cut.
+- **Mood:** `MOOD: night | warm | science | day` - asli colour grade + vignette + dhund + roshni scene pe lagti hai.
+- **Glow FX:** `{fx:glowdots}` (chamakte particles: pus, germs, energy), `{fx:arrows}` (chamakte force/pressure arrows).
+- **Bheed:** `CROWD: 8 | cheer` (cheer, clap, wave, look, scared, walk) - alag-alag log, har ek pe asli CMU mocap.
+- **Haath close-up:** `{fx:hand_point}` `hand_grab` `hand_pinch` `hand_hold` `hand_fist` `hand_open` `hand_write`.
+- **Do log saath:** `{fx:shake_hands}` `pull_up` `pass_object` `pull_arm` (CMU me saath record hue clips). Hug/ladai nahi.
+- **Sets:** `SET: living_room | kitchen | classroom | hospital | stadium | trench` (Poly Haven ke free models).
+- **Space:** `SPACE: earth | moon | mars | sun | reentry` (Solar System Scope textures, CC BY 4.0).
+- **VFX:** `{fx:fire}` (Mantaflow aag + dhuan), `{fx:pour}` (paani), `{fx:debris}` (deewar tootna), `{fx:confetti}`.
+- **Naya kit:** `HOOK: roof_jump` - chhat se chhatri le ke koodna (example: `scripts/umbrella_jump_script.txt`).
+- Sher wali kit theek: sher sahi disha me chalta/bhaagta hai, kadam zameen se match, aadmi se takraav nahi.
 
 ## Asli movement (mocap)
 

@@ -17,7 +17,7 @@ Isme poori kahani hai: app kya hai, kahan rakha hai, kaise install/test hota hai
 - Kaam: title/topic do → research → script → har second ki shot-list → Blender me 3D animation (Zack D Films jaisa vertical YouTube Short, 1080x1920, 30 fps) → voiceover ka text.
 - Code: is repo me `shorts_studio/__init__.py` (ek hi badi file) + `blender_manifest.toml`.
 - Ready zip: `release/shorts_studio-<version>.zip` (Blender > Preferences > Get Extensions > ⌄ > Install from Disk).
-- Abhi ka version: **2.24.0** (laptop ke Blender me install ho chuka hai).
+- Abhi ka version: **2.25.0** (laptop ke Blender me install ho chuka hai).
 
 ## 2. User ke niyam (zaroor maano)
 - Jawab **Hinglish** me.
@@ -72,7 +72,8 @@ Build ~5 min + full check ~5 min. MCP call 140 s pe timeout ho jaata hai jab Ble
 - **Render lock**: `_ss_lock_output` (1080x1920, 30 fps, H.264 MP4, AAC). Render hamesha `SS_EDIT` scene se (captions + sound wahi hain).
 
 ## 6. Abhi ki haalat (7 Dec 2026)
-- **2.24.0 Blender me installed hai**, sab panels/buttons load hote hain.
+- **2.25.0 Blender me installed hai** (neeche section 12 me poora haal).
+- 2.24.0 tak ki baatein:
 - Editor (2.21): test ho gaya, theek.
 - Title → research → shot-list (2.22): test ho gaya. Research chalta hai.
   **Laptop pe koi AI set nahi** (Ollama nahi, Gemini key nahi) → script/shot-list AI se nahi bante. User free Gemini key khud Preferences > Shorts Studio me daalega.
@@ -102,7 +103,7 @@ Build ~5 min + full check ~5 min. MCP call 140 s pe timeout ho jaata hai jab Ble
 - Raat me neela-teal color grade + dhund, andar garam roshni, kahin-kahin dissolve.
 - Captions: 2–3 shabd, safed bold, kaali shadow, neeche (app me ye pehle se same hai).
 
-## 9. Agla kaam (is order me)
+## 9. Agla kaam (2.24 ke waqt ki list - 2.25 me kya hua wo section 12 me)
 1. User se Gemini key Preferences me daalwao (khud mat daalo). Phir ek science topic chalao (jaise "How splinters come out by themselves") aur Zack ki splinter video ke saath side-by-side screenshots dikhao.
 2. Science videos me **lambi chalti camera** (Zack: 30 s me sirf 2 cut): abhi app har sentence pe naya shot banata hai. `plan_from_script` / camera code me "long take" mode chahiye jahan camera surface se andar cross-section me jaaye.
 3. Glowing particles + glowing arrows wale effects (pus / pressure jaisa) FX list me.
@@ -124,3 +125,30 @@ Zack ki compilation me jo cheezein hain aur app me abhi nahi hain, unka free tar
 6. **Space shots:** suraj (emission + noise), dharti (free NASA textures), atmosphere glow, re-entry aag.
 7. Har nayi cheez ke liye script AI ko list do ki kya bana sakta hai, taaki wo wahi likhe jo app bana sake.
 Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi banegi, par ye sab "theek-thaak se achha" tak jaa sakta hai.
+
+## 12. 2.25.0 me kya hua (7 Dec 2026) - sab Blender me test kiya
+- **Long take** (`STYLE: long_take`, skin_section / blood_vessel / inside_body me apne-aap): har shot ka camera alag object rehta
+  hai (editor/check chalte hain) par sab ek smooth path pe; joint pe dono camera same jagah (<1 mm). Splinter test: 20 shots, 2 cut.
+  Auto-fix poore take pe ek saath lagte hain; editor ke manual edit shot ke beech me (`_lt_w`, `_lt_group`).
+- **Glow FX**: `glowdots`, `arrows`. **Mood**: `MOOD:` line ya env/shot-list se; compositor grade + vignette + fog box + moon/lamp.
+- **Sher kit**: asli bug - glTF stash tracks ki wajah se clips lagte hi nahi the + Blender 5.3 me `extend_mode` -> `extrapolation`.
+  Ab: forward Walk clip se, base pose track, stride-matched gait (`gait_speed`), `keep_apart` (sher-aadmi >= 0.8 m), lmiss/lstand/lback camera.
+- **Bheed** `CROWD:` (3 MakeHuman base + sasti copies, alag kapde rang, har ek pe alag CMU clip), **haath** (`hand_*` fx, finger curl
+  axis rig se khud nikalta hai), **do log** (`shake_hands` 18/19, `pull_up` 22/23, `pass_object`, `pull_arm`).
+- **Sets** `SET:` (Poly Haven models), **Space** `SPACE:` (reentry: capsule sthir, Earth neeche ghoomti; UV bug fix), **VFX** fire/pour/
+  debris/confetti (fluid domain + flow khud banta hai, quick_* operator override me kaam nahi karte), FX set ki cheez pe lagta hai (`_fx_anchor`).
+- MakeHuman logon ko default joote; insaan hero pe "relaxed" idle mocap (A-pose nahi).
+- Naya kit **`roof_jump`** + `scripts/umbrella_jump_script.txt`. Video bani: `BlenderProjects\WhatIfYouJumpOffARoofWithAnUmbrella\` (SS_EDIT pe save,
+  deep check 10/10, character check sab OK, render nahi kiya).
+- AI prompt me `APP_CAN` list: AI ko pata hai app kya bana sakta hai.
+
+### Sach (Zack level tak kya nahi)
+- Chehre/acting MakeHuman jitne hi - Zack se kam. Aag (Mantaflow res 64, EEVEE) chamakti dhundh jaisi, asli lapat nahi.
+- Paani (`pour`) abhi dabbe jaisa dikhta hai - theek karna baaki. Malba ke tukde bade/kam hain (5 cut chahiye + dhool).
+- Bheed 6-10 log tak. Hug/ladai ke CMU clips nahi. Handshake camera ka last fix dobara test nahi hua.
+- Gemini key abhi bhi nahi daali -> topic se auto script/shot-list test nahi hua.
+
+### Test ka tareeka (Claude ke liye)
+- Code `dev` branch pe push karke Blender seedha GitHub raw (commit SHA) se uthata hai: `_ss_sync\ss_helpers.py` me
+  `ss_install(sha)`, `ss_build(script)`, `snapfile(...)` (viewport offscreen draw, render nahi). `world=True` bhaari scene pe crash kar sakta hai.
+- MCP 140 s pe timeout: lambe kaam `bpy.app.timers` se chalao aur baad me result padho.
