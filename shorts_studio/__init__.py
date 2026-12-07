@@ -7281,6 +7281,22 @@ def fx_confetti(f0, f1, c, s, cam=None, text=""):
     em.show_instancer_for_render = False
     return 700
 
+def _fx_anchor(text, default, fx):
+    """'the lamp on the table catches fire' -> put the fire on the set's table, not on the hero's head."""
+    stop = {"this", "that", "with", "from", "into", "suddenly", "then", "they", "there", "their", "slowly", "catches", "fire", "room", "smoke"}
+    words = [w.rstrip("s") for w in re.findall(r"[a-z]+", (text or "").lower()) if len(w) >= 4 and w not in stop]
+    best = None
+    for o in D.objects:
+        if not o.name.startswith("ROOT_") or o.get("ss_role") == "hero" or o.name.startswith("ROOT_Mpfb"): continue
+        nm = o.name[5:].lower()
+        for w in words:
+            if w in nm and (best is None or len(w) > best[0]): best = (len(w), o)
+    if best is None: return default
+    ms = [m for m in best[1].children_recursive if m.type == "MESH"]
+    if not ms: return default
+    mn, mx = bbox_world(ms)
+    return ((mn.x + mx.x) / 2, (mn.y + mx.y) / 2, mx.z if fx in ("fire", "smoke", "confetti") else mn.z)
+
 GEN_FX.update({"fire": fx_fire, "pour": fx_pour, "debris": fx_debris, "confetti": fx_confetti})
 for _k, _w in (("fire", ["on fire", "catches fire", "flames", "burning", "ablaze", "aag"]), ("pour", ["pours", "pouring", "spills", "splash"]),
                ("debris", ["collapses", "crumbles", "shatters", "breaks apart", "explodes", "smashes", "malba"]),
@@ -7475,6 +7491,8 @@ def build_scene(plan):
                     j_ = i
                     while j_ + 1 < len(shots) and not sf[j_ + 1][2] and (shots[j_ + 1].get("narration") or "")[:1].islower(): j_ += 1
                     cx = tuple(tgt.matrix_world.translation) if x == "arrows" else c     # arrows sit around the middle of what the camera looks at
+                    if x in ("fire", "pour", "debris", "confetti", "smoke"):
+                        cx = _fx_anchor(sh.get("narration", ""), cx, x)
                     GEN_FX[x](f0, sf[j_][1], cx, fxs, cam, sh.get("narration", ""))
                 elif x in BODY_FX and VES.get("tube"):
                     j_ = i                                 # body FX play over the whole sentence, not just its first chunk
