@@ -6972,7 +6972,8 @@ def _space_tex(name):
 
 def _sphere(name, C, r, seg=96):
     import bmesh
-    bm = bmesh.new(); bmesh.ops.create_uvsphere(bm, u_segments=seg, v_segments=seg // 2, radius=r, calc_uvs=True)
+    bm = bmesh.new(); bm.loops.layers.uv.new("UVMap")             # the UV layer must exist before calc_uvs can fill it
+    bmesh.ops.create_uvsphere(bm, u_segments=seg, v_segments=seg // 2, radius=r, calc_uvs=True)
     me = D.meshes.new(name); bm.to_mesh(me); bm.free()
     for p in me.polygons: p.use_smooth = True
     o = D.objects.new(name, me); C.objects.link(o); return o
