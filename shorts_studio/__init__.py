@@ -5279,6 +5279,8 @@ def lt_stitch(s, seg, sid, sf, cams, ends, dive=None):
                 for md in fc.modifiers:
                     if md.type == "NOISE" and md.use_restricted_range:
                         shakes.append((fc.array_index, md.strength, md.scale, md.frame_start, md.frame_end, md.blend_in, md.blend_out))
+        o_t = next((c.target for c in cam.constraints if c.type == "COPY_LOCATION" and c.target), None)
+        cam["ss_lt_focus"] = bool(o_t is not None and o_t.name.startswith(("SS_FOCUS", "SS_GHOST")))
         cam.animation_data_clear(); cam.constraints.clear()
         if cam.data.animation_data: cam.data.animation_data_clear()
         aim = D.objects.get("SS_AIM_%02d" % (i + 1)) or D.objects.new("SS_AIM_%02d" % (i + 1), None)
@@ -5314,7 +5316,7 @@ def long_take(s, plan, shots, sf, cams, grp):
     inner = set(); info = []
     for sid, seg in enumerate(segs):
         dive = None
-        if grp[seg[0]] == "skin" and SKIN.get("ready"):           # Zack: start on the skin surface, then glide down into the cut
+        if grp[seg[0]] == "skin" and SKIN.get("ready") and seg[0] > 0 and grp[seg[0] - 1] == "hook":   # after the zoom into the finger: start on the skin surface, glide down into the cut
             from mathutils import Vector
             sx, zt = SKIN["sx"], SKIN["zt"]
             dive = (Vector((sx + 0.35, -0.55, zt + 2.6)), Vector((sx, 0.6, zt)))
@@ -5339,19 +5341,28 @@ def long_take(s, plan, shots, sf, cams, grp):
 # 6) AUTO CHECK (bina AI "screenshot dekhna"): har shot ke 3 frame check + auto fix
 # --------------------------------------------------------------------------------------
 
-def _scale_cam(cam, k):
-    for fc in fcurves(cam):
-        if fc.data_path != "location": continue
-        for kp in fc.keyframe_points:
-            kk = 1.0 + (k - 1.0) * _lt_w(cam, kp.co[0])          # long take: joints with the next shot stay put
-            kp.co[1] *= kk; kp.handle_left[1] *= kk; kp.handle_right[1] *= kk
+def _lt_group(cam):
+    """All cameras riding the same long take (a fix on one must move all of them, or the path breaks)."""
+    if cam is None or "ss_lt" not in cam: return [cam]
+    return [o for o in D.objects if o.type == "CAMERA" and o.get("ss_lt") == cam["ss_lt"]]
 
-def _raise_cam(cam, dz):
-    for fc in fcurves(cam):
-        if fc.data_path == "location" and fc.array_index == 2:
+def _scale_cam(cam, k, local=False):
+    """Move the camera closer (k<1) / farther (k>1) from what it looks at. Long take: an automatic fix moves the whole take
+    (the path stays smooth); a hand edit from the editor (local=True) moves only the middle of that one shot."""
+    for c in ([cam] if local else _lt_group(cam)):
+        for fc in fcurves(c):
+            if fc.data_path != "location": continue
             for kp in fc.keyframe_points:
-                d_ = dz * _lt_w(cam, kp.co[0])
-                kp.co[1] += d_; kp.handle_left[1] += d_; kp.handle_right[1] += d_
+                kk = 1.0 + (k - 1.0) * (_lt_w(c, kp.co[0]) if local else 1.0)
+                kp.co[1] *= kk; kp.handle_left[1] *= kk; kp.handle_right[1] *= kk
+
+def _raise_cam(cam, dz, local=False):
+    for c in ([cam] if local else _lt_group(cam)):
+        for fc in fcurves(c):
+            if fc.data_path == "location" and fc.array_index == 2:
+                for kp in fc.keyframe_points:
+                    d_ = dz * (_lt_w(c, kp.co[0]) if local else 1.0)
+                    kp.co[1] += d_; kp.handle_left[1] += d_; kp.handle_right[1] += d_
 
 def _visible_twins(objs):
     """During x-ray shots the real mesh is hidden and its XR_ copy is shown: measure whatever is visible."""
@@ -5420,6 +5431,7 @@ def auto_check(fix=True, passes=3):
                     issues.append((m.name, "f%d camera zameen ke neeche" % fr, cam, "low")); break
                 ctgt = next((cn.target for cn in cam.constraints if cn.type == "COPY_LOCATION" and cn.target), None)
                 if ctgt is not None and ctgt.name.startswith(("SS_FOCUS", "SS_GHOST")): continue
+                if cam.get("ss_lt_focus"): continue
                 vis = _visible_twins(objs)
                 pts = _sample_points(vis) if vis else None
                 if pts is None or not len(pts): continue
@@ -5446,7 +5458,7 @@ def auto_check(fix=True, passes=3):
         done = set()
         for name, msg, cam, kind in issues:
             if cam is not None and cam.name in done: continue
-            if cam is not None: done.add(cam.name)
+            if cam is not None: done.update(c_.name for c_ in _lt_group(cam))
             if kind == "far": _scale_cam(cam, 0.72); nfix += 1
             elif kind == "inside": _scale_cam(cam, 1.5); nfix += 1
             elif kind == "blocked": _scale_cam(cam, 0.65); nfix += 1
@@ -5523,7 +5535,7 @@ def _chk_exposure(s, f0, f1, delta):
 def _chk_push(cam, f0, f1, k=0.85):
     """Static shot: add a slow push-in over the shot (camera offset scales towards its target)."""
     fc = {c.array_index: c for c in fcurves(cam) if c.data_path == "location"}
-    if not fc: return
+    if not fc or "ss_lt" in cam: return              # a long take is never static
     for i in range(3):
         kps = [kp for kp in fc[i].keyframe_points if f0 - 1 <= kp.co.x <= f1 + 1] if i in fc else []
         if len(kps) >= 2: kps[-1].co.y *= k; kps[-1].handle_left.y *= k; kps[-1].handle_right.y *= k
@@ -5563,7 +5575,7 @@ def deep_check(fix=True, passes=2, pct=25):
         except Exception: pass
         r.image_settings.file_format = "PNG"; r.resolution_percentage = pct; r.use_sequencer = False
         for pas in range(passes):
-            again = []
+            again = []; lt_done = set()
             for i in todo:
                 f0, f1, cam = shots[i]; s.camera = cam; probs = []
                 frs = [int(f0 + (f1 - f0) * t) for t in (0.15, 0.5, 0.85)]
@@ -5587,7 +5599,9 @@ def deep_check(fix=True, passes=2, pct=25):
                     if fix: _chk_exposure(s, f0, f1, -0.6); fixes += 1
                 if mid["std"] < 0.035:
                     probs.append("saada / khaali frame, kuch dikh nahi raha")
-                    if fix and sub is not None: _scale_cam(cam, 0.75); fixes += 1
+                    if fix and sub is not None and cam.get("ss_lt", -1) not in lt_done:
+                        _scale_cam(cam, 0.75); fixes += 1
+                        if "ss_lt" in cam: lt_done.add(cam["ss_lt"])
                 fo_ = cam.data.dof.focus_object; fd_ = (fo_.matrix_world.translation - cam.matrix_world.translation).length if fo_ else cam.data.dof.focus_distance
                 off_focus = sub is not None and abs(fd_ - dist) > 0.25 * dist
                 if mid["sharp_c"] < 0.55 * mid["sharp_e"] and cam.data.dof.use_dof and off_focus:
@@ -5620,7 +5634,9 @@ def deep_check(fix=True, passes=2, pct=25):
                         probs.append("'%s' subject ke aage aa raha hai" % ob.name)
                         if fix:
                             if sz < 1.5 and not ob.children: key_visibility(ob, [(1, f0), (f1 + 1, s.frame_end + 2)], True)
-                            else: _raise_cam(cam, max(0.5, 0.45 * v.length))      # look over it (moving closer can end up inside it)
+                            elif cam.get("ss_lt", -1) not in lt_done:
+                                _raise_cam(cam, max(0.5, 0.45 * v.length))      # look over it (moving closer can end up inside it)
+                                if "ss_lt" in cam: lt_done.add(cam["ss_lt"])
                             fixes += 1
                 if (f1 - f0) / max(1, s.render.fps) > 3.6: probs.append("shot lamba hai (%.1fs) - Zack style 1-3s" % ((f1 - f0) / s.render.fps))
                 vr = _vision_review(thumbs[i]) if pas == 0 else None
@@ -6994,10 +7010,10 @@ def shot_edit(action, val=None):
     if sh is None: return "Pehle video banao, phir shot badlo."
     k, f0, f1, cam, nm = sh; mid = (f0 + f1) // 2
     if action == "go": _ed_view(s, f0 + min(15, (f1 - f0) // 3)); return "Shot %02d dikha raha hoon." % (k + 1)
-    if action == "closer": _scale_cam(cam, 0.8); msg = "camera paas kiya"
-    elif action == "farther": _scale_cam(cam, 1.25); msg = "camera door kiya"
-    elif action == "up": _raise_cam(cam, 0.35); msg = "camera upar kiya"
-    elif action == "down": _raise_cam(cam, -0.3); msg = "camera neeche kiya"
+    if action == "closer": _scale_cam(cam, 0.8, local=True); msg = "camera paas kiya"
+    elif action == "farther": _scale_cam(cam, 1.25, local=True); msg = "camera door kiya"
+    elif action == "up": _raise_cam(cam, 0.35, local=True); msg = "camera upar kiya"
+    elif action == "down": _raise_cam(cam, -0.3, local=True); msg = "camera neeche kiya"
     elif action == "left": _ed_orbit(cam, 20); msg = "camera left ghumaya"
     elif action == "right": _ed_orbit(cam, -20); msg = "camera right ghumaya"
     elif action == "zoomin": cam.data.lens = min(200, cam.data.lens * 1.25); msg = "zoom in (%.0fmm)" % cam.data.lens
@@ -7732,7 +7748,7 @@ def apply_screenplay(s, plan):
         try:
             if actors and d.get("face", "normal") != "normal" and not _shot_has_face_keys(f0, f1):
                 if _ed_face(s, f0, f1, d["face"]): a.add("face")
-            if not kit and cam.animation_data:
+            if not kit and cam.animation_data and "ss_lt" not in cam:
                 if d.get("framing") == "extreme_close": _scale_cam(cam, 0.85); a.add("framing")
                 elif d.get("framing") == "wide": _scale_cam(cam, 1.2); a.add("framing")
                 if d.get("angle") == "low": _raise_cam(cam, -0.25); a.add("angle")
