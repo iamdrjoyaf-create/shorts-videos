@@ -6423,6 +6423,345 @@ EXTRAS = []          # (name, function) - filled by the kits below
 SETS = {}            # filled by the set kits
 SPACE_KINDS = {}     # filled by the space kit
 
+def _hero_point(hero):
+    from mathutils import Vector
+    if HOOK.get("ready") and HOOK.get("O") is not None and HOOK.get("type") not in ("touch_pain", "sleep_pain", "transfusion"):
+        return Vector(HOOK["O"])
+    p = hero.matrix_world.translation.copy(); p.z = 0.0
+    return p
+
+def _face_dir(s, cams, sf, center):
+    """Horizontal direction from the action towards where the first camera is (so things are put where we look)."""
+    from mathutils import Vector
+    try:
+        s.frame_set(sf[0][0] + 2); v = cams[0].matrix_world.translation - center; v.z = 0
+        if v.length > 1e-3: return v.normalized()
+    except Exception: pass
+    return Vector((0, -1, 0))
+
+def _reaim_cam(cam, target, offsets, f0, f1, lens=None):
+    """Point an existing shot camera at a new target with offsets (start, end) in metres (world axes)."""
+    cam.animation_data_clear(); cam.constraints.clear()
+    cl = cam.constraints.new("COPY_LOCATION"); cl.target = target; cl.use_offset = True
+    for f, v in ((f0, offsets[0]), (f1, offsets[1])):
+        cam.location = v; cam.keyframe_insert("location", frame=f)
+    set_interp(cam, "BEZIER")
+    tr = cam.constraints.new("TRACK_TO"); tr.target = target; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+    cam.data.dof.use_dof = True; cam.data.dof.focus_object = target
+    if lens: cam.data.lens = lens
+
+def _focus_empty(name, loc=None, parent=None, bone=None):
+    e = D.objects.get(name) or D.objects.new(name, None)
+    if e.name not in coll("SS_CAMERAS").objects: coll("SS_CAMERAS").objects.link(e)
+    if parent is not None:
+        e.parent = parent
+        if bone: e.parent_type = "BONE"; e.parent_bone = bone
+        bpy.context.view_layer.update()
+        if loc is not None: e.matrix_world = __import__("mathutils").Matrix.Translation(loc)
+    elif loc is not None: e.location = loc
+    return e
+
+def _human_parts(root):
+    kids = [root] + list(root.children_recursive)
+    arm = next((o for o in kids if o.type == "ARMATURE"), None)
+    return arm, [o for o in kids if o.type == "MESH"]
+
+def _turn_to(root, arm, bm, yaw_target):
+    """Rotate a standing human (about Z, around its feet) so its body faces yaw_target (radians)."""
+    from mathutils import Matrix, Vector
+    bpy.context.view_layer.update()
+    up = (_wpos(arm, bm["head"]) - (_wpos(arm, bm["thighl"]) + _wpos(arm, bm["thighr"])) / 2)
+    left = _wpos(arm, bm["thighl"]) - _wpos(arm, bm["thighr"])
+    fwd = _body_frame(up, left).col[2]; cur = math.atan2(fwd.y, fwd.x)
+    piv = root.matrix_world.translation.copy()
+    R = Matrix.Translation(piv) @ Matrix.Rotation(yaw_target - cur, 4, "Z") @ Matrix.Translation(-piv)
+    root.matrix_world = R @ root.matrix_world; bpy.context.view_layer.update()
+
+# ---------------- CROWD (v2.25): CROWD: 8 | cheer  -> 2-3 different MakeHuman people, copied cheaply, each with its own mocap ----------------
+CROWD_ACTIONS = {"cheer": ["wave", "celebrate", "cheer", "clap"], "clap": ["clap", "applaud", "wave"], "wave": ["wave"],
+                 "look": ["look around", "look", "searching"], "watch": ["look around", "look", "relaxed"], "scared": ["scared", "surprised"],
+                 "walk": ["walk"], "run": ["run", "jog"], "talk": ["talk", "gesture", "conversation"], "stand": ["relaxed", "look around"]}
+CROWD_LOOKS = [("mpfb man", "male_casualsuit03"), ("mpfb woman", "female_casualsuit02"), ("mpfb african man", "male_casualsuit05"),
+               ("mpfb asian woman", "female_sportsuit01"), ("mpfb old man", "male_worksuit01"), ("mpfb indian man", "male_casualsuit06")]
+CROWD_RX = re.compile(r"\b(crowd|people|everyone|everybody|audience|fans|spectators|onlookers|they all|bheed|log)\b", re.I)
+
+def _tint_clothes(objs, rnd):
+    """Give each copied person their own clothes colour (object-linked material copies with a multiply tint)."""
+    for o in objs:
+        if not re.search(r"suit|shirt|cloth|pants|jeans|dress|shoe|work", o.name.lower()): continue
+        for sl in o.material_slots:
+            m = sl.material
+            if not m or not m.node_tree: continue
+            m2 = m.copy(); nt = m2.node_tree
+            b = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if b is None: continue
+            tint = [rnd.uniform(0.35, 1.0) for _ in range(3)]
+            src = b.inputs["Base Color"].links[0].from_socket if b.inputs["Base Color"].links else None
+            mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.blend_type = "MULTIPLY"; mx.inputs["Factor"].default_value = 1.0
+            if src is not None: nt.links.new(src, mx.inputs[6])
+            else: mx.inputs[6].default_value = b.inputs["Base Color"].default_value
+            mx.inputs[7].default_value = (*tint, 1); nt.links.new(mx.outputs[2], b.inputs["Base Color"])
+            sl.link = "OBJECT"; sl.material = m2
+
+def kit_crowd(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events):
+    from mathutils import Vector, Matrix
+    cr = plan.get("crowd")
+    if not cr: return
+    n = max(2, min(16, int(cr.get("n", 6)))); act = (cr.get("action") or "cheer").lower().strip()
+    words = CROWD_ACTIONS.get(act, [act]); walking = act in ("walk", "run")
+    C = coll("SS_CROWD"); rnd = random.Random(5)
+    center = _hero_point(hero); fwd = _face_dir(s, cams, sf, center); side = fwd.cross(Vector((0, 0, 1))).normalized()
+    set_status("Bheed ban rahi hai (%d log) ..." % n)
+    nb = min(3, n); bases = []
+    for k in range(nb):
+        desc, cl = CROWD_LOOKS[k % len(CROWD_LOOKS)]
+        rt = D.objects.new("SS_CROWD_%02d" % k, None); C.objects.link(rt)
+        try: mpfb_actor(desc, rt, face=False, clothes_name=cl)
+        except Exception as e: print("crowd person failed", e); continue
+        for o in rt.children_recursive:
+            for c_ in list(o.users_collection): c_.objects.unlink(o)
+            C.objects.link(o)
+        bases.append(rt)
+    if not bases: return
+    people = list(bases)
+    for i in range(nb, n):                                 # cheap copies: own armature (own pose), shared mesh data
+        b = bases[i % nb]; arm, meshes = _human_parts(b)
+        rt = D.objects.new("SS_CROWD_%02d" % i, None); C.objects.link(rt); rt.matrix_world = b.matrix_world.copy()
+        a2 = arm.copy(); C.objects.link(a2); a2.parent = rt; a2.matrix_parent_inverse = arm.matrix_parent_inverse.copy()
+        a2.animation_data_clear(); new_m = []
+        for mo in meshes:
+            m2 = mo.copy(); C.objects.link(m2); m2.parent = a2 if mo.parent == arm else rt
+            m2.matrix_parent_inverse = mo.matrix_parent_inverse.copy()
+            for md in m2.modifiers:
+                if md.type == "ARMATURE": md.object = a2
+            new_m.append(m2)
+        _tint_clothes(new_m, rnd); people.append(rt)
+    # layout: two loose rows behind the hero, facing the camera side (spectators)
+    per_row = max(2, (n + 1) // 2); gap = 0.85
+    for i, rt in enumerate(people):
+        row, col = divmod(i, per_row)
+        x = (col - (per_row - 1) / 2) * gap + rnd.uniform(-0.15, 0.15) + (0.4 if row % 2 else 0)
+        d = 2.6 + row * 0.95 + rnd.uniform(-0.15, 0.15)
+        p = center - fwd * d + side * x; p.z = center.z
+        rt.location = p; sc_ = rnd.uniform(0.94, 1.06); rt.scale = (sc_,) * 3
+        arm, meshes = _human_parts(rt); bm = _bone_map(arm)
+        if all(k in bm for k in ("head", "thighl", "thighr")):
+            yaw = math.atan2(fwd.y, fwd.x) + rnd.uniform(-0.35, 0.35)
+            look_at = (center - p); look_at.z = 0
+            if not walking and look_at.length > 0.1: yaw = math.atan2(-look_at.y, -look_at.x) + math.pi + rnd.uniform(-0.25, 0.25)
+            _turn_to(rt, arm, bm, yaw)
+    # motion: a different clip per person, different start, a touch faster/slower
+    clips = []
+    for trial, desc in pick_mocap(words, n=8):
+        src = bvh_source(trial)
+        if src is not None: clips.append(src)
+        if len(clips) >= 5: break
+    done = 0
+    for i, rt in enumerate(people):
+        arm, meshes = _human_parts(rt); bm = _bone_map(arm)
+        if not clips or not all(k in bm for k in ("thighl", "thighr", "shinl", "footl", "head")): continue
+        src = clips[i % len(clips)]
+        try:
+            st = rnd.uniform(0, max(0.0, src["n"] * src["ft"] - frames / 30.0 - 0.5)) if src["n"] * src["ft"] > frames / 30.0 else 0.0
+            done += 1 if mocap_apply_src(arm, bm, src, 1, frames, root_motion=walking, src_start=st, speed=rnd.uniform(0.9, 1.1), step=2) else 0
+        except Exception as e: print("crowd mocap", i, e)
+    # shots that talk about the crowd look at the crowd
+    cc = sum((rt.location for rt in people), Vector()) / len(people); cc.z += 1.4
+    tgt = _focus_empty("SS_FOCUS_CROWD", cc)
+    width = max(2.5, per_row * gap)
+    for i, sh in enumerate(shots):
+        if grp[i] == "norm" and CROWD_RX.search(sh.get("narration", "")):
+            a = fwd * (1.25 * width) + side * (0.25 * width) + Vector((0, 0, -0.55)); b = fwd * (1.05 * width) + side * (0.1 * width) + Vector((0, 0, -0.45))
+            _reaim_cam(cams[i], tgt, (tuple(a), tuple(b)), sf[i][0], sf[i][1], lens=30)
+    HOOK["crowd"] = (len(people), done, [c_["name"] for c_ in clips])
+    set_status("Bheed: %d log, %d pe asli mocap" % (len(people), done))
+
+EXTRAS.append(("crowd", kit_crowd))
+
+# ---------------- HANDS (v2.25): finger poses + reach (IK) + a camera that stays on the hand ----------------
+HAND_POSES = {   # degrees per joint (01, 02, 03), curled towards the palm
+    "relaxed": dict(thumb=(8, 10, 6), index=(12, 15, 10), middle=(15, 18, 12), ring=(18, 20, 14), pinky=(20, 22, 15)),
+    "open":    dict(thumb=(0, 0, 0), index=(0, 0, 0), middle=(0, 0, 0), ring=(0, 0, 0), pinky=(0, 0, 0)),
+    "fist":    dict(thumb=(30, 40, 30), index=(80, 95, 70), middle=(82, 95, 70), ring=(85, 95, 70), pinky=(85, 95, 70)),
+    "grab":    dict(thumb=(25, 25, 15), index=(45, 50, 30), middle=(50, 55, 35), ring=(55, 55, 35), pinky=(55, 55, 35)),
+    "point":   dict(thumb=(30, 40, 25), index=(0, 0, 0), middle=(80, 95, 70), ring=(85, 95, 70), pinky=(85, 95, 70)),
+    "pinch":   dict(thumb=(25, 30, 20), index=(40, 45, 30), middle=(60, 70, 50), ring=(70, 80, 60), pinky=(75, 85, 60)),
+    "hold":    dict(thumb=(20, 30, 20), index=(30, 40, 25), middle=(45, 55, 35), ring=(75, 85, 60), pinky=(80, 90, 65)),
+}
+HAND_FX = {"hand_grab": "grab", "hand_point": "point", "hand_pinch": "pinch", "hand_hold": "hold", "hand_open": "open",
+           "hand_fist": "fist", "hand_write": "hold"}
+for _k, _w in (("hand_point", ["points at", "pointing at", "points to"]), ("hand_grab", ["picks up", "grabs the", "grabs a", "takes the"]),
+               ("hand_pinch", ["pinches", "pinch it"]), ("hand_hold", ["holds the", "holding the", "holds a"]),
+               ("hand_write", ["writes", "writing", "signs the"]), ("hand_fist", ["clenches", "makes a fist"]), ("hand_open", ["opens his hand", "opens her hand", "lets go"])):
+    FX_WORDS[_k] = _w
+    if _k not in FX_LIST: FX_LIST.append(_k)
+
+def _finger_bones(arm, side):
+    """{'index': [b1, b2, b3], ...} for one hand, any rig that names fingers thumb/index/middle/ring/pinky + 1..3 + l/r."""
+    out = {}
+    for pb in arm.pose.bones:
+        n = pb.name.lower().replace("mixamorig:", "")
+        m_ = re.search(r"(thumb|index|middle|ring|pinky)[_.]?0?([123])[_.]?(l|r|left|right)\b", n) or \
+             re.search(r"(left|right)hand(thumb|index|middle|ring|pinky)([123])", n)
+        if not m_: continue
+        if m_.group(1) in ("left", "right"): sd, fg, j = m_.group(1)[0], m_.group(2), int(m_.group(3))
+        else: fg, j, sd = m_.group(1), int(m_.group(2)), m_.group(3)[0]
+        if sd != side: continue
+        out.setdefault(fg, [None, None, None])[j - 1] = pb
+    return {k: [b for b in v if b is not None] for k, v in out.items() if any(v)}
+
+def _curl_axes(arm, fingers, hand_pb, side):
+    """For every finger bone: the local axis + sign that bends it towards the palm (works for any rig orientation)."""
+    from mathutils import Vector
+    def h(pb): return pb.bone.head_local
+    try:
+        F = (h(fingers["middle"][0]) - hand_pb.bone.head_local).normalized()
+        Lt = (h(fingers["index"][0]) - h(fingers["pinky"][0])).normalized()
+    except Exception: return {}
+    palm = F.cross(Lt) * (1 if side == "l" else -1)
+    ax = {}
+    for fg, bones in fingers.items():
+        for pb in bones:
+            M = pb.bone.matrix_local.to_3x3(); X, Z = M.col[0], M.col[2]
+            if abs(palm.dot(Z)) >= abs(palm.dot(X)): ax[pb.name] = (0, 1 if palm.dot(Z) > 0 else -1)     # rot about X moves the tip to +Z
+            else: ax[pb.name] = (2, 1 if palm.dot(X) < 0 else -1)                                       # rot about Z moves the tip to -X
+    return ax
+
+def hand_pose_keys(arm, side, pose, f, axes=None, fingers=None):
+    from mathutils import Euler
+    fingers = fingers or _finger_bones(arm, side); P = HAND_POSES.get(pose, HAND_POSES["relaxed"])
+    if axes is None:
+        bm = _bone_map(arm); hp = arm.pose.bones.get(bm.get("hand" + side)) if bm.get("hand" + side) else None
+        if hp is None: return 0
+        axes = _curl_axes(arm, fingers, hp, side)
+    n = 0
+    for fg, bones in fingers.items():
+        for j, pb in enumerate(bones):
+            if pb.name not in axes: continue
+            i_, sg = axes[pb.name]; e = Euler((0, 0, 0)); e[i_] = math.radians(P.get(fg, (0, 0, 0))[min(j, 2)]) * sg
+            pb.rotation_mode = "QUATERNION"; pb.rotation_quaternion = e.to_quaternion(); pb.keyframe_insert("rotation_quaternion", frame=int(f)); n += 1
+    return n
+
+def hand_shot(s, arm, i, fx_name, f0, f1, cam, prop=None, side="r"):
+    """One hand shot: fingers go into the pose, the hand reaches (to the prop or in front of the chest), the camera
+    holds on the hand from the side, close."""
+    from mathutils import Vector
+    bm = _bone_map(arm); hb = bm.get("hand" + side); fa = bm.get("forearm" + side)
+    if not hb or not fa: return False
+    fingers = _finger_bones(arm, side); hp = arm.pose.bones[hb]
+    axes = _curl_axes(arm, fingers, hp, side)
+    pose = HAND_FX.get(fx_name, "grab")
+    s.frame_set(f0); Mw = arm.matrix_world
+    chest = Mw @ arm.pose.bones[(bm.get("spines") or [bm["head"]])[-1]].head
+    up = (Mw @ arm.pose.bones[bm["head"]].head - (Mw @ arm.pose.bones[bm["thighl"]].head + Mw @ arm.pose.bones[bm["thighr"]].head) / 2)
+    left = Mw @ arm.pose.bones[bm["thighl"]].head - Mw @ arm.pose.bones[bm["thighr"]].head
+    B = _body_frame(up, left); fwdv, leftv = B.col[2], B.col[0]
+    sgn = 1 if side == "l" else -1
+    if prop is not None: goal = prop.matrix_world.translation.copy() + Vector((0, 0, 0.04))
+    elif pose == "point": goal = chest + fwdv * 0.55 + leftv * sgn * 0.25 + Vector((0, 0, 0.25))
+    else: goal = chest + fwdv * 0.38 + leftv * sgn * 0.12 + Vector((0, 0, -0.12))
+    tgt = D.objects.new("SS_HAND_TGT_%02d" % (i + 1), None); coll("SS_CAMERAS").objects.link(tgt); tgt.location = goal
+    pole = D.objects.new("SS_HAND_POLE_%02d" % (i + 1), None); coll("SS_CAMERAS").objects.link(pole)
+    pole.location = chest + leftv * sgn * 0.7 - fwdv * 0.4 + Vector((0, 0, -0.5))
+    ik = arm.pose.bones[fa].constraints.new("IK"); ik.name = "SS_HandIK_%02d" % (i + 1)
+    ik.target = tgt; ik.pole_target = pole; ik.chain_count = 2; ik.pole_angle = math.radians(-90)
+    for f, v in ((max(1, f0 - 8), 0.0), (f0 + 6, 1.0), (f1, 1.0), (f1 + 8, 0.0)):
+        ik.influence = v; ik.keyframe_insert("influence", frame=f)
+    hand_pose_keys(arm, side, "relaxed", max(1, f0 - 2), axes, fingers)
+    hand_pose_keys(arm, side, pose, f0 + 8, axes, fingers); hand_pose_keys(arm, side, pose, f1, axes, fingers)
+    hand_pose_keys(arm, side, "relaxed", f1 + 10, axes, fingers)
+    if prop is not None and pose in ("grab", "hold", "pinch"):      # the object goes with the hand once it is held
+        ch = prop.constraints.new("CHILD_OF"); ch.target = arm; ch.subtarget = hb
+        s.frame_set(f0 + 10); bpy.context.view_layer.update()
+        ch.inverse_matrix = (arm.matrix_world @ arm.pose.bones[hb].matrix).inverted()
+        ch.influence = 0.0; ch.keyframe_insert("influence", frame=f0 + 9); ch.influence = 1.0; ch.keyframe_insert("influence", frame=f0 + 10)
+    s.frame_set(f0 + 8); bpy.context.view_layer.update()
+    hpos = arm.matrix_world @ arm.pose.bones[hb].tail
+    foc = _focus_empty("SS_FOCUS_HAND_%02d" % (i + 1), hpos, arm, hb)
+    a = fwdv * 0.42 + leftv * sgn * 0.32 + Vector((0, 0, 0.08)); b = fwdv * 0.3 + leftv * sgn * 0.24 + Vector((0, 0, 0.05))
+    _reaim_cam(cam, foc, (tuple(a), tuple(b)), f0, f1, lens=60)
+    cam.data.dof.aperture_fstop = 2.8
+    return True
+
+def kit_hands(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events):
+    todo = [(i, x) for i, (f0, f1, fx) in enumerate(sf) for x in fx if x in HAND_FX and grp[i] == "norm"]
+    if not todo: return
+    arm, bm = _actor_rig()
+    if arm is None: print("hands: no human with a face rig"); return
+    props = [o for o in D.objects if o.name.startswith("ROOT_") and o.get("ss_role") == "prop"]
+    n = 0
+    for i, x in todo:
+        try: n += 1 if hand_shot(s, arm, i, x, sf[i][0], sf[i][1], cams[i], props[0] if props and x in ("hand_grab", "hand_hold", "hand_pinch") else None) else 0
+        except Exception as e: print("hand shot", i, e); traceback.print_exc()
+    HOOK["hands"] = n
+
+EXTRAS.append(("hands", kit_hands))
+
+# ---------------- TWO PEOPLE (v2.25): handshake / pull up / pass a drink - recorded TOGETHER (CMU pairs 18+19, 22+23) ----------------
+PAIR_FX = {"shake_hands": ("18_01", "19_01"), "pull_up": ("22_01", "23_01"), "pass_object": ("22_13", "23_13"), "pull_arm": ("18_05", "19_05")}
+for _k, _w in (("shake_hands", ["shakes his hand", "shakes her hand", "shake hands", "shakes hands", "handshake"]),
+               ("pull_up", ["pulls him up", "pulls her up", "helps him up", "helps her up"]),
+               ("pass_object", ["hands him", "hands her", "passes him", "passes her", "gives him", "gives her"]),
+               ("pull_arm", ["pulls him by", "pulls her by", "drags him", "drags her"])):
+    FX_WORDS[_k] = _w
+    if _k not in FX_LIST: FX_LIST.append(_k)
+
+def kit_pair(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events):
+    from mathutils import Vector, Matrix
+    todo = [(i, x) for i, (f0, f1, fx) in enumerate(sf) for x in fx if x in PAIR_FX]
+    if not todo: return
+    arm1, bm1 = _actor_rig()
+    if arm1 is None: print("pair: no main human"); return
+    r1 = arm1.parent if arm1.parent is not None else arm1
+    while r1.parent is not None and not r1.name.startswith(("ROOT_", "SS_")): r1 = r1.parent
+    # the second person
+    rt2 = D.objects.new("SS_PERSON2", None); coll("SS_ASSETS").objects.link(rt2)
+    who = (plan.get("actor2") or "mpfb woman")
+    mpfb_actor(who, rt2, face=True, clothes_name=None)
+    arm2, _ = _human_parts(rt2); bm2 = _bone_map(arm2)
+    for i, x in todo[:3]:
+        f0, f1 = sf[i][0], sf[i][1]
+        j = i
+        while j + 1 < len(shots) and not sf[j + 1][2] and (shots[j + 1].get("narration") or "")[:1].islower(): j += 1
+        f1 = sf[j][1]
+        ta, tb = PAIR_FX[x]; sa, sb = bvh_source(ta), bvh_source(tb)
+        if sa is None or sb is None: print("pair clip missing", ta, tb); continue
+        dur = (f1 - f0) / 30.0; st = max(0.0, sa["n"] * sa["ft"] - dur - 0.3)
+        k0 = int(round(st / sa["ft"])); A0 = sa["pos"](k0); B0 = sb["pos"](int(round(st / sb["ft"])))
+        ia, ib = sa["idx"], sb["idx"]
+        ha = (A0[ia["LeftUpLeg"]] + A0[ia["RightUpLeg"]]) / 2; hb_ = (B0[ib["LeftUpLeg"]] + B0[ib["RightUpLeg"]]) / 2
+        fa = _body_frame(A0[ia["Neck"]] - ha, A0[ia["LeftUpLeg"]] - A0[ia["RightUpLeg"]]).col[2]
+        fb = _body_frame(B0[ib["Neck"]] - hb_, B0[ib["LeftUpLeg"]] - B0[ib["RightUpLeg"]]).col[2]
+        # source is Y-up: horizontal plane = X/Z. Scene rotation R maps source horizontal -> scene XY, actor 1 keeps its facing.
+        def h2(v): return Vector((v.x, -v.z))                                  # source (x, z) -> scene (x, y)
+        s.frame_set(f0); bpy.context.view_layer.update()
+        up1 = _wpos(arm1, bm1["head"]) - (_wpos(arm1, bm1["thighl"]) + _wpos(arm1, bm1["thighr"])) / 2
+        f1w = _body_frame(up1, _wpos(arm1, bm1["thighl"]) - _wpos(arm1, bm1["thighr"])).col[2]
+        yaw1 = math.atan2(f1w.y, f1w.x); ya = math.atan2(h2(fa).y, h2(fa).x); rot = yaw1 - ya
+        R2 = Matrix.Rotation(rot, 2)
+        leg_s = (A0[ia["LeftUpLeg"]] - A0[ia["LeftLeg"]]).length + (A0[ia["LeftLeg"]] - A0[ia["LeftFoot"]]).length
+        leg_t = (_wpos(arm1, bm1["thighl"]) - _wpos(arm1, bm1["shinl"])).length + (_wpos(arm1, bm1["shinl"]) - _wpos(arm1, bm1["footl"])).length
+        sc_ = leg_t / max(1e-6, leg_s)
+        d = R2 @ (h2(hb_) - h2(ha)) * sc_
+        p1 = r1.matrix_world.translation
+        rt2.location = (p1.x + d.x, p1.y + d.y, p1.z); bpy.context.view_layer.update()
+        yb = math.atan2(h2(fb).y, h2(fb).x) + rot
+        _turn_to(rt2, arm2, bm2, yb)
+        n1 = mocap_apply_src(arm1, bm1, sa, f0, f1, root_motion=True, src_start=st, step=1)
+        n2 = mocap_apply_src(arm2, bm2, sb, f0, f1, root_motion=True, src_start=st, step=1)
+        # camera: side-on to the line between them, at hand height
+        s.frame_set(f1 - 10); bpy.context.view_layer.update()
+        c1 = arm1.matrix_world @ arm1.pose.bones[bm1["handr"]].head if "handr" in bm1 else p1
+        c2 = arm2.matrix_world @ arm2.pose.bones[bm2["handr"]].head if "handr" in bm2 else rt2.location
+        mid = (c1 + c2) / 2; line = (c2 - c1); line.z = 0
+        perp = Vector((-line.y, line.x, 0)).normalized() if line.length > 1e-3 else Vector((0, -1, 0))
+        if perp.dot(_face_dir(s, cams, sf, mid)) < 0: perp = -perp
+        foc = _focus_empty("SS_FOCUS_PAIR_%02d" % (i + 1), mid)
+        _reaim_cam(cams[i], foc, (tuple(perp * 2.4 + Vector((0, 0, 0.1))), tuple(perp * 1.8 + Vector((0, 0, 0.05)))), sf[i][0], sf[i][1], lens=32)
+        HOOK.setdefault("pair", []).append((i + 1, x, sa["name"], sb["name"], n1, n2))
+
+EXTRAS.append(("pair", kit_pair))
+
 def build_scene(plan):
     p = S(); fps = 30
     shots = plan.get("shots") or [{"start": 0, "end": p.duration, "camera": "side_track"}]
