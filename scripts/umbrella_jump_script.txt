@@ -5,6 +5,7 @@ HOOK: roof_jump
 ACTOR: mpfb man shoes | 1.78
 MOOD: day
 STYLE: cuts
+CROWD: 6 | watch
 TITLE: What If You Jump Off a Roof With an Umbrella?
 # Facts: big rain umbrella ~1.7 m wide; needs >= 4 m (and must not flip) for a safe 5 m/s landing
 #   (Tang, Armitage, Alexander - Univ. of Leicester, Physics Special Topics 2023)

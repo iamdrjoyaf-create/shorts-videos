@@ -2055,7 +2055,9 @@ def hook_camera(i, fx, f0, f1):
         if not any(x in RJ_FX for x in fx):
             prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in RJ_FX]
             return roof_camera(i, prev[-1:] or ["rstand"], f0, f1, alt=True)
-        return roof_camera(i, fx, f0, f1)
+        prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in RJ_FX]
+        cur = next(x for x in fx if x in RJ_FX)
+        return roof_camera(i, fx, f0, f1, alt=bool(prev) and prev[-1] == cur)
     if HOOK.get("type") == "lion_attack":
         if not any(x in LION_FX for x in fx):
             prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in LION_FX]
@@ -3743,6 +3745,8 @@ def lion_camera(i, fx, f0, f1, alt=False):
         for idx in range(3): _noise_on(cam, "location", idx, 0.035, 2.0, f0, f1, idx * 7.0 + i)
     return cam
 
+ZACK_POST = []      # kits add callouts/overlays that need the final cameras (gauge, speed lines, labels)
+
 # ---------------- ROOF JUMP KIT (v2.25): a man jumps off a 10-storey roof holding an umbrella ----------------
 # Facts used by the example script: big rain umbrella ~1.7 m wide; it would need >= 4 m (and never flip) for a safe
 # 5 m/s landing (Univ. of Leicester, Physics Special Topics 2023); MythBusters: umbrellas slowed the fall, landing still deadly.
@@ -3860,7 +3864,7 @@ def block_hook_roof(hook, actor_root, actor_h, sf, frames):
         T[name] = e; return e
     # ---------------- the street and the buildings ----------------
     fac = _day_facade(); conc = _set_mat("SS_RJ_Concrete", (0.5, 0.48, 0.45), 0.85, 0.25, 3)
-    asph = _set_mat("SS_RJ_Asphalt", (0.07, 0.07, 0.075), 0.7, 0.3, 18); side = _set_mat("SS_RJ_Side", (0.36, 0.35, 0.34), 0.8, 0.2, 10)
+    asph = _set_mat("SS_RJ_Asphalt", (0.16, 0.16, 0.165), 0.7, 0.3, 18); side = _set_mat("SS_RJ_Side", (0.36, 0.35, 0.34), 0.8, 0.2, 10)
     line = principled_mat("SS_RJ_Line", (0.85, 0.82, 0.7), rough=0.5)
     _box("SS_RJ_Road", C, O + Vector((0, -16, -0.05)), (160, 10, 0.1), asph)
     _box("SS_RJ_SideNear", C, O + Vector((0, -9, 0.06)), (160, 4, 0.12), side)
@@ -3958,7 +3962,7 @@ def _roof_animate(segs, frames):
         z, v = curve[f]; drift = -0.6 - 2.2 * (1 - math.exp(-(f - t_off) / 40.0))
         key(f, Vector((edge.x, edge.y + drift, z)))
     key(fz[1], man.location.copy())                                      # FREEZE: hangs in the air, camera orbits
-    H_["speed"] = max(v for z, v in curve.values())
+    H_["speed"] = max(v for z, v in curve.values()); H_["curve"] = curve
     for fc in fcurves(man):                                              # linear through the dense physics keys, hold on freeze
         if fc.data_path == "location":
             for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
@@ -3991,12 +3995,10 @@ def _roof_animate(segs, frames):
     # size callouts
     C = coll("SS_HOOK")
     ms = S("rsize", None)
-    if ms:
-        bar = _measure_bar("SS_RJ_Size", C, 1.7, "1.7 m", umb, 0.7); key_visibility(bar, [(ms[0], ms[1] + 1)], True)
-        for o in bar.children_recursive: key_visibility(o, [(ms[0], ms[1] + 1)], True)
-    bar2 = _measure_bar("SS_RJ_Size4", C, 4.0, "4 m", big, 0.18)              # across the rim of the 4 m umbrella
-    for o in bar2.children:
-        if o.type == "FONT": o.location = (0, 0, -0.22)
+    if ms:                                                               # clean Zack callout across the rim, label under it
+        bar = zack_measure("SS_RJ_Size", C, 1.7, "1.7 m", umb, (0, 0, 0.64), label_size=0.24, below=True)
+        for o in [bar] + list(bar.children_recursive): key_visibility(o, [(ms[0], ms[1] + 1)], True)
+    bar2 = zack_measure("SS_RJ_Size4", C, 4.0, "4 m", big, (0, 0, 0.2), label_size=0.5, below=True)
     for o in [bar2] + list(bar2.children_recursive): key_visibility(o, [(g0 + 6, frames + 1)], True)
     # body: real mocap on the legs / back (arms stay on the umbrella through IK)
     if arm and bm:
@@ -4023,30 +4025,39 @@ def _roof_animate(segs, frames):
             calm = dict(eyeWide=0, browInnerUp=0, jawOpen=0, mouthStretch=0, mouthSmile=0, browDown=0, eyeSquint=0, mouthFunnel=0)
             face(1, **dict(calm, mouthSmile=0.55, eyeSquint=0.2))                                     # confident
             face(jp[0] - 6, **dict(calm, mouthSmile=0.4, browDown=0.3))
-            face(t_off + 6, **dict(calm, eyeWide=0.9, browInnerUp=0.9, jawOpen=0.35, mouthFunnel=0.3))   # whoa
-            face(fp[0] + 8, **dict(calm, eyeWide=1.0, browInnerUp=1.0, jawOpen=0.85, mouthStretch=0.8))  # screaming
+            for kb_ in kbs[1:]:
+                if re.match(r"(eyeWide|browInnerUp|jawOpen|mouthStretch|mouthFunnel|browOuterUp)", kb_.name): kb_.slider_max = 1.6   # Zack pushes faces past "real"
+            face(t_off + 4, **dict(calm, eyeWide=1.3, browInnerUp=1.3, jawOpen=0.6, mouthFunnel=0.5, browOuterUp=1.0))   # WHOA
+            face(fp[0] + 6, **dict(calm, eyeWide=1.45, browInnerUp=1.4, jawOpen=1.25, mouthStretch=1.1, browOuterUp=1.2))  # screaming
+            face(fz[0] - 2, **dict(calm, eyeWide=1.5, browInnerUp=1.4, jawOpen=1.35, mouthStretch=1.2, browOuterUp=1.3))
+            for n_ in ("jawOpen", "mouthStretchLeft", "mouthStretchRight", "mouthStretch"):     # the scream wobbles in the wind
+                fc = next((c for c in fcurves(body.data.shape_keys) if c.data_path == 'key_blocks["%s"].value' % n_), None)
+                if fc:
+                    md = fc.modifiers.new("NOISE"); md.strength = 0.25; md.scale = 4; md.phase = hash(n_) % 40
+                    md.use_restricted_range = True; md.frame_start = t_off + 8; md.frame_end = fz[0]; md.blend_in = 4; md.blend_out = 4
             face(g0 + 4, **dict(calm, browInnerUp=0.4, mouthSmile=0.5))                                # calm under the big one
 
 def roof_camera(i, fx, f0, f1, alt=False):
     T = HOOK["T"]; x_ = next((x for x in fx if x in RJ_FX), "rstand")
-    tab = {"rstand": ("face", 40, (1.1, -1.5, -0.25), (0.85, -1.15, -0.2)),          # confident face, umbrella over him
-           "rlook":  ("street", 22, None, None),                                    # over his shoulder, straight down 10 floors
-           "rjump":  ("man", 26, (4.2, 0.8, 0.6), (3.6, -1.2, -0.6)),
-           "rfall":  ("man", 24, (1.6, -2.3, -2.2), (1.3, -2.0, -1.9)),             # camera falls with him, looking up
-           "rsize":  ("umb", 32, (1.4, -2.0, -0.7), (1.2, -1.7, -0.6)),
-           "rflip":  ("umb", 35, (0.9, -1.4, 0.6), (0.75, -1.2, 0.45)),
-           "rfast":  ("man", 24, (1.6, -2.4, -3.8), (1.2, -1.8, -2.4)),             # from below: the street rushing up at him
-           "rfreeze": ("man", 30, None, None),
-           "rgiant": ("man", 30, (5.5, -9.0, -1.2), (4.2, -7.0, -1.6))}
+    tab = {"rstand": ("face", 18, (0.55, -1.05, -0.8), (0.45, -0.85, -0.62)),     # low wide hero: him + umbrella against the sky
+           "rlook":  ("street", 16, None, None),                                    # POV: his shoes on the edge, 10 floors of drop
+           "rjump":  ("man", 20, (3.2, -2.0, -0.4), (2.4, -3.6, -1.8)),
+           "rfall":  ("face", 16, (0.32, -0.9, -0.55), (0.28, -0.78, -0.48)),       # face-cam falling with him, screaming
+           "rsize":  ("man", 20, (1.5, -3.3, -1.3), (1.3, -2.9, -1.1)),             # whole man + umbrella + the 1.7 m line
+           "rflip":  ("umb", 26, (1.5, -1.7, 1.1), (1.25, -1.45, 0.9)),             # above-side: the canopy turns into a bowl
+           "rfast":  ("man", 18, (0.35, -0.55, 2.5), (0.3, -0.45, 2.0)),            # top-down past him: the street rushes up
+           "rfreeze": ("man", 24, None, None),
+           "rgiant": ("man", 22, (5.5, -9.0, -1.2), (4.2, -7.0, -1.6))}
+    if alt and x_ == "rgiant": tab["rgiant"] = ("man", 18, (1.2, -2.2, -1.5), (0.9, -1.8, -1.3))   # low, under him as he touches down
     tn, lens, a, b = tab.get(x_, tab["rstand"])
     if tn not in T: tn = "man"
-    if alt and a is not None: a, b = b, tuple(v * 1.1 for v in b)
+    if alt and a is not None and x_ != "rgiant": a, b = b, tuple(v * 1.1 for v in b)
     cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
     cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ in ("rstand", "rflip", "rsize") else 5.6
     if x_ == "rlook":
         cam.animation_data_clear(); cam.constraints.clear()
-        ed = HOOK["edge"]
-        for f, off in ((f0, (0.55, -0.45, 1.25)), (f1, (0.4, -0.6, 1.05))):          # hanging just past the edge, beside him
+        ed = HOOK["edge"]; H_ = HOOK.get("H", 1.78)
+        for f, off in ((f0, (0.06, -0.16, H_ * 0.93)), (f1, (0.08, -0.34, H_ * 0.9))):   # his own eyes, leaning out over the edge
             cam.location = ed + __import__("mathutils").Vector(off); cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["street"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
         cam.data.dof.use_dof = False
@@ -4061,8 +4072,29 @@ def roof_camera(i, fx, f0, f1, alt=False):
             cam.location = v; cam.keyframe_insert("location", frame=f)
     if x_ in ("rfall", "rflip", "rfast"):
         for idx in range(3): _noise_on(cam, "location", idx, 0.05, 2.5, f0, f1, idx * 5.0 + i)
-    if x_ in ("rfall", "rfast", "rflip"): cam.data.dof.use_dof = False
+    if x_ in ("rfall", "rfast", "rflip", "rlook"): cam.data.dof.use_dof = False
+    cam["ss_rj"] = x_
     return cam
+
+def _roof_zack_post(s, plan, sf, cams, grp):
+    """Speed streaks on the fast shots, a speed dial when it is falling fastest."""
+    if HOOK.get("type") != "roof_jump": return
+    curve = HOOK.get("curve") or {}
+    for i, cam in enumerate(cams):
+        x_ = cam.get("ss_rj") if cam else None
+        if not x_: continue
+        f0, f1, _ = sf[i]
+        if x_ in ("rfall", "rflip"): fx_speedlines(cam, f0, f1, travel=(0, 1), n=26, seed=i)
+        elif x_ == "rfast":
+            fx_speedlines(cam, f0, f1, travel=None, n=30, seed=i)
+            fr = sorted(curve)
+            if fr:
+                vals = {}
+                for f in range(f0, f1 + 1, 2):
+                    q = min(fr, key=lambda g: abs(g - f)); vals[f] = curve[q][1] * 3.6
+                vals[f0] = 0.6 * vals[f0]                                # needle swings up as the shot starts
+                fx_gauge(cam, f0, f1, vals, 100, "km/h", corner=(-1, 1), ticks=[0, 25, 50, 75, 100])
+ZACK_POST.append(_roof_zack_post)
 
 # ---------------- TOUCH HOOK: actor standing at an old wooden fence, slides his hand, gets stabbed, pulls back ----------------
 def block_hook_touch(hook, actor_root, actor_h, sf, frames):
@@ -6633,7 +6665,7 @@ MOODS = {   # lift, gamma, gain (RGB), saturation, vignette, fog (per camera dis
                     fog_col=(1.0, 0.82, 0.62), sun=1.0, sun_col=(1.0, 0.82, 0.6), world=0.8),
     "science": dict(lift=(0.98, 1.0, 1.03), gamma=(1.0, 1.0, 1.02), gain=(1.0, 1.01, 1.04), sat=1.12, vig=0.85, fog=0.0,
                     fog_col=(1, 1, 1), sun=1.0, sun_col=None, world=1.0),
-    "day":     dict(lift=(1.0, 0.975, 1.01), gamma=(1.0, 1.0, 1.0), gain=(1.05, 1.01, 0.93), sat=1.1, vig=0.8, fog=0.08,
+    "day":     dict(lift=(0.97, 0.965, 0.99), gamma=(1.0, 1.0, 1.02), gain=(1.06, 1.02, 0.95), sat=1.38, vig=0.78, fog=0.0,
                     fog_col=(0.85, 0.9, 1.0), sun=1.0, sun_col=None, world=1.0),
 }
 NIGHT_RX = r"\b(night|midnight|moon|dark|darkness|fog|teal|torch|flashlight|creepy|ghost)\b"
@@ -6744,6 +6776,249 @@ def block_mood(s, plan, env, cam_size, hero):
         o = D.objects.new("SS_PRACTICAL", ld); coll("SS_LIGHTS").objects.link(o)
         h = hero.matrix_world.translation; o.location = (h.x + 1.4 * cam_size, h.y - 0.6 * cam_size, h.z + 1.1 * cam_size)
     return mood, vig
+
+# ---------------- ZACK PASS (v2.26): measured from 13 Zack D Films videos (12 min, every second looked at) ----------------
+# Zack (frames at 10/s): mean brightness 0.39, deep blacks (p5 0.02), saturation 0.45, motion energy 14.5, median shot 3.5 s.
+# Our 2.25 umbrella render: brightness 0.58, blacks 0.075, saturation 0.19, motion 5.1  -> washed out, grey and static.
+# So: punchy AgX look + real saturation, no daytime haze, a camera that is never still (handheld + push-in + whip cuts),
+# white speed streaks on fast shots, clean billboard callouts (white line + bold label + soft shadow) and a dial gauge.
+ZACK = dict(sat=1.38, look="AgX - Punchy", handheld=0.012, push=1.10, whip=0.42, whip_frames=4, glare_threshold=3.0)
+
+def _zack_font():
+    f = D.fonts.get("SS_ZackFont")
+    if f: return f
+    for p in (r"C:\Windows\Fonts\ariblk.ttf", r"C:\Windows\Fonts\arialbd.ttf", "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+              "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+        if os.path.exists(p):
+            try: f = D.fonts.load(p, check_existing=True); f.name = "SS_ZackFont"; return f
+            except Exception as e: print("font", p, e)
+    return None
+
+def _emit_mat(name, col, strength=2.0, alpha=1.0):
+    m = D.materials.get(name)
+    if m: return m
+    m = D.materials.new(name); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); em = nt.nodes.new("ShaderNodeEmission")
+    em.inputs["Color"].default_value = (*col, 1); em.inputs["Strength"].default_value = strength
+    if alpha < 1.0:
+        tr = nt.nodes.new("ShaderNodeBsdfTransparent"); mx = nt.nodes.new("ShaderNodeMixShader"); mx.inputs[0].default_value = alpha
+        nt.links.new(tr.outputs[0], mx.inputs[1]); nt.links.new(em.outputs[0], mx.inputs[2]); nt.links.new(mx.outputs[0], out.inputs["Surface"])
+        for a, v in (("blend_method", "BLEND"), ("surface_render_method", "BLENDED")):
+            try: setattr(m, a, v)
+            except Exception: pass
+    else: nt.links.new(em.outputs[0], out.inputs["Surface"])
+    try: m.use_shadow = False
+    except Exception: pass
+    return m
+
+def _no_shadow(o):
+    for a in ("visible_shadow",):
+        try: setattr(o, a, False)
+        except Exception: pass
+
+def _active_cam_proxy(s, rebuild=False):
+    """An empty that IS the camera of the current shot (follows the markers) - callouts face it, overlays ride on it."""
+    e = D.objects.get("SS_ACTIVE_CAM")
+    if e and not rebuild: return e
+    if e is None: e = D.objects.new("SS_ACTIVE_CAM", None); coll("SS_CAMERAS").objects.link(e); e.empty_display_size = 0.05
+    e.animation_data_clear(); e.constraints.clear()
+    ms = sorted([m for m in s.timeline_markers if m.camera], key=lambda m: m.frame)
+    for k, m in enumerate(ms):
+        c = e.constraints.new("COPY_TRANSFORMS"); c.target = m.camera; c.name = "SS_cam%02d" % k
+        f0 = m.frame; f1 = ms[k + 1].frame if k + 1 < len(ms) else s.frame_end + 10
+        pts = [(f0, 1.0), (f1, 0.0)]
+        if f0 > 1: pts.insert(0, (1, 0.0))
+        for f, v in pts: c.influence = v; c.keyframe_insert("influence", frame=f)
+    set_interp(e, "CONSTANT")
+    return e
+
+def _face_cam(o, s, upright=True):
+    """Text/plate always turned to the camera of the current shot, still upright (world +Z = its +Y)."""
+    px = _active_cam_proxy(s)
+    for c in [c for c in o.constraints if c.name.startswith("SS_face")]: o.constraints.remove(c)
+    c = o.constraints.new("TRACK_TO"); c.name = "SS_face"; c.target = px; c.track_axis = "TRACK_Z"; c.up_axis = "UP_Y" if upright else "UP_X"
+
+def zack_label(name, C, text, size, parent=None, loc=(0, 0, 0), col=(1, 1, 1)):
+    """Bold white label with a soft dark shadow, always readable from the shot's camera."""
+    s = bpy.context.scene; fnt = _zack_font()
+    root = D.objects.new(name, None); C.objects.link(root)
+    if parent is not None: root.parent = parent
+    root.location = loc
+    for k, (nm, c_, z, st) in enumerate((("_Txt", col, 0.0, 2.2), ("_Shadow", (0, 0, 0), -0.01, 0.0))):
+        cu = D.curves.new(name + nm, "FONT"); cu.body = text; cu.size = size; cu.align_x = "CENTER"; cu.align_y = "CENTER"
+        if fnt: cu.font = fnt
+        cu.extrude = 0.0; o = D.objects.new(name + nm, cu); C.objects.link(o); o.parent = root
+        if k == 0: cu.materials.append(_emit_mat("SS_ZackWhite" if c_ == (1, 1, 1) else "SS_ZackLbl_%d%d%d" % tuple(int(v * 9) for v in c_), c_, st))
+        else:
+            cu.materials.append(_emit_mat("SS_ZackShadow", (0, 0, 0), 0.0, alpha=0.55))
+            cu.offset = size * 0.05; o.location = (size * 0.06, -size * 0.06, -0.004 * max(1.0, size / 0.2))
+        _no_shadow(o)
+    _face_cam(root, s)
+    return root
+
+def zack_measure(name, C, length, label, parent, loc, vertical=False, label_size=None, below=False):
+    """Zack size callout: thin white line with end ticks across the thing + big bold label. Line keeps facing the camera."""
+    s = bpy.context.scene; m = _emit_mat("SS_ZackWhite", (1, 1, 1), 2.2)
+    root = D.objects.new(name, None); C.objects.link(root); root.parent = parent; root.location = loc
+    turn = D.objects.new(name + "_Turn", None); C.objects.link(turn); turn.parent = root
+    th = max(0.008, 0.006 * length)
+    if vertical:
+        bar = _box(name + "_Bar", C, (0, 0, 0), (th, th, length), m); ticks = [(0, 0, sz * length / 2) for sz in (-1, 1)]; tdim = (0.07 * length, th, th)
+    else:
+        bar = _box(name + "_Bar", C, (0, 0, 0), (length, th, th), m); ticks = [(sz * length / 2, 0, 0) for sz in (-1, 1)]; tdim = (th, th, 0.07 * length)
+    bar.parent = turn; _no_shadow(bar)
+    for t_ in ticks:
+        tk = _box(name + "_Tick", C, t_, tdim, m); tk.parent = turn; _no_shadow(tk)
+    if not vertical:                                                    # spin about its own up axis so the full length faces the lens
+        c = turn.constraints.new("LOCKED_TRACK"); c.name = "SS_face"; c.target = _active_cam_proxy(s)
+        c.lock_axis = "LOCK_Z"; c.track_axis = "TRACK_NEGATIVE_Y"
+    ls = label_size or max(0.16, 0.13 * length)
+    lab = zack_label(name + "_Lbl", C, label, ls, parent=root, loc=((0, 0, (-1.15 if below else 0.95) * ls) if not vertical else (ls * 1.6, 0, 0)))
+    return root
+
+def fx_speedlines(cam, f0, f1, travel=(0.0, 1.0), n=30, seed=0, depth=(1.2, 5.0), keep_center=0.38):
+    """White streaks rushing past the lens (parented to the camera = screen space). travel: direction in the frame
+    the streaks move (x, y): (0, 1) = up the frame (falling), (0, -1) = down (rising), (-1, 0) = to the left."""
+    from mathutils import Vector
+    C = coll("SS_FX"); rnd = random.Random(seed + f0)
+    m = _emit_mat("SS_ZackStreak", (1, 1, 1), 3.0, alpha=0.55)
+    me = D.meshes.get("SS_StreakMesh")
+    if me is None:
+        import bmesh
+        me = D.meshes.new("SS_StreakMesh"); bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0)
+        for v in bm.verts: v.co.x *= 0.006; v.co.z *= 0.006
+        bm.to_mesh(me); bm.free(); me.materials.append(m)
+    lens = cam.data.lens; radial = travel is None
+    d_ = Vector((0, 1, 0)) if radial else Vector((travel[0], travel[1], 0)).normalized(); ang = math.atan2(d_.y, d_.x) - math.pi / 2
+    out = []
+    for k in range(n):
+        z = rnd.uniform(*depth); hh = z * 18.0 / lens; hw = hh * 9 / 16
+        while True:
+            x = rnd.uniform(-hw, hw)
+            if abs(x) > keep_center * hw or rnd.random() < 0.15: break
+        L = rnd.uniform(0.35, 1.0) * hh * 0.6; per = rnd.randint(5, 9); ph = rnd.randint(0, per)
+        o = D.objects.new("SS_FX_Streak_%d_%02d" % (f0, k), me); C.objects.link(o); o.parent = cam; _no_shadow(o)
+        if radial:                                                       # falling towards the ground: everything flies out of the centre
+            th = rnd.uniform(0, 2 * math.pi); u = Vector((math.cos(th) * 9 / 16, math.sin(th), 0)).normalized()
+            o.rotation_euler = (0, 0, math.atan2(u.y, u.x) - math.pi / 2); o.scale = (1, L * 0.8, 1)
+            a = Vector((0, 0, -z)) + u * (0.3 * hh); b = Vector((0, 0, -z)) + u * (1.5 * hh)
+        else:
+            o.rotation_euler = (0, 0, ang); o.scale = (1, L, 1)
+            a = Vector((x, 0, -z)) - d_ * (1.4 * hh); b = Vector((x, 0, -z)) + d_ * (1.4 * hh)
+            if abs(d_.x) > 0.5: a.y = b.y = rnd.uniform(-hh, hh); a.x = -d_.x * 1.4 * hw; b.x = d_.x * 1.4 * hw
+            else: a.y = -d_.y * 1.4 * hh; b.y = d_.y * 1.4 * hh
+        for f, p in ((f0 - ph, a), (f0 - ph + per, b)):
+            o.location = p; o.keyframe_insert("location", frame=f)
+        for fc in fcurves(o):
+            for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+            fc.modifiers.new("CYCLES")
+        key_visibility(o, [(f0, f1 + 1)], True); out.append(o)
+    return out
+
+def fx_gauge(cam, f0, f1, values, vmax, unit, corner=(-1, 1), ticks=None, title=None):
+    """Zack dial (the 'F' thermometer at 8:54): white face, red rim, numbers, red needle that swings with the story.
+    values: {frame: value}. Lives on the camera, in a corner of the 9:16 frame."""
+    from mathutils import Vector
+    C = coll("SS_FX"); lens = cam.data.lens; d = 0.35; hh = d * 18.0 / lens; hw = hh * 9 / 16; R = 0.36 * hw
+    root = D.objects.new("SS_FX_Gauge_%d" % f0, None); C.objects.link(root); root.parent = cam
+    root.location = (corner[0] * (hw - R * 1.25), corner[1] * (hh - R * 1.45), -d)
+    face = _emit_mat("SS_GaugeFace", (0.95, 0.95, 0.93), 1.6); red = _emit_mat("SS_GaugeRed", (0.85, 0.03, 0.03), 2.0)
+    ink = _emit_mat("SS_GaugeInk", (0.02, 0.02, 0.03), 0.0); parts = [root]
+    def cyl(nm, r, h, mat, z):
+        o = _cyl_obj(nm, C, r, h, 48); o.parent = root; o.location = (0, 0, z); o.rotation_euler = (0, 0, 0); o.data.materials.append(mat)
+        _no_shadow(o); parts.append(o); return o
+    cyl("SS_FX_GaugeRim_%d" % f0, R * 1.12, 0.002, red, -0.002); cyl("SS_FX_GaugeFace_%d" % f0, R, 0.002, face, 0.0)
+    a0, a1 = math.radians(225), math.radians(-45)                       # 270 degree sweep, like a car speedo
+    def ang(v): return a0 + (a1 - a0) * max(0.0, min(1.0, v / vmax))
+    tk = ticks or [round(vmax * i / 4) for i in range(5)]
+    fnt = _zack_font()
+    for i in range(21):
+        a = a0 + (a1 - a0) * i / 20; big = i % 5 == 0; L = R * (0.16 if big else 0.08)
+        o = _box("SS_FX_GaugeTick_%d" % f0, C, (0, 0, 0), (R * 0.025 if big else R * 0.012, L, 0.0005), ink); o.parent = root
+        o.location = (math.cos(a) * (R * 0.9 - L / 2), math.sin(a) * (R * 0.9 - L / 2), 0.0016); o.rotation_euler = (0, 0, a - math.pi / 2)
+        _no_shadow(o); parts.append(o)
+    for v in tk:
+        a = ang(v); cu = D.curves.new("SS_FX_GaugeNum", "FONT"); cu.body = str(v); cu.size = R * 0.17; cu.align_x = "CENTER"; cu.align_y = "CENTER"
+        if fnt: cu.font = fnt
+        cu.materials.append(ink); o = D.objects.new("SS_FX_GaugeNum_%d" % f0, cu); C.objects.link(o); o.parent = root
+        o.location = (math.cos(a) * R * 0.6, math.sin(a) * R * 0.6, 0.0018); _no_shadow(o); parts.append(o)
+    for txt, y, sz in ((unit, -0.42, 0.2), (title, 0.3, 0.14)):
+        if not txt: continue
+        cu = D.curves.new("SS_FX_GaugeTxt", "FONT"); cu.body = txt; cu.size = R * sz; cu.align_x = "CENTER"; cu.align_y = "CENTER"
+        if fnt: cu.font = fnt
+        cu.materials.append(red); o = D.objects.new("SS_FX_GaugeTxt_%d" % f0, cu); C.objects.link(o); o.parent = root
+        o.location = (0, R * y, 0.0018); _no_shadow(o); parts.append(o)
+    piv = D.objects.new("SS_FX_GaugePivot_%d" % f0, None); C.objects.link(piv); piv.parent = root; piv.location = (0, 0, 0.003); parts.append(piv)
+    nd = _box("SS_FX_GaugeNeedle_%d" % f0, C, (0, R * 0.38, 0), (R * 0.05, R * 0.82, 0.0005), red); nd.parent = piv; _no_shadow(nd); parts.append(nd)
+    hub = cyl("SS_FX_GaugeHub_%d" % f0, R * 0.09, 0.002, red, 0.0035)
+    for f in sorted(values):
+        piv.rotation_euler = (0, 0, ang(values[f]) - math.pi / 2); piv.keyframe_insert("rotation_euler", index=2, frame=f)
+    sc0 = (0.0, 0.0, 0.0)                                               # pops in (overshoot) - never just appears
+    for f, sv in ((f0, 0.0), (f0 + 4, 1.12), (f0 + 7, 1.0)):
+        root.scale = (sv, sv, sv); root.keyframe_insert("scale", frame=f)
+    for o in parts: key_visibility(o, [(f0, f1 + 1)], True)
+    return root
+
+def zack_camera_energy(s, cams, sf, grp, lt_inner=()):
+    """The camera is never still: handheld micro-shake (lens shift, so it works under any Track-To), a push-in
+    (lens creeps ~10 %) and a whip into every second cut (frame slides in fast; with motion blur = whip pan)."""
+    done = 0
+    for i, cam in enumerate(cams):
+        if cam is None or cam.type != "CAMERA" or cam.get("ss_zack"): continue
+        f0, f1, fx = sf[i]; cd = cam.data; n = f1 - f0
+        if cd.animation_data is None or not any(fc.data_path == "lens" for fc in fcurves(cd)):
+            L = cd.lens; k = ZACK["push"] if n > 20 else 1.0
+            cd.lens = L; cd.keyframe_insert("lens", frame=f0); cd.lens = L * k; cd.keyframe_insert("lens", frame=f1)
+            cd.lens = L
+        for idx, path in enumerate(("shift_x", "shift_y")):
+            cd.keyframe_insert(path, frame=f0)
+            fc = next((c for c in fcurves(cd) if c.data_path == path), None)
+            if fc:
+                md = fc.modifiers.new("NOISE"); md.strength = ZACK["handheld"] * (1.6 if any(x in fx for x in ("shake", "rfall", "rfast", "rflip")) else 1.0)
+                md.scale = 9 + idx * 4; md.phase = 13.0 * i + 7 * idx
+                md.use_restricted_range = True; md.frame_start = f0; md.frame_end = f1 + 1; md.blend_in = 1; md.blend_out = 1
+        if i > 0 and i not in lt_inner and i % 2 == 0 and n > 24 and (sf[i - 1][1] - sf[i - 1][0]) > 24:
+            sg = 1 if (i // 2) % 2 else -1; w = ZACK["whip"]; wf = ZACK["whip_frames"]
+            pc = cams[i - 1]; pd = pc.data if pc is not None else None
+            for c_, pts in ((cd, ((f0, sg * w), (f0 + wf, 0.0))), (pd, ((sf[i - 1][1] - wf + 1, 0.0), (sf[i - 1][1] + 1, -sg * w)))):
+                if c_ is None or c_ == cd and c_ is pd: continue
+                fc = next((c for c in fcurves(c_) if c.data_path == "shift_x"), None)
+                for f, v in pts:
+                    c_.shift_x = v; c_.keyframe_insert("shift_x", frame=f)
+                c_.shift_x = 0.0
+            cam["ss_whip"] = True
+        cam["ss_zack"] = True; done += 1
+    return done
+
+def zack_look(s, mood):
+    """Punchy contrast, deep blacks, real colour; glare only on true hot spots."""
+    try: s.view_settings.look = ZACK["look"]
+    except Exception:
+        try: s.view_settings.look = "AgX - High Contrast"
+        except Exception: pass
+    ng = getattr(s, "compositing_node_group", None) or getattr(s, "node_tree", None)
+    if ng:
+        for n in ng.nodes:
+            if n.bl_idname == "CompositorNodeGlare":
+                try: n.inputs["Threshold"].default_value = ZACK["glare_threshold"]
+                except Exception: pass
+            if n.bl_idname == "CompositorNodeHueSat" and not n.name.startswith("SS_VIG"):
+                try: n.inputs["Saturation"].default_value = max(n.inputs["Saturation"].default_value, ZACK["sat"] if mood != "night" else 1.1)
+                except Exception: pass
+    s["ss_zack_look"] = ZACK["look"]
+
+def zack_pass(s, plan, sf, cams, grp, lt_inner):
+    mood = s.get("ss_mood", "day")
+    try: zack_look(s, mood)
+    except Exception as e: print("zack look", e)
+    try: zack_camera_energy(s, cams, sf, grp, lt_inner)
+    except Exception as e: print("zack camera", e); traceback.print_exc()
+    try: _active_cam_proxy(s, rebuild=True)
+    except Exception as e: print("cam proxy", e)
+    for fn in ZACK_POST:
+        try: fn(s, plan, sf, cams, grp)
+        except Exception as e: print("zack post", e); traceback.print_exc()
+
 
 def _ss_extras_before_cams(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events):
     """Hook for the section-11 kits (crowd, set, space ...). Runs after the per-shot cameras exist."""
@@ -6883,6 +7158,17 @@ def kit_crowd(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, 
             look_at = (center - p); look_at.z = 0
             if not walking and look_at.length > 0.1: yaw = math.atan2(-look_at.y, -look_at.x) + math.pi + rnd.uniform(-0.25, 0.25)
             _turn_to(rt, arm, bm, yaw)
+    if HOOK.get("type") == "roof_jump" and HOOK.get("edge") is not None:      # onlookers on the pavement, watching the landing spot
+        ed = HOOK["edge"]; land = Vector((ed.x, ed.y - 3.2, HOOK["O"].z)); spots = []
+        for i, rt in enumerate(people):
+            for _try in range(40):
+                a = rnd.uniform(math.radians(200), math.radians(340)); r = rnd.uniform(3.6, 7.5)
+                p = land + Vector((math.cos(a) * r * 1.4, math.sin(a) * r * 0.55 - 1.0, 0))
+                if all((p - q).length > 0.9 for q in spots): break
+            spots.append(p); p.z = HOOK["O"].z + 0.12; rt.location = p
+            arm, meshes = _human_parts(rt); bm = _bone_map(arm)
+            if all(k in bm for k in ("head", "thighl", "thighr")):
+                lv = land - p; _turn_to(rt, arm, bm, math.atan2(lv.y, lv.x) + rnd.uniform(-0.2, 0.2))
     # motion: a different clip per person, different start, a touch faster/slower
     clips = []
     for trial, desc in pick_mocap(words, n=8):
@@ -7909,6 +8195,8 @@ def build_scene(plan):
     block_compositor()
     try: block_mood(s, plan, env, cam_size, hero)
     except Exception as e: print("mood failed", e); traceback.print_exc()
+    try: zack_pass(s, plan, sf, cams, grp, lt_inner)
+    except Exception as e: print("zack pass failed", e); traceback.print_exc()
     for f in HOOK.get("flash", []):
         try: flash_cut(s, f, 3.0)
         except Exception as e: print("flash failed", e)
