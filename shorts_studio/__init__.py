@@ -3314,8 +3314,10 @@ def animal_import(kind, C):
     arm = next(o for o in new if o.type == "ARMATURE")
     acts = {a.name: a for a in D.actions if a not in acts0}
     if not arm.animation_data: arm.animation_data_create()
-    arm.animation_data.action = acts.get("Idle") or next(iter(acts.values()))
-    bpy.context.scene.frame_set(0); bpy.context.view_layer.update()
+    for t_ in arm.animation_data.nla_tracks: t_.mute = True                # importer stash: never let it decide the pose
+    ref = acts.get("Walk") or acts.get("Idle") or next(iter(acts.values()))   # the way it WALKS is forward (Idle faces ~170 deg off)
+    _set_action(arm, ref)
+    bpy.context.scene.frame_set(int(sum(ref.frame_range) / 2)); bpy.context.view_layer.update()
     pb = arm.pose.bones
     ground = arm.matrix_world @ next((b for b in pb if "rootmotion" in b.name.lower()), pb[0]).head
     hip = arm.matrix_world @ next(b for b in pb if b.name.endswith("ROOTSHJnt_01") or "pelvis" in b.name.lower() or "hip" in b.name.lower()).head
@@ -3337,6 +3339,12 @@ def animal_import(kind, C):
     arm.animation_data.action = None
     return ctrl, arm, acts, me
 
+def _set_action(ob, a):
+    ad = ob.animation_data or ob.animation_data_create(); ad.action = a
+    try:
+        if a is not None and hasattr(ad, "action_slot") and getattr(a, "slots", None) and ad.action_slot is None: ad.action_slot = a.slots[0]
+    except Exception as e: print("action slot", e)
+
 def animal_clip(arm, acts, name, f0, f1, speed=1.0, track=0, blend=5):
     """Play an imported action between f0 and f1 (looped), on NLA tracks that alternate so clips cross-fade."""
     a = acts.get(name)
@@ -3349,7 +3357,11 @@ def animal_clip(arm, acts, name, f0, f1, speed=1.0, track=0, blend=5):
     st = tr.strips.new("%s_%d" % (name, f0), int(f0), a)
     st.scale = 1.0 / max(0.05, speed); clip = (a.frame_range[1] - a.frame_range[0]) * st.scale
     st.repeat = max(1.0, (f1 - f0 + blend) / max(1.0, clip))
-    st.blend_in = st.blend_out = min(blend, (st.frame_end - st.frame_start) / 3); st.extend_mode = "NOTHING"
+    st.blend_in = st.blend_out = min(blend, (st.frame_end - st.frame_start) / 3)
+    for at_ in ("extrapolation", "extend_mode"):          # renamed in Blender 5.x
+        if hasattr(st, at_):
+            try: setattr(st, at_, "NOTHING"); break
+            except Exception: pass
     return st
 
 def block_hook_lion(hook, actor_root, actor_h, sf, frames):
@@ -3565,7 +3577,7 @@ def _lion_animate(segs, frames):
     w_ = S("lwatch", (40, 90)); st_ = S("lstalk", (90, 140)); t = S("lturn", (140, 170)); c = S("lcharge", (170, 200)); lp = S("lleap", (200, 250))
     dg = S("ldodge", (250, 280)); ms = S("lmiss", (280, 320)); stn = S("lstand", (320, 360)); bk = S("lback", (360, 410)); rl = S("lrelief", (410, end))
     path = [(1, (-12.5, 1.6, 0), 0), (st_[0], (-12.5, 1.6, 0), 0), (st_[1], (-8.0, 1.2, 0), 0), (t[1], (-6.6, 1.1, 0), 0),
-            (c[1] - 2, (-2.6, 0.5, 0), -8), (lp[1], (-1.4, 0.32, 1.0), -8), (dg[0] + 10, (0.2, 0.05, 1.25), -8), (dg[1] - 4, (1.2, -0.1, 0), -8),
+            (c[1] - 2, (-2.6, 0.5, 0), -8), (lp[1], (-1.4, 0.32, 0.15), -8), (dg[0] + 10, (0.2, 0.05, 0.2), -8), (dg[1] - 4, (1.2, -0.1, 0), -8),
             (ms[0] + 10, (1.45, -0.15, 0), -40), (ms[1], (1.3, -0.4, 0), -110), (stn[1], (1.1, -0.6, 0), -130),
             (bk[1], (1.6, 0.4, 0), -130), (rl[0] + 15, (0.2, 1.8, 0), 160), (end, (-7.0, 4.5, 0), 150)]
     for f, (x, y, z), yaw in path:
@@ -3580,7 +3592,11 @@ def _lion_animate(segs, frames):
         if b > a:
             n2, sp2 = gait_speed(lion, HOOK.get("stride", {}), n, a, b, sp)     # feet match the ground speed: no sliding
             animal_clip(la, A, n2, a, b, sp2, k); k += 1
-    clip("Idle", 1, st_[0]); clip("Walk", st_[0], t[1], 0.55)              # slow, careful stalk
+    base = la.animation_data.nla_tracks.get("SS_CLIP_BASE")                  # bottom layer: a near-still walk under everything,
+    if base is None and A.get("Walk"):                                       # so no frame is ever left without a pose
+        base = la.animation_data.nla_tracks.new(); base.name = "SS_CLIP_BASE"; base.mute = False
+        st0 = base.strips.new("base", 1, A["Walk"]); st0.scale = 12.0; st0.repeat = max(1.0, (end + 10) / ((A["Walk"].frame_range[1] - A["Walk"].frame_range[0]) * 12.0))
+    clip("Walk", 1, st_[0], 0.08); clip("Walk", st_[0], t[1], 0.55)        # hidden, barely moving -> slow, careful stalk
     clip("Runing Fast", t[1], c[1]); clip("Jumping", c[1], dg[1], 21.0 / max(8, dg[1] - c[1]))      # the leap in slow motion
     clip("Attack Right Paw", dg[1], ms[0] + 12); clip("Roarning", ms[0] + 12, stn[1])
     clip("Walk Back", stn[1], bk[1]); clip("Runing", bk[1], end)
