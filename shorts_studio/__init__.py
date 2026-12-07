@@ -5540,7 +5540,7 @@ def _blocked(scene, cp, pts, hero_objs):
         hit, loc, nrm, idx, ob, mat = scene.ray_cast(dg, orig, d, distance=dist - travelled - 1e-3)
         if not hit or ob is None: return False
         n = ob.name
-        if n in hero_names or n.startswith(("SS_FX", "SS_GROUND", "OLD_")) or ob.get("ss_inside"):
+        if n in hero_names or n.startswith(("SS_FX", "SS_GROUND", "OLD_", "SS_FOG", "SS_SPACE_Atmo", "SS_SPACE_Corona")) or ob.get("ss_inside") or ob.get("ss_glow"):
             step = (loc - orig).length + 1e-3; orig = loc + d * 1e-3; travelled += step
             if n in hero_names: return False                  # reached the hero first: clear view
             continue
@@ -5767,7 +5767,7 @@ def deep_check(fix=True, passes=2, pct=25):
                     def _encloses(o_, p_):
                         bb_ = [o_.matrix_world @ __import__("mathutils").Vector(c) for c in o_.bound_box]
                         return all(min(q[i] for q in bb_) <= p_[i] <= max(q[i] for q in bb_) for i in range(3))
-                    if hit and (loc - cp).length < 0.8 * v.length and _top(ob) is not _top(sub) and not ob.name.startswith(("SS_GROUND", "SS_VESSEL", "SS_SKIN")) \
+                    if hit and (loc - cp).length < 0.8 * v.length and _top(ob) is not _top(sub) and not ob.name.startswith(("SS_GROUND", "SS_VESSEL", "SS_SKIN", "SS_FOG", "SS_FX")) and not ob.get("ss_glow") \
                             and not _see_through(ob) and not _encloses(ob, tp):
                         sz = max(ob.dimensions) if ob.dimensions else 0
                         probs.append("'%s' subject ke aage aa raha hai" % ob.name)
@@ -6371,7 +6371,7 @@ def _fog_box(s, hero, cam_size, M):
     import bmesh
     me = D.meshes.new("SS_FOG"); bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0); bm.to_mesh(me); bm.free()
     o = D.objects.new("SS_FOG", me); coll("SS_LIGHTS").objects.link(o)
-    o.location = (ctr.x, ctr.y, ctr.z - 0.1 * size.z); o.scale = size; o.display_type = "BOUNDS"
+    o.location = (ctr.x, ctr.y, ctr.z - 0.1 * size.z); o.scale = size; o.display_type = "BOUNDS"; o["ss_glow"] = True; o.hide_select = True
     o.visible_shadow = False
     m = D.materials.get("SS_FogMat") or D.materials.new("SS_FogMat")
     try: m.use_nodes = True
@@ -7035,13 +7035,13 @@ def pre_space(s, plan, env, heroes, frames):
     if kind == "sun":
         m = _tex_mat("SS_SPACE_SunM", img, emit=18.0) if img else principled_mat("SS_SPACE_SunM", (1, 0.5, 0.1), emit=(1, 0.5, 0.1), emit_strength=18)
         body.data.materials.append(m)
-        cor = _sphere("SS_SPACE_Corona", C, R * 1.18, 64); cor.parent = root; cor.data.materials.append(_atmo_mat("SS_SPACE_CoronaM", (1.0, 0.55, 0.15), 6.0))
+        cor = _sphere("SS_SPACE_Corona", C, R * 1.18, 64); cor.parent = root; cor.data.materials.append(_atmo_mat("SS_SPACE_CoronaM", (1.0, 0.55, 0.15), 6.0)); cor["ss_glow"] = True
     else:
         if kind in ("earth", "reentry"):
             try: cl = _space_tex("2k_earth_clouds.jpg")
             except Exception: cl = None
             body.data.materials.append(_earth_mat("SS_SPACE_EarthM", img, cl) if img else principled_mat("SS_SPACE_EarthM", (0.1, 0.25, 0.6)))
-            at = _sphere("SS_SPACE_Atmo", C, R * 1.02, 128); at.parent = planet; at.data.materials.append(_atmo_mat("SS_SPACE_AtmoM", (0.3, 0.6, 1.0), 3.0))
+            at = _sphere("SS_SPACE_Atmo", C, R * 1.02, 128); at.parent = planet; at.data.materials.append(_atmo_mat("SS_SPACE_AtmoM", (0.3, 0.6, 1.0), 3.0)); at["ss_glow"] = True
         else:
             body.data.materials.append(_tex_mat("SS_SPACE_%sM" % kind, img, rough=0.75) if img else principled_mat("SS_SPACE_%sM" % kind, (0.4, 0.4, 0.4)))
         sun = D.lights.new("SS_SPACE_Sun", "SUN"); sun.energy = 4.0; sun.angle = math.radians(0.6)
