@@ -154,7 +154,7 @@ def ai_chat(system, user, want_json=False, cfg=None):
 # --------------------------------------------------------------------------------------
 
 CAM_TYPES = ["macro_push", "macro_orbit", "side_track", "low_track", "focus_pull", "pull_back", "top_down", "whip_in"]
-ENVS = ["forest_floor", "dark_studio", "city_night", "desert", "indoor_room", "underwater", "blood_vessel", "skin_section", "sunny_street", "valley"]
+ENVS = ["forest_floor", "dark_studio", "city_night", "desert", "indoor_room", "underwater", "blood_vessel", "skin_section", "sunny_street", "valley", "space"]
 
 PLAN_SYSTEM = """You are a YouTube Shorts producer who copies the Zack D Films formula exactly.
 Rules:
@@ -522,7 +522,7 @@ ENV_LOOK = {  # sun energy, sun colour, world strength, sun elevation deg
     "forest_floor": (4.2, (1.0, 0.86, 0.68), 0.55, 52), "desert": (6.0, (1.0, 0.9, 0.75), 0.8, 60),
     "city_night": (0.0, (1, 1, 1), 0.25, 30), "dark_studio": (0.0, (1, 1, 1), 0.05, 45), "sunny_street": (4.5, (1.0, 0.92, 0.8), 0.8, 48), "valley": (0.0, (1.0, 0.8, 0.6), 0.75, 12),
     "indoor_room": (2.0, (1.0, 0.92, 0.8), 0.6, 35), "underwater": (2.5, (0.6, 0.85, 1.0), 0.4, 70),
-    "blood_vessel": (0.0, (1, 1, 1), 0.35, 30), "skin_section": (2.6, (1.0, 0.95, 0.88), 1.0, 48)}
+    "blood_vessel": (0.0, (1, 1, 1), 0.35, 30), "skin_section": (2.6, (1.0, 0.95, 0.88), 1.0, 48), "space": (0.0, (1, 1, 1), 0.2, 30)}
 
 def block_world(env, hdri_path=None):
     s = bpy.context.scene
@@ -986,7 +986,7 @@ TEMPLATES = {
 ENV_ASSETS = {  # (hdri search, ground texture search) on Poly Haven, CC0
     "forest_floor": ("forest", "forest leaves ground"), "desert": ("desert", "sand"),
     "city_night": ("night street", "asphalt"), "dark_studio": ("studio", "concrete floor"), "blood_vessel": ("", ""), "skin_section": ("", ""),
-    "indoor_room": ("garage", "concrete floor"), "underwater": ("lake", "sand"), "sunny_street": ("partly cloudy", "asphalt"), "valley": ("mountain sunset", "grass"),
+    "indoor_room": ("garage", "concrete floor"), "underwater": ("lake", "sand"), "sunny_street": ("partly cloudy", "asphalt"), "valley": ("mountain sunset", "grass"), "space": ("", ""),
 }
 
 FX_LIST = ["xray", "sparks", "smoke", "mist", "drops", "flash", "shake", "glow", "slither", "shed", "punch", "lightning", "rain",
@@ -1215,7 +1215,7 @@ def plan_from_script(text, p):
                     if x not in sh["fx"]: sh["fx"].append(x)
             if any(x in HOOK_FX for x in sh["fx"]): sh["camera"] = "hook"
     elif "punch" not in shots[0]["fx"]: shots[0]["fx"].append("punch")          # Zack-style snap zoom on the hook
-    env = meta["env"] or tpl["env"]
+    env = "space" if meta.get("space") else (meta["env"] or ("indoor_room" if meta.get("set") in ("living_room", "kitchen", "classroom", "hospital") else tpl["env"]))
     hq, tq = ENV_ASSETS.get(env, ENV_ASSETS["forest_floor"])
     subjects = []
     if hero: subjects.append({"name": hero["search"], "search": hero["search"], "kind": "model", "size_m": hero["size"], "role": "hero"})
@@ -6481,8 +6481,8 @@ def _turn_to(root, arm, bm, yaw_target):
 CROWD_ACTIONS = {"cheer": ["wave", "celebrate", "cheer", "clap"], "clap": ["clap", "applaud", "wave"], "wave": ["wave"],
                  "look": ["look around", "look", "searching"], "watch": ["look around", "look", "relaxed"], "scared": ["scared", "surprised"],
                  "walk": ["walk"], "run": ["run", "jog"], "talk": ["talk", "gesture", "conversation"], "stand": ["relaxed", "look around"]}
-CROWD_LOOKS = [("mpfb man", "male_casualsuit03"), ("mpfb woman", "female_casualsuit02"), ("mpfb african man", "male_casualsuit05"),
-               ("mpfb asian woman", "female_sportsuit01"), ("mpfb old man", "male_worksuit01"), ("mpfb indian man", "male_casualsuit06")]
+CROWD_LOOKS = [("mpfb man shoes", "male_casualsuit03"), ("mpfb woman shoes", "female_casualsuit01"), ("mpfb african man shoes", "male_casualsuit05"),
+               ("mpfb asian woman shoes", "female_elegantsuit01"), ("mpfb old man shoes", "male_worksuit01"), ("mpfb indian man shoes", "male_casualsuit06")]
 CROWD_RX = re.compile(r"\b(crowd|people|everyone|everybody|audience|fans|spectators|onlookers|they all|bheed|log)\b", re.I)
 
 def _tint_clothes(objs, rnd):
@@ -6536,6 +6536,7 @@ def kit_crowd(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, 
                 if md.type == "ARMATURE": md.object = a2
             new_m.append(m2)
         _tint_clothes(new_m, rnd); people.append(rt)
+    for b in bases[1:]: _tint_clothes(_human_parts(b)[1], rnd)
     # layout: two loose rows behind the hero, facing the camera side (spectators)
     per_row = max(2, (n + 1) // 2); gap = 0.85
     for i, rt in enumerate(people):
@@ -6667,9 +6668,7 @@ def hand_shot(s, arm, i, fx_name, f0, f1, cam, prop=None, side="r"):
     ik.target = tgt; ik.pole_target = pole; ik.chain_count = 2; ik.pole_angle = math.radians(-90)
     for f, v in ((max(1, f0 - 8), 0.0), (f0 + 6, 1.0), (f1, 1.0), (f1 + 8, 0.0)):
         ik.influence = v; ik.keyframe_insert("influence", frame=f)
-    hand_pose_keys(arm, side, "relaxed", max(1, f0 - 2), axes, fingers)
-    hand_pose_keys(arm, side, pose, f0 + 8, axes, fingers); hand_pose_keys(arm, side, pose, f1, axes, fingers)
-    hand_pose_keys(arm, side, "relaxed", f1 + 10, axes, fingers)
+    HAND_EVENTS.setdefault(arm.name + side, []).extend([(max(1, f0 - 2), "relaxed"), (f0 + 8, pose), (f1, pose), (f1 + 10, "relaxed")])
     if prop is not None and pose in ("grab", "hold", "pinch"):      # the object goes with the hand once it is held
         ch = prop.constraints.new("CHILD_OF"); ch.target = arm; ch.subtarget = hb
         s.frame_set(f0 + 10); bpy.context.view_layer.update()
@@ -6683,9 +6682,25 @@ def hand_shot(s, arm, i, fx_name, f0, f1, cam, prop=None, side="r"):
     cam.data.dof.aperture_fstop = 2.8
     return True
 
+HAND_EVENTS = {}
+
+def _flush_hand_events(arm):
+    """Write all finger keys at once; a 'relaxed' key that falls inside / right next to another hand shot is dropped,
+    so back-to-back hand shots go straight from one pose to the next."""
+    for side in "lr":
+        ev = sorted(HAND_EVENTS.pop(arm.name + side, []))
+        if not ev: continue
+        hard = [f for f, p in ev if p != "relaxed"]
+        ev = [(f, p) for f, p in ev if p != "relaxed" or all(abs(f - h) > 14 for h in hard)]
+        fingers = _finger_bones(arm, side); bm = _bone_map(arm); hp = arm.pose.bones.get(bm.get("hand" + side) or "")
+        if hp is None: continue
+        axes = _curl_axes(arm, fingers, hp, side)
+        for f, p in ev: hand_pose_keys(arm, side, p, f, axes, fingers)
+
 def kit_hands(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events):
     todo = [(i, x) for i, (f0, f1, fx) in enumerate(sf) for x in fx if x in HAND_FX and grp[i] == "norm"]
     if not todo: return
+    HAND_EVENTS.clear()
     arm, bm = _actor_rig()
     if arm is None: print("hands: no human with a face rig"); return
     props = [o for o in D.objects if o.name.startswith("ROOT_") and o.get("ss_role") == "prop"]
@@ -6693,6 +6708,7 @@ def kit_hands(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, 
     for i, x in todo:
         try: n += 1 if hand_shot(s, arm, i, x, sf[i][0], sf[i][1], cams[i], props[0] if props and x in ("hand_grab", "hand_hold", "hand_pinch") else None) else 0
         except Exception as e: print("hand shot", i, e); traceback.print_exc()
+    _flush_hand_events(arm)
     HOOK["hands"] = n
 
 EXTRAS.append(("hands", kit_hands))
@@ -6756,11 +6772,446 @@ def kit_pair(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, e
         mid = (c1 + c2) / 2; line = (c2 - c1); line.z = 0
         perp = Vector((-line.y, line.x, 0)).normalized() if line.length > 1e-3 else Vector((0, -1, 0))
         if perp.dot(_face_dir(s, cams, sf, mid)) < 0: perp = -perp
-        foc = _focus_empty("SS_FOCUS_PAIR_%02d" % (i + 1), mid)
-        _reaim_cam(cams[i], foc, (tuple(perp * 2.4 + Vector((0, 0, 0.1))), tuple(perp * 1.8 + Vector((0, 0, 0.05)))), sf[i][0], sf[i][1], lens=32)
+        foc = _focus_empty("SS_FOCUS_PAIR_%02d" % (i + 1), mid)                 # rides the midpoint between their two right hands
+        foc.constraints.clear()
+        for k_, (ar_, bm_) in enumerate(((arm1, bm1), (arm2, bm2))):
+            cn = foc.constraints.new("COPY_LOCATION"); cn.target = ar_; cn.subtarget = bm_.get("handr") or bm_.get("head")
+            cn.influence = 1.0 if k_ == 0 else 0.5
+        for q in range(i, j + 1):
+            k1 = (q - i) / max(1, j - i + 1); k2 = (q - i + 1) / max(1, j - i + 1)
+            _reaim_cam(cams[q], foc, (tuple(perp * (2.5 - 0.7 * k1) + Vector((0, 0, 0.1))), tuple(perp * (2.5 - 0.7 * k2) + Vector((0, 0, 0.05)))),
+                       sf[q][0], sf[q][1], lens=32)
         HOOK.setdefault("pair", []).append((i + 1, x, sa["name"], sb["name"], n1, n2))
 
 EXTRAS.append(("pair", kit_pair))
+
+# ======================= PRE-KITS: run before the cameras exist (they may give the scene its hero) =======================
+EXTRAS_PRE = []
+
+def _ph_model(uid, size, name):
+    """Download (cached) a CC0 Poly Haven model and import it, longest side = size metres, standing on z=0 at the origin."""
+    folder = os.path.join(os.path.expanduser("~"), "ShortsStudio", "library", "ph_" + uid); os.makedirs(folder, exist_ok=True)
+    hit = glob.glob(os.path.join(folder, "*.blend"))
+    info = {"blend": hit[0]} if hit else fetch_polyhaven({"uid": uid, "kind": "model", "name": name}, folder, {"tex_res": "1k"})
+    return import_model(info, size, name)
+
+def _set_mat(name, col, rough=0.8, noise=0.0, scale=4.0):
+    m = principled_mat(name, col, rough=rough)
+    if noise:
+        nt = m.node_tree; b = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"); lk = nt.links.new
+        tx = nt.nodes.new("ShaderNodeTexNoise"); tx.inputs["Scale"].default_value = scale; tx.inputs["Detail"].default_value = 6
+        mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.blend_type = "MULTIPLY"
+        lk(tx.outputs["Fac"], mx.inputs["Factor"]); mx.inputs[6].default_value = (*col, 1); mx.inputs[7].default_value = tuple(c * (1 - noise) for c in col) + (1,)
+        lk(mx.outputs[2], b.inputs["Base Color"])
+        bp = nt.nodes.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.25 * noise * 3; lk(tx.outputs["Fac"], bp.inputs["Height"]); lk(bp.outputs[0], b.inputs["Normal"])
+    return m
+
+# ---------------- SETS (v2.25): SET: living_room | kitchen | classroom | hospital | stadium | trench ----------------
+# (Poly Haven model id, longest side m, x, y, yaw deg, sits-on-index or None)  - set space: -Y faces the camera, back wall at +Y
+SETS.update({
+    "living_room": dict(walls=(0.82, 0.76, 0.68), floor=(0.36, 0.22, 0.13), light="warm", items=[
+        ("Sofa_01", 2.1, 0.0, 2.05, 0, None), ("CoffeeTable_01", 1.1, 0.0, 0.85, 0, None), ("ArmChair_01", 0.95, -1.9, 0.7, 55, None),
+        ("wooden_bookshelf_worn", 1.9, 2.05, 2.25, 0, None), ("side_table_01", 0.55, -1.3, 2.15, 0, None), ("modern_ceiling_lamp_01", 0.55, 0.0, 0.9, 0, "ceiling")]),
+    "kitchen": dict(walls=(0.86, 0.86, 0.8), floor=(0.55, 0.53, 0.5), light="warm", items=[
+        ("electric_stove", 0.85, -1.6, 2.2, 0, None), ("modern_wooden_cabinet", 1.5, 0.15, 2.25, 0, None), ("steel_frame_shelves_01", 1.8, 1.85, 2.3, 0, None),
+        ("dining_table", 1.6, 0.6, 0.25, 0, None), ("painted_wooden_chair_01", 0.95, -0.35, 0.25, 90, None), ("painted_wooden_chair_01", 0.95, 1.55, 0.25, -90, None),
+        ("pot_enamel_01", 0.32, -1.6, 2.2, 0, 0), ("wooden_cutting_board", 0.4, 0.5, 0.25, 0, 3)]),
+    "classroom": dict(walls=(0.78, 0.8, 0.7), floor=(0.4, 0.3, 0.2), light="day", board=True, items=[
+        ("SchoolDesk_01", 1.0, -1.3, 0.6, 180, None), ("SchoolDesk_01", 1.0, 0.0, 0.6, 180, None), ("SchoolDesk_01", 1.0, 1.3, 0.6, 180, None),
+        ("SchoolDesk_01", 1.0, -1.3, -0.7, 180, None), ("SchoolDesk_01", 1.0, 0.0, -0.7, 180, None), ("SchoolDesk_01", 1.0, 1.3, -0.7, 180, None)]),
+    "hospital": dict(walls=(0.78, 0.88, 0.86), floor=(0.7, 0.72, 0.72), light="cold", iv=True, items=[
+        ("vintage_day_bed", 2.0, 0.0, 1.4, 90, None), ("side_table_01", 0.55, 1.35, 1.9, 0, None)]),
+    "stadium": dict(stadium=True, light="flood", items=[]),
+    "trench": dict(trench=True, light="dusk", items=[]),
+})
+SET_WORDS = {"living_room": r"living room|sofa|couch|lounge", "kitchen": r"kitchen|stove|cooking|fridge", "classroom": r"classroom|class room|school|teacher",
+             "hospital": r"hospital|ward|patient|doctor|nurse", "stadium": r"stadium|arena|football|soccer|cricket|match|crowd cheers", "trench": r"trench|world war|ww1|soldiers?|battlefield"}
+
+def _room_shell(C, R, spec):
+    """Floor + back wall + left wall (open on the camera side and on the right so every camera has room) + window light."""
+    from mathutils import Vector
+    fl = _set_mat("SS_SET_Floor", spec["floor"], 0.55, 0.35, 9.0); wl = _set_mat("SS_SET_Wall", spec["walls"], 0.85, 0.12, 2.0)
+    out = []
+    for nm, loc, dims, m in (("Floor", (0, -0.25, -0.023), (6.4, 6.0, 0.05), fl), ("WallBack", (0, 2.75, 1.4), (6.4, 0.12, 2.9), wl),
+                             ("WallLeft", (-3.15, -0.2, 1.4), (0.12, 6.0, 2.9), wl), ("Skirting", (0, 2.68, 0.05), (6.4, 0.02, 0.1), principled_mat("SS_SET_Skirt", (0.9, 0.9, 0.88), rough=0.4))):
+        o = _box("SS_SET_" + nm, C, R @ Vector(loc), dims, m); o.rotation_euler.z = R.to_euler().z; o.location = R @ Vector(loc); out.append(o)
+    win = D.objects.new("SS_SET_WindowGlow", D.meshes.get("SS_SET_WinMe") or _plane_mesh("SS_SET_WinMe", 1.4, 1.2)); C.objects.link(win)
+    win.data.materials.clear(); win.data.materials.append(principled_mat("SS_SET_WinM", (1, 1, 1), emit=(1.0, 0.95, 0.85), emit_strength=6.0))
+    win.location = R @ Vector((-3.08, 0.6, 1.55)); win.rotation_euler = (math.radians(90), 0, R.to_euler().z + math.radians(90))
+    ld = D.lights.new("SS_SET_WindowLight", "AREA"); ld.shape = "RECTANGLE"; ld.size, ld.size_y = 1.4, 1.2; ld.energy = 600; ld.color = (1.0, 0.94, 0.85)
+    lo = D.objects.new("SS_SET_WindowLight", ld); C.objects.link(lo); lo.location = R @ Vector((-3.0, 0.6, 1.55))
+    lo.rotation_euler = (0, math.radians(-90), R.to_euler().z)
+    return out
+
+def _plane_mesh(name, w, h):
+    import bmesh
+    me = D.meshes.get(name)
+    if me: return me
+    bm = bmesh.new(); vs = [bm.verts.new((x * w / 2, y * h / 2, 0)) for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))]; bm.faces.new(vs)
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free(); return me
+
+def _stadium(C, R, O):
+    from mathutils import Vector
+    import bmesh
+    grass = _set_mat("SS_SET_Pitch", (0.12, 0.32, 0.08), 0.8, 0.35, 0.8)
+    pitch = _box("SS_SET_Pitch", C, O + Vector((0, 0, -0.03)), (70, 50, 0.06), grass)
+    seatm = [principled_mat("SS_SET_Seat%d" % k, c, rough=0.5) for k, c in enumerate(((0.75, 0.08, 0.06), (0.06, 0.2, 0.6), (0.9, 0.9, 0.9)))]
+    fan = D.meshes.get("SS_SET_FanMe") or _icosphere_mesh("SS_SET_FanMe", 1)
+    rnd = random.Random(3); cols = [principled_mat("SS_SET_Fan%d" % k, (rnd.random(), rnd.random(), rnd.random()), rough=0.7) for k in range(6)]
+    for side in (-1, 1):                                 # two long stands, stepped, full of tiny fans (far away = instancing is enough)
+        for row in range(10):
+            y = side * (27 + row * 0.9); z = 0.45 * row
+            st = _box("SS_SET_Step_%d_%d" % (side, row), C, O + R @ Vector((0, y, z)), (66, 0.9, 0.45), seatm[row % 3])
+            for k in range(30):
+                f = D.objects.new("SS_SET_Fan", fan); C.objects.link(f)
+                if not f.data.materials: f.data.materials.append(cols[0])
+                f.material_slots[0].link = "OBJECT"; f.material_slots[0].material = cols[rnd.randrange(6)]
+                f.location = O + R @ Vector((-32 + k * 2.2 + rnd.uniform(-0.4, 0.4), y, z + 0.75)); f.scale = (0.22, 0.22, 0.42)
+    for k, (x, y) in enumerate(((-34, -30), (34, -30), (-34, 30), (34, 30))):
+        try:
+            fl = _ph_model("flood_lights", 4.0, "flood lights %d" % k)
+            fl.location = O + R @ Vector((x, y, 16)); fl.rotation_euler.z = math.atan2(-y, -x) + R.to_euler().z
+        except Exception as e: print("flood light model", e)
+        ld = D.lights.new("SS_SET_Flood%d" % k, "SPOT"); ld.energy = 120000; ld.spot_size = math.radians(70); ld.color = (1.0, 0.97, 0.9)
+        lo = D.objects.new("SS_SET_Flood%d" % k, ld); C.objects.link(lo); lo.location = O + R @ Vector((x, y, 18))
+        tr = lo.constraints.new("TRACK_TO"); tg = _focus_empty("SS_SET_FloodAim", O); tr.target = tg; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+    for x in (-25, 0, 25):                               # white pitch lines
+        _box("SS_SET_Line", C, O + R @ Vector((x, 0, 0.005)), (0.12, 48, 0.01), principled_mat("SS_SET_LineM", (0.95, 0.95, 0.95), rough=0.6))
+
+def _trench(C, R, O):
+    from mathutils import Vector
+    dirt = _set_mat("SS_SET_Dirt", (0.22, 0.16, 0.1), 0.95, 0.5, 1.5)
+    tx = D.textures.get("SS_SET_DirtTex") or D.textures.new("SS_SET_DirtTex", "CLOUDS"); tx.noise_scale = 0.6
+    for side in (-1, 1):                                 # two earth walls along X, lumpy
+        w = _box("SS_SET_TrenchWall%d" % side, C, O + R @ Vector((0, side * 1.15, 0.9)), (24, 0.8, 2.2), dirt)
+        sd = w.modifiers.new("Sub", "SUBSURF"); sd.levels = sd.render_levels = 3
+        dp = w.modifiers.new("Lumps", "DISPLACE"); dp.texture = tx; dp.strength = 0.25; dp.texture_coords = "GLOBAL"
+    wood = _set_mat("SS_SET_Plank", (0.3, 0.2, 0.12), 0.85, 0.4, 12)
+    for k in range(40):                                  # duckboards
+        _box("SS_SET_Duck", C, O + R @ Vector((-11.8 + k * 0.6, 0, 0.04)), (0.12, 1.0, 0.05), wood)
+    for k in range(9):                                   # revetment posts
+        for side in (-1, 1):
+            _box("SS_SET_Post", C, O + R @ Vector((-11 + k * 2.7, side * 0.72, 0.9)), (0.12, 0.12, 1.9), wood)
+    bag = _set_mat("SS_SET_Bag", (0.45, 0.38, 0.26), 0.95, 0.4, 20)
+    rnd = random.Random(9)
+    for side in (-1, 1):                                 # sandbags on the rim
+        for k in range(34):
+            b = _box("SS_SET_Bag", C, O + R @ Vector((-11.5 + k * 0.7, side * 0.95, 2.05 + rnd.uniform(0, 0.08))), (0.6, 0.34, 0.2), bag, bevel=0.06)
+            b.rotation_euler.z = R.to_euler().z + rnd.uniform(-0.15, 0.15)
+    mud = _set_mat("SS_SET_Mud", (0.12, 0.09, 0.06), 0.35, 0.3, 3)
+    _box("SS_SET_TrenchFloor", C, O + Vector((0, 0, -0.02)), (26, 2.6, 0.04), mud)
+    _box("SS_SET_NoMansLand", C, O + Vector((0, 0, 2.0)), (60, 60, 0.02), dirt)
+
+def _set_items(C, R, O, spec, rnd):
+    from mathutils import Vector
+    placed = []
+    for uid, size, x, y, yaw, on in spec.get("items", []):
+        try: r = _ph_model(uid, size, uid.replace("_", " "))
+        except Exception as e: print("set item", uid, e); placed.append(None); continue
+        if r is None: placed.append(None); continue
+        for o in [r] + list(r.children_recursive):
+            for c_ in list(o.users_collection): c_.objects.unlink(o)
+            C.objects.link(o)
+        z = 0.0
+        if on == "ceiling": z = 2.75 - max(0.3, size * 0.8)
+        elif isinstance(on, int) and on < len(placed) and placed[on] is not None:
+            bpy.context.view_layer.update(); ms = [o for o in placed[on].children_recursive if o.type == "MESH"]
+            if ms: z = bbox_world(ms)[1].z - O.z
+        r.location = O + R @ Vector((x, y, 0)) + Vector((0, 0, z)); r.rotation_euler.z = R.to_euler().z + math.radians(yaw)
+        placed.append(r)
+    return placed
+
+def pre_set(s, plan, env, heroes, frames):
+    from mathutils import Vector, Matrix
+    name = plan.get("set") or ""
+    if not name:
+        txt = " ".join(sh.get("narration", "") for sh in plan.get("shots", [])) + " " + (plan.get("titles") or [""])[0]
+        name = next((k for k, rx in SET_WORDS.items() if re.search(rx, txt, re.I) and plan.get("auto_set")), "")
+    if name not in SETS: return
+    spec = SETS[name]; C = coll("SS_SET"); rnd = random.Random(4)
+    O = Vector(HOOK_AT) if (plan.get("hook") or {}).get("type") in ("lion_attack",) else Vector((0, 0, 0))
+    R = Matrix.Identity(3)                    # the camera presets look from -Y: the set's open side is already -Y
+    set_status("Set ban raha hai: %s ..." % name)
+    if spec.get("stadium"): _stadium(C, R, O)
+    elif spec.get("trench"): _trench(C, R, O)
+    else:
+        _room_shell(C, R, spec)
+        if spec.get("board"):
+            _box("SS_SET_Board", C, O + Vector((0, 2.68, 1.5)), (2.6, 0.03, 1.1), principled_mat("SS_SET_BoardM", (0.05, 0.16, 0.1), rough=0.9))
+        if spec.get("iv"):
+            met = principled_mat("SS_SET_Steel", (0.8, 0.8, 0.82), rough=0.25); _sock(next(n for n in met.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 1.0)
+            _cyl_obj("SS_SET_IVPole", C, 0.015, 1.9, 12).location = O + Vector((1.2, 0.9, 0.95))
+            bagm = principled_mat("SS_SET_IVBag", (0.9, 0.92, 0.95), rough=0.2, alpha=0.6, transmission=0.6)
+            _box("SS_SET_IVBag", C, O + Vector((1.2, 0.88, 1.7)), (0.14, 0.05, 0.22), bagm, bevel=0.02)
+        _set_items(C, R, O, spec, rnd)
+    look = spec.get("light")
+    if look in ("warm", "day", "cold") and not plan.get("mood"): plan["mood"] = {"warm": "warm", "cold": "science", "day": "day"}[look]
+    if look == "flood" and not plan.get("mood"): plan["mood"] = "night"
+    if look == "dusk" and not plan.get("mood"): plan["mood"] = "warm"
+    plan["set_floor"] = True; plan["set_name"] = name
+    return name
+
+EXTRAS_PRE.append(("set", pre_set))
+
+# ---------------- SPACE (v2.25): SPACE: earth | sun | moon | mars | reentry ----------------
+SSS_TEX = "https://www.solarsystemscope.com/textures/download/%s"     # Solar System Scope, CC BY 4.0
+SPACE_KINDS.update({"earth": ("2k_earth_daymap.jpg", 6.371), "moon": ("2k_moon.jpg", 1.737), "mars": ("2k_mars.jpg", 3.39),
+                    "sun": ("2k_sun.jpg", 8.0), "reentry": ("2k_earth_daymap.jpg", 6.371)})
+
+def _space_tex(name):
+    folder = os.path.join(os.path.expanduser("~"), "ShortsStudio", "library", "space"); os.makedirs(folder, exist_ok=True)
+    p = os.path.join(folder, name)
+    if not (os.path.exists(p) and os.path.getsize(p) > 10000):
+        raw = http(SSS_TEX % name, headers={"User-Agent": "Mozilla/5.0"}, timeout=120); open(p, "wb").write(raw)
+        add_credit({"name": "Planet textures", "author": "Solar System Scope", "url": "https://www.solarsystemscope.com/textures/", "license": "CC BY 4.0"})
+    return D.images.load(p, check_existing=True)
+
+def _sphere(name, C, r, seg=96):
+    import bmesh
+    bm = bmesh.new(); bmesh.ops.create_uvsphere(bm, u_segments=seg, v_segments=seg // 2, radius=r, calc_uvs=True)
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    for p in me.polygons: p.use_smooth = True
+    o = D.objects.new(name, me); C.objects.link(o); return o
+
+def _tex_mat(name, img, emit=0.0, rough=0.7, alpha_from=None):
+    m = D.materials.new(name); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled"); lk(b.outputs[0], out.inputs["Surface"])
+    t = nt.nodes.new("ShaderNodeTexImage"); t.image = img; lk(t.outputs["Color"], b.inputs["Base Color"]); b.inputs["Roughness"].default_value = rough
+    if emit: lk(t.outputs["Color"], b.inputs["Emission Color"]); b.inputs["Emission Strength"].default_value = emit
+    if alpha_from: lk(t.outputs["Color"], b.inputs["Alpha"]); m.surface_render_method = "BLENDED"
+    return m
+
+def _atmo_mat(name, col, strength=3.0):
+    """Thin glowing rim (fresnel): the blue edge of the atmosphere seen from space."""
+    m = D.materials.new(name); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); em = nt.nodes.new("ShaderNodeEmission"); tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+    mx = nt.nodes.new("ShaderNodeMixShader"); lw = nt.nodes.new("ShaderNodeLayerWeight"); lw.inputs["Blend"].default_value = 0.35
+    pw = nt.nodes.new("ShaderNodeMath"); pw.operation = "POWER"; pw.inputs[1].default_value = 2.2; lk(lw.outputs["Facing"], pw.inputs[0])
+    em.inputs["Color"].default_value = (*col, 1); em.inputs["Strength"].default_value = strength
+    lk(pw.outputs[0], mx.inputs[0]); lk(tr.outputs[0], mx.inputs[1]); lk(em.outputs[0], mx.inputs[2]); lk(mx.outputs[0], out.inputs["Surface"])
+    m.surface_render_method = "BLENDED"; return m
+
+def pre_space(s, plan, env, heroes, frames):
+    from mathutils import Vector
+    kind = plan.get("space") or ""
+    if kind not in SPACE_KINDS: return
+    C = coll("SS_SPACE"); tex, R = SPACE_KINDS[kind]
+    w = s.world or D.worlds.new("World"); s.world = w; w.use_nodes = True; nt = w.node_tree; nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputWorld"); bg = nt.nodes.new("ShaderNodeBackground"); et = nt.nodes.new("ShaderNodeTexEnvironment")
+    try: et.image = _space_tex("2k_stars_milky_way.jpg")
+    except Exception as e: print("stars", e)
+    nt.links.new(et.outputs[0], bg.inputs["Color"]); bg.inputs["Strength"].default_value = 0.25; nt.links.new(bg.outputs[0], out.inputs["Surface"])
+    for n_ in ("SS_SUN", "SS_GROUND"):
+        o_ = D.objects.get(n_)
+        if o_: D.objects.remove(o_, do_unlink=True)
+    root = D.objects.new("ROOT_space_" + kind, None); C.objects.link(root)
+    body = _sphere("SS_SPACE_" + kind, C, R, 128); body.parent = root
+    try: img = _space_tex(tex)
+    except Exception as e: print("planet tex", e); img = None
+    if kind == "sun":
+        m = _tex_mat("SS_SPACE_SunM", img, emit=18.0) if img else principled_mat("SS_SPACE_SunM", (1, 0.5, 0.1), emit=(1, 0.5, 0.1), emit_strength=18)
+        body.data.materials.append(m)
+        cor = _sphere("SS_SPACE_Corona", C, R * 1.18, 64); cor.parent = root; cor.data.materials.append(_atmo_mat("SS_SPACE_CoronaM", (1.0, 0.55, 0.15), 6.0))
+        ld = D.lights.new("SS_SPACE_SunLight", "POINT"); ld.energy = 5e6; lo = D.objects.new("SS_SPACE_SunLight", ld); C.objects.link(lo)
+    else:
+        body.data.materials.append(_tex_mat("SS_SPACE_%sM" % kind, img, rough=0.75) if img else principled_mat("SS_SPACE_%sM" % kind, (0.4, 0.4, 0.4)))
+        if kind in ("earth", "reentry"):
+            cl = _sphere("SS_SPACE_Clouds", C, R * 1.008, 96); cl.parent = root
+            try: cl.data.materials.append(_tex_mat("SS_SPACE_CloudM", _space_tex("2k_earth_clouds.jpg"), rough=0.9, alpha_from=True))
+            except Exception as e: print("clouds", e)
+            at = _sphere("SS_SPACE_Atmo", C, R * 1.025, 96); at.parent = root; at.data.materials.append(_atmo_mat("SS_SPACE_AtmoM", (0.3, 0.6, 1.0), 4.0))
+            cl.rotation_euler.z = 0; cl.keyframe_insert("rotation_euler", index=2, frame=1); cl.rotation_euler.z = math.radians(6); cl.keyframe_insert("rotation_euler", index=2, frame=frames)
+        sun = D.lights.new("SS_SPACE_Sun", "SUN"); sun.energy = 4.0; sun.angle = math.radians(0.6)
+        so = D.objects.new("SS_SPACE_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(70), 0, math.radians(-60))
+    body.rotation_euler.z = 0; body.keyframe_insert("rotation_euler", index=2, frame=1)
+    body.rotation_euler.z = math.radians(8 if kind != "sun" else 3); body.keyframe_insert("rotation_euler", index=2, frame=frames)
+    set_interp(body, "LINEAR")
+    heroes.append((kind, "hero", root, 2 * R))
+    if kind == "reentry": _reentry_capsule(C, R, frames, heroes)
+    plan["space_kind"] = kind
+    return kind
+
+def _reentry_capsule(C, R, frames, heroes):
+    """A small capsule falling into the atmosphere, heat shield first, wrapped in glowing plasma with a fiery trail."""
+    from mathutils import Vector
+    import bmesh
+    bm = bmesh.new(); bmesh.ops.create_cone(bm, cap_ends=True, segments=48, radius1=0.5, radius2=0.18, depth=0.7)
+    me = D.meshes.new("SS_Capsule"); bm.to_mesh(me); bm.free()
+    for p in me.polygons: p.use_smooth = True
+    cap = D.objects.new("SS_Capsule", me); C.objects.link(cap)
+    hull = principled_mat("SS_CapsuleHull", (0.75, 0.75, 0.78), rough=0.35); _sock(next(n for n in hull.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 0.8)
+    me.materials.append(hull)
+    sh = _sphere("SS_Plasma", C, 0.62, 48); sh.parent = cap; sh.scale = (1, 1, 1.6); sh.location = (0, 0, -0.35)
+    pm = _atmo_mat("SS_PlasmaM", (1.0, 0.45, 0.12), 25.0); sh.data.materials.append(pm)
+    start = Vector((R * 0.15, -R * 0.2, R * 1.09)); endp = Vector((R * 0.02, -R * 0.05, R * 1.03))
+    cap.location = start; cap.keyframe_insert("location", frame=1); cap.location = endp; cap.keyframe_insert("location", frame=frames)
+    d = (endp - start).normalized(); cap.rotation_mode = "QUATERNION"; cap.rotation_quaternion = (-d).to_track_quat("Z", "Y")
+    for f, s_ in ((1, 0.3), (frames // 3, 1.0), (frames, 1.2)):
+        sh.scale = (s_, s_, 1.6 * s_); sh.keyframe_insert("scale", frame=f)
+    heroes.insert(0, ("capsule", "hero", cap, 1.2))
+
+EXTRAS_PRE.append(("space", pre_space))
+
+# ---------------- VFX (v2.25): fire, water pour, debris, confetti ----------------
+def _ctx_obj(o):
+    w = bpy.context.window_manager.windows[0]; area = next((a for a in w.screen.areas if a.type == "VIEW_3D"), w.screen.areas[0])
+    return dict(window=w, area=area, region=[r for r in area.regions if r.type == "WINDOW"][0], scene=bpy.context.scene,
+                view_layer=bpy.context.view_layer, active_object=o, object=o, selected_objects=[o], selected_editable_objects=[o])
+
+def _bake_fluid(dom):
+    with bpy.context.temp_override(**_ctx_obj(dom)):
+        try: bpy.ops.fluid.bake_all()
+        except Exception as e: print("fluid bake", e)
+
+def fx_fire(f0, f1, c, s, cam=None, text=""):
+    """Real fire + smoke (Mantaflow, small low-res domain, baked into the project's cache folder)."""
+    from mathutils import Vector
+    F = coll("SS_FX"); s_ = max(0.25, s)
+    import bmesh
+    bm = bmesh.new(); bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.18 * s_); me = D.meshes.new("SS_FX_FireSrc"); bm.to_mesh(me); bm.free()
+    em = D.objects.new("SS_FX_FireSrc_%d" % f0, me); F.objects.link(em); em.location = c
+    with bpy.context.temp_override(**_ctx_obj(em)):
+        for o in bpy.context.view_layer.objects: o.select_set(False)
+        em.select_set(True); bpy.context.view_layer.objects.active = em
+        bpy.ops.object.quick_smoke(style="BOTH")
+    dom = next((o for o in D.objects if o.name.startswith("Smoke Domain") and "ss_done" not in o), None)
+    if dom is None: return 0
+    dom["ss_done"] = True; dom.name = "SS_FX_FireDomain_%d" % f0
+    for c_ in list(dom.users_collection): c_.objects.unlink(dom)
+    F.objects.link(dom)
+    dom.location = Vector(c) + Vector((0, 0, 1.2 * s_)); dom.scale = (1.0 * s_, 1.0 * s_, 1.7 * s_)
+    ds = dom.modifiers["Fluid"].domain_settings
+    ds.resolution_max = 48; ds.use_adaptive_domain = False
+    ds.cache_directory = os.path.join(project_dir(), "cache", "fire_%d" % f0); ds.cache_type = "ALL"
+    ds.cache_frame_start = max(1, f0 - 30); ds.cache_frame_end = f1 + 10
+    try: ds.flame_vorticity = 0.6; ds.burning_rate = 0.8; ds.flame_smoke = 1.2; ds.vorticity = 0.15
+    except Exception: pass
+    fs = em.modifiers["Fluid"].flow_settings; fs.flow_type = "BOTH"; fs.flow_behavior = "INFLOW"; fs.fuel_amount = 1.4
+    try: fs.surface_distance = 0.6
+    except Exception: pass
+    em.hide_render = True
+    _bake_fluid(dom)
+    return 1
+
+def fx_pour(f0, f1, c, s, cam=None, text=""):
+    """Water poured from above, splashing on the ground (FLIP liquid, small domain, mesh)."""
+    from mathutils import Vector
+    F = coll("SS_FX"); s_ = max(0.3, s)
+    em = D.objects.new("SS_FX_PourSrc_%d" % f0, _cyl_obj("tmp", F, 0.05 * s_, 0.1 * s_).data); F.objects.link(em)
+    D.objects.remove(D.objects["tmp"], do_unlink=True)
+    em.location = Vector(c) + Vector((0, 0, 1.0 * s_))
+    with bpy.context.temp_override(**_ctx_obj(em)):
+        for o in bpy.context.view_layer.objects: o.select_set(False)
+        em.select_set(True); bpy.context.view_layer.objects.active = em
+        bpy.ops.object.quick_liquid()
+    dom = next((o for o in D.objects if o.name.startswith("Liquid Domain") and "ss_done" not in o), None)
+    if dom is None: return 0
+    dom["ss_done"] = True; dom.name = "SS_FX_PourDomain_%d" % f0
+    for c_ in list(dom.users_collection): c_.objects.unlink(dom)
+    F.objects.link(dom)
+    gz = Vector(c).z - 0.0
+    dom.scale = (0.7 * s_, 0.7 * s_, 0.65 * s_); dom.location = (c[0], c[1], gz + 0.65 * s_)
+    ds = dom.modifiers["Fluid"].domain_settings
+    ds.resolution_max = 56; ds.use_mesh = True; ds.cache_type = "ALL"
+    ds.cache_directory = os.path.join(project_dir(), "cache", "pour_%d" % f0); ds.cache_frame_start = max(1, f0 - 5); ds.cache_frame_end = f1 + 5
+    fs = em.modifiers["Fluid"].flow_settings; fs.flow_type = "LIQUID"; fs.flow_behavior = "INFLOW"; fs.use_initial_velocity = True
+    fs.velocity_coord = (0, 0, -1.5)
+    em.hide_render = True
+    wm = principled_mat("SS_Water", (0.8, 0.9, 1.0), rough=0.03, transmission=1.0, ior=1.33)
+    dom.data.materials.clear(); dom.data.materials.append(wm)
+    _bake_fluid(dom)
+    return 1
+
+def _fracture_mesh(dims, n_cuts, seed):
+    """Split a box into chunks with random planes (closed pieces). Returns a list of bmesh-built meshes."""
+    import bmesh
+    from mathutils import Vector
+    rnd = random.Random(seed)
+    bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0); bmesh.ops.scale(bm, vec=dims, verts=bm.verts)
+    pieces = [bm]
+    for k in range(n_cuts):
+        new = []
+        for p in pieces:
+            co = Vector([rnd.uniform(-d / 3, d / 3) for d in dims]); no = Vector((rnd.gauss(0, 1), rnd.gauss(0, 1), rnd.gauss(0, 1))).normalized()
+            for keep_side in (True, False):
+                b2 = p.copy(); geom = b2.verts[:] + b2.edges[:] + b2.faces[:]
+                r = bmesh.ops.bisect_plane(b2, geom=geom, plane_co=co, plane_no=no, clear_inner=keep_side, clear_outer=not keep_side)
+                edges = [e for e in r["geom_cut"] if isinstance(e, bmesh.types.BMEdge)]
+                if edges:
+                    try: bmesh.ops.holes_fill(b2, edges=edges, sides=0)
+                    except Exception: pass
+                if len(b2.verts) >= 4: new.append(b2)
+                else: b2.free()
+            p.free()
+        pieces = new
+    return pieces
+
+def fx_debris(f0, f1, c, s, cam=None, text=""):
+    """A wall/block breaks into real chunks that fly and fall (rigid bodies, baked)."""
+    from mathutils import Vector
+    import bmesh
+    F = coll("SS_FX"); s_ = max(0.3, s); sc = bpy.context.scene
+    if sc.rigidbody_world is None:
+        with bpy.context.temp_override(**_ctx_obj(None)): bpy.ops.rigidbody.world_add()
+    rw = sc.rigidbody_world; rw.point_cache.frame_start = 1; rw.point_cache.frame_end = sc.frame_end
+    if rw.collection is None: rw.collection = D.collections.get("SS_RB") or D.collections.new("SS_RB")
+    mat = _set_mat("SS_FX_Concrete", (0.55, 0.53, 0.5), 0.9, 0.35, 6)
+    dims = (1.2 * s_, 0.35 * s_, 1.0 * s_); base = Vector(c) + Vector((0, 0.4 * s_, 0.5 * s_))
+    chunks = []
+    for k, bmk in enumerate(_fracture_mesh(dims, 4, f0)):
+        ctr = sum((v.co for v in bmk.verts), Vector()) / len(bmk.verts)
+        bmesh.ops.translate(bmk, verts=bmk.verts, vec=-ctr)
+        me = D.meshes.new("SS_FX_Chunk"); bmk.to_mesh(me); bmk.free(); me.materials.append(mat)
+        o = D.objects.new("SS_FX_Chunk_%d_%02d" % (f0, k), me); F.objects.link(o); o.location = base + ctr
+        rw.collection.objects.link(o)
+        with bpy.context.temp_override(**_ctx_obj(o)): bpy.ops.rigidbody.object_add()
+        rb = o.rigid_body; rb.collision_shape = "CONVEX_HULL"; rb.mass = 2.0; rb.friction = 0.7
+        rb.kinematic = True; rb.keyframe_insert("kinematic", frame=max(1, f0 - 1))
+        rb.kinematic = False; rb.keyframe_insert("kinematic", frame=f0)
+        chunks.append(o)
+    g = D.objects.get("SS_GROUND")
+    if g is not None and g.rigid_body is None:
+        rw.collection.objects.link(g)
+        with bpy.context.temp_override(**_ctx_obj(g)): bpy.ops.rigidbody.object_add(type="PASSIVE")
+    fld = D.objects.new("SS_FX_Blast_%d" % f0, None); F.objects.link(fld); fld.location = Vector(c) + Vector((0, -0.2 * s_, 0.5 * s_))
+    with bpy.context.temp_override(**_ctx_obj(fld)): bpy.ops.object.forcefield_toggle()
+    fld.field.type = "FORCE"; fld.field.flow = 0
+    fld.field.strength = 0; fld.field.keyframe_insert("strength", frame=f0 - 1)
+    fld.field.strength = 900.0 * s_; fld.field.keyframe_insert("strength", frame=f0); fld.field.keyframe_insert("strength", frame=f0 + 3)
+    fld.field.strength = 0; fld.field.keyframe_insert("strength", frame=f0 + 5)
+    try:
+        with bpy.context.temp_override(**_ctx_obj(chunks[0])): bpy.ops.ptcache.bake_all(bake=True)
+    except Exception as e: print("rigid bake", e)
+    return len(chunks)
+
+def fx_confetti(f0, f1, c, s, cam=None, text=""):
+    from mathutils import Vector
+    F = coll("SS_FX"); s_ = max(0.3, s)
+    piece = D.objects.get("SS_FX_ConfettiPiece")
+    if piece is None:
+        piece = D.objects.new("SS_FX_ConfettiPiece", _plane_mesh("SS_FX_ConfMe", 0.02, 0.012)); coll("SS_LIB").objects.link(piece); piece.location = (0, 0, -60)
+        m = D.materials.new("SS_FX_ConfM"); m.use_nodes = True; nt = m.node_tree; b = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        oi = nt.nodes.new("ShaderNodeObjectInfo"); rp = nt.nodes.new("ShaderNodeValToRGB"); E = rp.color_ramp.elements; rp.color_ramp.interpolation = "CONSTANT"
+        for pos, col in ((0.0, (1, 0.1, 0.1)), (0.2, (1, 0.8, 0.05)), (0.4, (0.1, 0.8, 0.2)), (0.6, (0.1, 0.4, 1)), (0.8, (0.9, 0.2, 0.9))):
+            e = E.new(pos) if pos > 0 else E[0]; e.color = (*col, 1)
+        nt.links.new(oi.outputs["Random"], rp.inputs[0]); nt.links.new(rp.outputs[0], b.inputs["Base Color"]); b.inputs["Roughness"].default_value = 0.4
+        piece.data.materials.append(m)
+    em = D.objects.new("SS_FX_Confetti_%d" % f0, _plane_mesh("SS_FX_ConfEm", 2.0 * s_, 2.0 * s_)); F.objects.link(em)
+    em.location = Vector(c) + Vector((0, 0, 2.2 * s_)); em.hide_render = True
+    ps = em.modifiers.new("Confetti", "PARTICLE_SYSTEM").particle_system.settings
+    ps.count = 700; ps.frame_start = f0; ps.frame_end = f0 + 25; ps.lifetime = max(60, f1 - f0 + 40)
+    ps.normal_factor = -0.4; ps.factor_random = 0.8; ps.render_type = "OBJECT"; ps.instance_object = piece; ps.particle_size = 1.0 * s_
+    ps.use_rotations = True; ps.rotation_factor_random = 1.0; ps.angular_velocity_mode = "RAND"; ps.angular_velocity_factor = 6.0
+    ps.effector_weights.gravity = 0.25; ps.drag_factor = 0.4; ps.brownian_factor = 0.3
+    em.show_instancer_for_render = False
+    return 700
+
+GEN_FX.update({"fire": fx_fire, "pour": fx_pour, "debris": fx_debris, "confetti": fx_confetti})
+for _k, _w in (("fire", ["on fire", "catches fire", "flames", "burning", "ablaze", "aag"]), ("pour", ["pours", "pouring", "spills", "splash"]),
+               ("debris", ["collapses", "crumbles", "shatters", "breaks apart", "explodes", "smashes", "malba"]),
+               ("confetti", ["confetti", "celebrat", "party", "victory"])):
+    FX_WORDS[_k] = _w
+    if _k not in FX_LIST: FX_LIST.append(_k)
 
 def build_scene(plan):
     p = S(); fps = 30
@@ -6781,7 +7232,7 @@ def build_scene(plan):
         elif c.kind == "model":
             try:
                 root = import_model(info, c.size_m, c.title)
-                if root: heroes.append((c.need, c.role, root, c.size_m))
+                if root: heroes.append((c.need, c.role, root, c.size_m)); root["ss_role"] = c.role
             except Exception as e:
                 print("import failed", c.title, e)
     block_world(env, got["hdri"])
@@ -6791,9 +7242,16 @@ def build_scene(plan):
         if kind and not any(h[1] == nd.get("role") for h in heroes):
             try: heroes.append((nd.get("search"), nd.get("role", "hero"), procedural_model(kind, nd.get("name") or kind), float(nd.get("size_m", 1.0) or 1.0)))
             except Exception as e: print("procedural failed", e); traceback.print_exc()
+    for name_, fn_ in EXTRAS_PRE:                          # set / space kits (they may add the hero)
+        try: fn_(bpy.context.scene, plan, env, heroes, frames)
+        except Exception as e: print("pre kit '%s' failed" % name_, e); traceback.print_exc()
     big = max([h[3] for h in heroes if h[1] != "inside"] or [1.0])
-    if env not in ("underwater", "blood_vessel", "skin_section"): block_ground(got["texture"], env, max(8.0, 12.0 * big), 1.6 / max(1.0, big / 1.3), wet)
+    if env not in ("underwater", "blood_vessel", "skin_section", "space") and not plan.get("set_floor"): block_ground(got["texture"], env, max(8.0, 12.0 * big), 1.6 / max(1.0, big / 1.3), wet)
     if env in ("forest_floor", "desert", "underwater"): block_dust()
+    if env == "space":
+        for n_ in ("SS_GROUND", "SS_SUN"):
+            o_ = D.objects.get(n_)
+            if o_: D.objects.remove(o_, do_unlink=True)
     hero = hero_empty(); hero.animation_data_clear()
     main = [h for h in heroes if h[1] == "hero"] or [h for h in heroes if h[1] != "inside"]
     root = main[0][2] if main else None; size = main[0][3] if main else 1.0
