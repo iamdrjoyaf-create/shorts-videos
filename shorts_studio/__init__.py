@@ -1276,7 +1276,7 @@ class SS_OT_read_script(bpy.types.Operator):
 def body_meshes(root):
     if not root: return []
     return [o for o in root.children_recursive if o.type == "MESH" and not o.name.startswith(("XR_", "OLD_"))
-            and not o.get("ss_inside")]
+            and not o.get("ss_inside") and not o.get("ss_glow")]      # glow shells (plasma, atmosphere) don't count as the subject's size
 
 def inside_objects(root):
     return [o for o in root.children_recursive if o.get("ss_inside")] if root else []
@@ -6991,6 +6991,24 @@ def _atmo_mat(name, col, strength=3.0):
     lk(pw.outputs[0], mx.inputs[0]); lk(tr.outputs[0], mx.inputs[1]); lk(em.outputs[0], mx.inputs[2]); lk(mx.outputs[0], out.inputs["Surface"])
     m.surface_render_method = "BLENDED"; return m
 
+def _earth_mat(name, day, clouds):
+    """Earth: day texture with the clouds mixed in (one sphere, so nothing can turn the planet white)."""
+    m = D.materials.new(name); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled"); lk(b.outputs[0], out.inputs["Surface"])
+    t = nt.nodes.new("ShaderNodeTexImage"); t.image = day
+    mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.inputs[7].default_value = (0.95, 0.95, 0.97, 1)
+    lk(t.outputs["Color"], mx.inputs[6])
+    if clouds is not None:
+        tc = nt.nodes.new("ShaderNodeTexImage"); tc.image = clouds
+        try: clouds.colorspace_settings.name = "Non-Color"
+        except Exception: pass
+        mr = nt.nodes.new("ShaderNodeMapRange"); mr.inputs["From Min"].default_value = 0.15; mr.inputs["From Max"].default_value = 0.85
+        mr.inputs["To Max"].default_value = 0.85; lk(tc.outputs["Color"], mr.inputs["Value"]); lk(mr.outputs[0], mx.inputs["Factor"])
+    else: mx.inputs["Factor"].default_value = 0.0
+    lk(mx.outputs[2], b.inputs["Base Color"]); b.inputs["Roughness"].default_value = 0.7
+    _sock(b, ["Specular IOR Level", "Specular"], 0.3)
+    return m
+
 def pre_space(s, plan, env, heroes, frames):
     from mathutils import Vector
     kind = plan.get("space") or ""
@@ -7001,54 +7019,67 @@ def pre_space(s, plan, env, heroes, frames):
     try: et.image = _space_tex("2k_stars_milky_way.jpg")
     except Exception as e: print("stars", e)
     nt.links.new(et.outputs[0], bg.inputs["Color"]); bg.inputs["Strength"].default_value = 0.25; nt.links.new(bg.outputs[0], out.inputs["Surface"])
-    for n_ in ("SS_SUN", "SS_GROUND"):
-        o_ = D.objects.get(n_)
-        if o_: D.objects.remove(o_, do_unlink=True)
     root = D.objects.new("ROOT_space_" + kind, None); C.objects.link(root)
-    body = _sphere("SS_SPACE_" + kind, C, R, 128); body.parent = root
-    try: img = _space_tex(tex)
-    except Exception as e: print("planet tex", e); img = None
+    if kind == "reentry":                                  # the capsule stays put (cameras stay sane), the planet rolls and rises under it
+        R = 60.0; h0, h1 = 14.0, 5.0
+        planet = D.objects.new("SS_SPACE_EarthPivot", None); C.objects.link(planet)
+        planet.location = (0, 0, -R - h0); planet.keyframe_insert("location", frame=1)
+        planet.location = (0, 0, -R - h1); planet.keyframe_insert("location", frame=frames)
+    else: planet = root
+    body = _sphere("SS_SPACE_" + kind, C, R, 160 if kind == "reentry" else 128); body.parent = planet
+    try: img = _space_tex(("8k_earth_daymap.jpg" if kind == "reentry" else tex))
+    except Exception as e:
+        print("planet tex", e)
+        try: img = _space_tex(tex)
+        except Exception: img = None
     if kind == "sun":
         m = _tex_mat("SS_SPACE_SunM", img, emit=18.0) if img else principled_mat("SS_SPACE_SunM", (1, 0.5, 0.1), emit=(1, 0.5, 0.1), emit_strength=18)
         body.data.materials.append(m)
         cor = _sphere("SS_SPACE_Corona", C, R * 1.18, 64); cor.parent = root; cor.data.materials.append(_atmo_mat("SS_SPACE_CoronaM", (1.0, 0.55, 0.15), 6.0))
-        ld = D.lights.new("SS_SPACE_SunLight", "POINT"); ld.energy = 5e6; lo = D.objects.new("SS_SPACE_SunLight", ld); C.objects.link(lo)
     else:
-        body.data.materials.append(_tex_mat("SS_SPACE_%sM" % kind, img, rough=0.75) if img else principled_mat("SS_SPACE_%sM" % kind, (0.4, 0.4, 0.4)))
         if kind in ("earth", "reentry"):
-            cl = _sphere("SS_SPACE_Clouds", C, R * 1.008, 96); cl.parent = root
-            try: cl.data.materials.append(_tex_mat("SS_SPACE_CloudM", _space_tex("2k_earth_clouds.jpg"), rough=0.9, alpha_from=True))
-            except Exception as e: print("clouds", e)
-            at = _sphere("SS_SPACE_Atmo", C, R * 1.025, 96); at.parent = root; at.data.materials.append(_atmo_mat("SS_SPACE_AtmoM", (0.3, 0.6, 1.0), 4.0))
-            cl.rotation_euler.z = 0; cl.keyframe_insert("rotation_euler", index=2, frame=1); cl.rotation_euler.z = math.radians(6); cl.keyframe_insert("rotation_euler", index=2, frame=frames)
+            try: cl = _space_tex("2k_earth_clouds.jpg")
+            except Exception: cl = None
+            body.data.materials.append(_earth_mat("SS_SPACE_EarthM", img, cl) if img else principled_mat("SS_SPACE_EarthM", (0.1, 0.25, 0.6)))
+            at = _sphere("SS_SPACE_Atmo", C, R * 1.02, 128); at.parent = planet; at.data.materials.append(_atmo_mat("SS_SPACE_AtmoM", (0.3, 0.6, 1.0), 3.0))
+        else:
+            body.data.materials.append(_tex_mat("SS_SPACE_%sM" % kind, img, rough=0.75) if img else principled_mat("SS_SPACE_%sM" % kind, (0.4, 0.4, 0.4)))
         sun = D.lights.new("SS_SPACE_Sun", "SUN"); sun.energy = 4.0; sun.angle = math.radians(0.6)
-        so = D.objects.new("SS_SPACE_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(70), 0, math.radians(-60))
-    body.rotation_euler.z = 0; body.keyframe_insert("rotation_euler", index=2, frame=1)
-    body.rotation_euler.z = math.radians(8 if kind != "sun" else 3); body.keyframe_insert("rotation_euler", index=2, frame=frames)
-    set_interp(body, "LINEAR")
-    heroes.append((kind, "hero", root, 2 * R))
-    if kind == "reentry": _reentry_capsule(C, R, frames, heroes)
+        so = D.objects.new("SS_SPACE_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(55), 0, math.radians(-60))
+    rot_axis = 0 if kind == "reentry" else 2
+    body.rotation_euler[rot_axis] = 0; body.keyframe_insert("rotation_euler", index=rot_axis, frame=1)
+    body.rotation_euler[rot_axis] = math.radians(14 if kind == "reentry" else (8 if kind != "sun" else 3))
+    body.keyframe_insert("rotation_euler", index=rot_axis, frame=frames); set_interp(body, "LINEAR")
+    if kind == "reentry": _reentry_capsule(C, frames, heroes)
+    else: heroes.append((kind, "hero", root, 2 * R))
     plan["space_kind"] = kind
     return kind
 
-def _reentry_capsule(C, R, frames, heroes):
-    """A small capsule falling into the atmosphere, heat shield first, wrapped in glowing plasma with a fiery trail."""
+def _reentry_capsule(C, frames, heroes):
+    """Capsule at the origin, heat shield down/forward, a thin glowing plasma sheath on the shield side + a faint trail."""
     from mathutils import Vector
     import bmesh
-    bm = bmesh.new(); bmesh.ops.create_cone(bm, cap_ends=True, segments=48, radius1=0.5, radius2=0.18, depth=0.7)
+    root = D.objects.new("ROOT_capsule", None); C.objects.link(root)
+    bm = bmesh.new(); bmesh.ops.create_cone(bm, cap_ends=True, segments=48, radius1=1.0, radius2=0.38, depth=1.4)
     me = D.meshes.new("SS_Capsule"); bm.to_mesh(me); bm.free()
     for p in me.polygons: p.use_smooth = True
-    cap = D.objects.new("SS_Capsule", me); C.objects.link(cap)
-    hull = principled_mat("SS_CapsuleHull", (0.75, 0.75, 0.78), rough=0.35); _sock(next(n for n in hull.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 0.8)
+    cap = D.objects.new("SS_Capsule", me); C.objects.link(cap); cap.parent = root
+    hull = principled_mat("SS_CapsuleHull", (0.62, 0.62, 0.66), rough=0.4); _sock(next(n for n in hull.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 0.85)
     me.materials.append(hull)
-    sh = _sphere("SS_Plasma", C, 0.62, 48); sh.parent = cap; sh.scale = (1, 1, 1.6); sh.location = (0, 0, -0.35)
-    pm = _atmo_mat("SS_PlasmaM", (1.0, 0.45, 0.12), 25.0); sh.data.materials.append(pm)
-    start = Vector((R * 0.15, -R * 0.2, R * 1.09)); endp = Vector((R * 0.02, -R * 0.05, R * 1.03))
-    cap.location = start; cap.keyframe_insert("location", frame=1); cap.location = endp; cap.keyframe_insert("location", frame=frames)
-    d = (endp - start).normalized(); cap.rotation_mode = "QUATERNION"; cap.rotation_quaternion = (-d).to_track_quat("Z", "Y")
-    for f, s_ in ((1, 0.3), (frames // 3, 1.0), (frames, 1.2)):
-        sh.scale = (s_, s_, 1.6 * s_); sh.keyframe_insert("scale", frame=f)
-    heroes.insert(0, ("capsule", "hero", cap, 1.2))
+    shield = _cyl_obj("SS_CapsuleShield", C, 1.02, 0.12, 48); shield.parent = cap; shield.location = (0, 0, -0.72)
+    shield.data.materials.append(principled_mat("SS_CapsuleShieldM", (0.12, 0.08, 0.06), rough=0.8, emit=(1.0, 0.35, 0.08), emit_strength=3.0))
+    sh = _sphere("SS_Plasma", C, 1.0, 48); sh.parent = cap; sh.scale = (1.25, 1.25, 0.75); sh.location = (0, 0, -0.95)
+    sh.data.materials.append(_atmo_mat("SS_PlasmaM", (1.0, 0.42, 0.1), 5.0)); sh.visible_shadow = False; sh["ss_glow"] = True
+    tr = _sphere("SS_PlasmaTrail", C, 1.0, 32); tr.parent = cap; tr.scale = (0.9, 0.9, 3.2); tr.location = (0, 0, 2.6)
+    tr.data.materials.append(_atmo_mat("SS_TrailM", (1.0, 0.55, 0.2), 1.2)); tr.visible_shadow = False; tr["ss_glow"] = True
+    cap.rotation_euler = (math.radians(-28), 0, 0)                # nose up, shield into the air flow
+    for f, s_ in ((1, 0.35), (max(2, frames // 3), 1.0), (frames, 1.15)):
+        sh.scale = (1.25 * s_, 1.25 * s_, 0.75 * s_); sh.keyframe_insert("scale", frame=f)
+        tr.scale = (0.9 * s_, 0.9 * s_, 3.2 * s_); tr.keyframe_insert("scale", frame=f)
+    for i_ in range(3): _noise_on(cap, "rotation_euler", i_, 0.025, 3.0, 1, frames, i_ * 11.0)
+    gl = D.lights.new("SS_PlasmaGlow", "POINT"); gl.energy = 4000; gl.color = (1.0, 0.45, 0.15); gl.shadow_soft_size = 1.0
+    go = D.objects.new("SS_PlasmaGlow", gl); C.objects.link(go); go.parent = cap; go.location = (0, 0, -1.6)
+    heroes.insert(0, ("capsule", "hero", root, 2.2))
 
 EXTRAS_PRE.append(("space", pre_space))
 
