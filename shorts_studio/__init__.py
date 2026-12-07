@@ -8408,6 +8408,13 @@ def apply_actor_motion(s, plan, sp=None):
     if (plan.get("hook") or {}).get("type") in NO_MOTION_KITS or not getattr(S(), "real_motion", True): return out
     arm, bm = _actor_rig()
     if arm is None: return out
+    if not plan.get("hook"):                       # base layer: never a frozen A-pose - a calm, breathing standing idle under everything
+        for trial, desc in pick_mocap(["relaxed", "stand", "idle", "look around"], n=4):
+            src = bvh_source(trial)
+            if src is None: continue
+            try:
+                if mocap_apply_src(arm, bm, src, 1, s.frame_end, root_motion=False, step=2, speed=0.8): out[-1] = "idle: %s" % src["name"]; break
+            except Exception as e: print("idle mocap", e)
     for k, f0, f1, cam, nm in _ed_shots(s):
         d = sp[min(k, len(sp) - 1)] if sp else {}
         text = " ".join([plan["shots"][k]["narration"] if k < len(plan["shots"]) else ""] + [b.get("what", "") for b in d.get("beats", [])])
@@ -8748,6 +8755,7 @@ def write_shotlist_text(s, plan, sp, how, applied, motion=None):
         for b in d.get("beats", []):
             out.append("  %5.1fs  : %s" % (t0 + float(b.get("t", 0)), b.get("what", "")))
         if motion and k in motion: out.append("  MOVEMENT: asli mocap* - %s" % motion[k])
+        elif motion and -1 in motion: out.append("  MOVEMENT: %s (halki saans / khade rehna)" % motion[-1])
         out += ["  CHEHRA  : %s%s" % (d.get("face", "normal"), "*" if "face" in a else ""),
                 "  HAATH   : %s" % d.get("hands", ""),
                 "  ROSHNI  : %s" % (d.get("light") or "scene ki roshni"),
