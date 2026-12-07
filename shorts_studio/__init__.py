@@ -3906,14 +3906,14 @@ def block_hook_roof(hook, actor_root, actor_h, sf, frames):
             actor_root.matrix_world = man.matrix_world @ Mw
     # umbrella held over the head with both hands (man-local: +X forward, +Y left)
     umb, can = _umbrella("SS_RJ_Umbrella", C)
-    umb.parent = man; umb.location = (0.1, 0.0, H + 0.02)            # both hands above the head, the face stays clear
+    umb.parent = man; umb.location = (0.1, 0.0, H - 0.06)            # hands just above the head (within arm reach), face clear
     big, bcan = _umbrella("SS_RJ_BigUmbrella", C, R=2.0)
-    big.parent = man; big.location = (0.1, 0.0, H + 0.02); big.scale = (0, 0, 0)
+    big.parent = man; big.location = (0.1, 0.0, H - 0.06); big.scale = (0, 0, 0)
     tgt("umb", O, can); T["umb"].parent = can; T["umb"].matrix_parent_inverse = Matrix.Identity(4); T["umb"].location = (0, 0, 0.8)
     if arm and bm_:
         def empty(nm, loc, par):
             e = D.objects.new(nm, None); C.objects.link(e); e.parent = par; e.location = loc; e.empty_display_size = 0.04; return e
-        for s_, z_, el in (("r", 0.02, -0.7), ("l", 0.14, 0.7)):
+        for s_, z_, el in (("r", 0.0, -0.7), ("l", 0.1, 0.7)):
             hand_t = empty("SS_RJ_Hand_" + s_, (0, 0, z_ + 0.06), umb); pole = empty("SS_RJ_Elbow_" + s_, (0.0, el, H - 0.25), man)
             c = arm.pose.bones[bm_["forearm" + s_]].constraints.new("IK"); c.target = hand_t; c.pole_target = pole; c.chain_count = 2
             c.pole_angle = math.radians(-90)
