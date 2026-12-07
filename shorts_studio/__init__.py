@@ -6387,7 +6387,7 @@ def _fog_box(s, hero, cam_size, M):
     except Exception: pass
     nt.links.new(pv.outputs[0], out.inputs["Volume"]); me.materials.append(m)
     e = s.eevee
-    for a, v in (("volumetric_start", max(0.01, 0.05 * dcam)), ("volumetric_end", max(size) * 1.2), ("volumetric_tile_size", "8"),
+    for a, v in (("volumetric_start", max(0.01, 0.05 * dcam)), ("volumetric_end", max(size) * 1.2), ("volumetric_tile_size", "4" if any(o.name.startswith("SS_FX_FireDomain") for o in D.objects) else "8"),
                  ("volumetric_samples", 48), ("use_volumetric_shadows", False)):
         try: setattr(e, a, v)
         except Exception: pass
