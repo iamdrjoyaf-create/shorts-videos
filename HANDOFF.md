@@ -166,3 +166,11 @@ Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi ban
 - Umbrella video dobara bani, 10/10 shot viewport (world on) me dekhe, SS_EDIT pe save. Render nahi kiya.
 - Abhi bhi Zack tak nahi: MakeHuman chehre (Zack ke custom sculpt nahi), buildings procedural boxes (Zack ke detailed sets nahi),
   bheed ke log ek jaise, x-ray/cutaway aur red-circle callout is video me nahi lage.
+
+## 14. 2.27.0 (7 Dec 2026) - Mixamo library (BLENDER ME ABHI TEST NAHI HUA: PC bridge disconnected tha)
+- User: "Mixamo me sab hai, Sketchfab use kar, baaki movement normal control". Mixamo ka koi public download API nahi (Adobe login),
+  isliye library folder: `<Projects>/_mixamo/characters` (With Skin) + `moves` (Without Skin, 30 fps). Preferences me `Mixamo folder`.
+- `ACTOR: mixamo remy | 1.78` -> `mixamo_actor` (nahi mila to MakeHuman). `pick_mocap` pehle library ke moves deta hai (+40 score,
+  trial "mx:<path>"), `bvh_source` "mx:" ko `fbx_source` se padhta hai (cache) -> har kit me apne-aap. Path/fall/jump keyframes waise hi.
+- Button "Mixamo library check" (`ss.mixamo_pack`): folder banata hai, `SS_MIXAMO` text me missing list (`MIXAMO_PACK`).
+- Pending test: Mixamo character pe roof kit (IK grip, _bone_map), FBX moves ka retarget, Mixamo chehre pe shape keys nahi (expression nahi).

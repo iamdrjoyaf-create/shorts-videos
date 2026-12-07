@@ -453,6 +453,25 @@ class SS_OT_download_assets(bpy.types.Operator):
         if not any(c.use for c in S().candidates): self.report({"ERROR"}, "Kuch tick nahi hai"); return {"CANCELLED"}
         start_download(); return {"FINISHED"}
 
+class SS_OT_mixamo_pack(bpy.types.Operator):
+    bl_idname = "ss.mixamo_pack"; bl_label = "Mixamo library check"
+    bl_description = "Mixamo folder banata hai (characters/ + moves/), batata hai kaunsi movements abhi nahi hain, aur folder kholta hai"
+    def execute(self, ctx):
+        root = mixamo_dir()
+        for sub in ("characters", "moves"): os.makedirs(os.path.join(root, sub), exist_ok=True)
+        have = {n for n, _ in mixamo_moves()}; chars = [n for n, _ in _mx_files("characters")]
+        miss = [m for m in MIXAMO_PACK if m.lower() not in have]
+        txt = ("MIXAMO LIBRARY: %s\n\nCharacters (FBX Binary, With Skin, T-pose) -> characters/:\n%s\n\n"
+               "Moves hain (%d):\n%s\n\nAbhi missing (FBX Binary, Without Skin, 30 fps; jo 'In Place' de use tick karo) -> moves/:\n%s\n\n"
+               "Script me: ACTOR: mixamo <naam> | 1.78   (ya MakeHuman rakho - moves dono pe lagte hain)\n"
+               % (root, "\n".join("- " + c for c in chars) or "- koi nahi", len(have), "\n".join("- " + h for h in sorted(have)) or "- koi nahi",
+                  "\n".join("- " + m for m in miss) or "- kuch nahi, poora pack hai"))
+        text_block("SS_MIXAMO", txt)
+        try: os.startfile(root)
+        except Exception: pass
+        self.report({"INFO"}, "Mixamo: %d character, %d moves, %d missing (SS_MIXAMO text dekho)" % (len(chars), len(have), len(miss)))
+        return {"FINISHED"}
+
 class SS_OT_mixamo(bpy.types.Operator):
     bl_idname = "ss.mixamo"; bl_label = "Mixamo search kholo"
     bl_description = "Mixamo par animation search kholta hai (aapke logged-in browser mein). Download ke baad 'Import latest FBX' dabao"
@@ -995,7 +1014,7 @@ FX_LIST = ["xray", "sparks", "smoke", "mist", "drops", "flash", "shake", "glow",
            "transfuse", "antibodies", "clump", "burst"]
 HOOK_FX = ("sleep", "pain", "grab", "zoomin", "touch", "ouch")
 PROCEDURAL = {"red blood cell": "rbc", "blood cell": "rbc", "erythrocyte": "rbc", "rbc": "rbc", "platelet": "platelet",
-              "mpfb": "human", "makehuman": "human", "splinter": "splinter"}
+              "mpfb": "human", "makehuman": "human", "splinter": "splinter", "mixamo": "mixamo"}
 
 def procedural_kind(search):
     s = (search or "").lower()
@@ -4024,7 +4043,7 @@ def _roof_animate(segs, frames):
         clip(["relaxed", "stand"], 1, jp[0] - 1, "relief")
         clip(["jump forward", "jump"], jp[0], t_off + 8, "jump")
         clip(["fall", "falling", "flail"], t_off + 9, fz[0], "fall", speed=0.5)
-        clip(["swing", "dangle", "relaxed"], g0, frames, "relief", parts=("legs", "spine"), speed=0.6)
+        clip(["hanging", "swing", "dangle", "relaxed"], g0, frames, "relief", parts=("legs", "spine"), speed=0.6)
         body = next((cc for cc in arm.children_recursive if cc.type == "MESH" and cc.data.shape_keys and "eyeWideLeft" in cc.data.shape_keys.key_blocks), None)
         if body:
             kbs = body.data.shape_keys.key_blocks
@@ -5124,6 +5143,10 @@ def procedural_model(kind, name):
     if kind == "human":
         root.location = (0, 0, 0)
         return mpfb_actor(name, root)
+    if kind == "mixamo":
+        root.location = (0, 0, 0)
+        if mixamo_actor(name, root): return root
+        print("Mixamo character nahi mila (%s) - MakeHuman se bana raha hoon" % mixamo_dir()); return mpfb_actor("mpfb man shoes", root)
     if kind == "splinter":
         o = D.objects.new(slug(name), splinter_mesh()); C.objects.link(o); o.parent = root
         o.modifiers.new("Smooth", "SUBSURF").levels = 1
@@ -8887,10 +8910,20 @@ def pick_mocap(words, n=4):
         if any(a in desc for a in MOCAP_AVOID) and not any(a in " ".join(words) for a in MOCAP_AVOID): sc -= 25
         return sc - len(desc.split()) * 1.5 - desc.count(",") * 8
     ranked = sorted(((score(d), t, d) for t, d in mocap_index()), key=lambda x: -x[0])
-    return [(t, d) for sc, t, d in ranked if sc > 0][:n]
+    out = [(t, d) for sc, t, d in ranked if sc > 0][:n]
+    try:
+        mx = [(score(d) + 40, "mx:" + pth, d) for d, pth in mixamo_moves()]
+        mx = sorted([m for m in mx if m[0] > 40], key=lambda x: -x[0])
+        out = [(t, d) for sc, t, d in mx[:2]] + out                  # your own Mixamo clips win over CMU
+    except Exception as e: print("mixamo library", e)
+    return out[:n]
 
 # ---- one source = any mocap: CMU BVH or a Mixamo / any FBX armature, as joint positions per frame (CMU joint names) ----
 def bvh_source(trial):
+    if trial.startswith("mx:"):                                       # a Mixamo FBX from the library folder
+        pth = trial[3:]
+        if pth not in _MX_CACHE: _MX_CACHE[pth] = fbx_source(pth)
+        return _MX_CACHE[pth]
     p = mocap_fetch(trial)
     if not p: return None
     joints, ft, frames = bvh_parse(p)
@@ -8905,6 +8938,65 @@ def bvh_source(trial):
         if k not in cache: cache[k] = bvh_positions(joints, frames[k])
         return cache[k]
     return {"idx": idx, "ft": ft, "n": len(frames), "pos": pos, "name": "CMU " + trial}
+
+
+# ---------------- MIXAMO LIBRARY (v2.27): your own Mixamo downloads, used automatically ----------------
+# Folder (Preferences > Mixamo folder, default <Projects>/_mixamo):
+#   characters/  Mixamo characters, "FBX Binary", "With Skin", T-pose      -> ACTOR: mixamo remy | 1.78
+#   moves/       Mixamo animations, "FBX Binary", "Without Skin", 30 fps    -> picked by name for every shot ("Falling Idle.fbx")
+# Same rig on both = movement goes on 1:1. The path through the scene (jump, fall, walk route) stays normal keyframes.
+_MX_CACHE = {}
+MIXAMO_PACK = [  # what the kits ask for (Mixamo search name = the file name Mixamo gives it)
+    "Standing Idle", "Nervously Look Around", "Jump", "Falling Idle", "Falling", "Hanging Idle", "Terrified", "Screaming",
+    "Hard Landing", "Walking", "Running", "Waving", "Clapping", "Cheering", "Talking", "Pointing", "Looking Around",
+    "Shocked", "Surprised", "Sitting Idle", "Crouch To Stand", "Stumble Backwards", "Dodging", "Hit Reaction"]
+
+def mixamo_dir():
+    d = ""
+    try: d = (getattr(prefs(), "mixamo_dir", "") or "").strip()
+    except Exception: pass
+    if not d:
+        try: d = os.path.join(os.path.expanduser(prefs().project_root), "_mixamo")
+        except Exception: d = os.path.expanduser("~/OneDrive/Documents/BlenderProjects/_mixamo")
+    return os.path.expanduser(d)
+
+def _mx_files(sub):
+    root = mixamo_dir(); out = []
+    for d in (os.path.join(root, sub), root):
+        if not os.path.isdir(d): continue
+        for fn in sorted(os.listdir(d)):
+            if fn.lower().endswith(".fbx"):
+                out.append((re.sub(r"[_\-]+", " ", os.path.splitext(fn)[0]).lower().strip(), os.path.join(d, fn)))
+        if out: break
+    return out
+
+def mixamo_moves():
+    root = mixamo_dir(); chars = {p for _, p in _mx_files("characters")} if os.path.isdir(os.path.join(root, "characters")) else set()
+    return [(n, p) for n, p in _mx_files("moves") if p not in chars]
+
+def mixamo_actor(desc, root):
+    """ACTOR: mixamo <name> -> that character FBX (rest pose, no animation), parented to root. False if none."""
+    chars = _mx_files("characters") if os.path.isdir(os.path.join(mixamo_dir(), "characters")) else []
+    if not chars: return False
+    want = [w for w in re.findall(r"[a-z]+", (desc or "").lower()) if w not in ("mixamo", "shoes", "man", "woman")]
+    pick = max(chars, key=lambda np_: sum(w in np_[0] for w in want))[1]
+    before = set(D.objects)
+    bpy.ops.import_scene.fbx(filepath=pick, automatic_bone_orientation=True)
+    new = [o for o in D.objects if o not in before]
+    arm = next((o for o in new if o.type == "ARMATURE"), None)
+    if arm is None:
+        for o in new: D.objects.remove(o, do_unlink=True)
+        return False
+    if arm.animation_data: arm.animation_data.action = None
+    for pb in arm.pose.bones: pb.location = (0, 0, 0); pb.rotation_quaternion = (1, 0, 0, 0); pb.rotation_euler = (0, 0, 0); pb.scale = (1, 1, 1)
+    C = coll("SS_ASSETS")
+    for o in new:
+        for c in list(o.users_collection): c.objects.unlink(o)
+        C.objects.link(o)
+        if o.parent is None: o.parent = root
+    root["ss_mixamo"] = os.path.basename(pick)
+    add_credit({"name": os.path.basename(pick), "author": "Adobe Mixamo", "url": "https://www.mixamo.com", "license": "Mixamo (free to use in projects)"})
+    return True
 
 MIXAMO_TO_CMU = {"hips": "Hips", "spine": "LowerBack", "spine1": "Spine", "spine2": "Spine1", "neck": "Neck", "head": "Head",
                  "headtop_end": "Head_end", "leftshoulder": "LeftShoulder", "leftarm": "LeftArm", "leftforearm": "LeftForeArm",
@@ -9560,6 +9652,7 @@ class SS_PT_main(bpy.types.Panel):
         if len(p.candidates): col.operator("ss.download_assets", icon="IMPORT")
         r = col.row(align=True); r.prop(p, "mixamo_query", text="")
         op = r.operator("ss.mixamo", text="", icon="URL"); op.query = p.mixamo_query
+        col.operator("ss.mixamo_pack", text="Mixamo library check", icon="ARMATURE_DATA")
         r.operator("ss.import_latest_fbx", text="", icon="ARMATURE_DATA")
         col.operator("ss.build", icon="SCENE")
         r = col.row(align=True); r.operator("ss.check", icon="CHECKMARK")
@@ -9591,6 +9684,8 @@ class SS_Prefs(bpy.types.AddonPreferences):
     gemini_model: StringProperty(name="Gemini model", default="gemini-flash-latest")
     sketchfab_token: StringProperty(name="Sketchfab token", subtype="PASSWORD")
     project_root: StringProperty(name="Projects folder", subtype="DIR_PATH", default="~/OneDrive/Documents/BlenderProjects")
+    mixamo_dir: StringProperty(name="Mixamo folder", subtype="DIR_PATH", default="",
+                               description="Isme characters/ (With Skin) aur moves/ (Without Skin) - khaali = Projects/_mixamo")
     tex_res: EnumProperty(name="Texture size", items=[("1k", "1K (fast)", ""), ("2k", "2K", ""), ("4k", "4K (heavy)", "")], default="2k")
     def draw(self, ctx):
         L = self.layout
@@ -9598,10 +9693,10 @@ class SS_Prefs(bpy.types.AddonPreferences):
         if self.ai_provider == "OLLAMA": L.prop(self, "ollama_url"); L.prop(self, "ollama_model")
         else: L.prop(self, "gemini_key"); L.prop(self, "gemini_model")
         L.operator("ss.test_ai")
-        L.prop(self, "sketchfab_token"); L.prop(self, "project_root"); L.prop(self, "tex_res")
+        L.prop(self, "sketchfab_token"); L.prop(self, "project_root"); L.prop(self, "mixamo_dir"); L.prop(self, "tex_res")
 
 CLASSES = (SS_Candidate, SS_Props, SS_Prefs, SS_OT_plan, SS_OT_new_script, SS_OT_read_script, SS_OT_find_assets,
-           SS_OT_download_assets, SS_OT_mixamo, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
+           SS_OT_download_assets, SS_OT_mixamo, SS_OT_mixamo_pack, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
            SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_screenplay, SS_OT_motion_shot, SS_OT_mixamo_apply, SS_OT_open_text, SS_OT_test_ai, SS_PT_edit, SS_PT_main)
 
 @bpy.app.handlers.persistent
