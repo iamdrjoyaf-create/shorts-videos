@@ -37,6 +37,15 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 Iske liye ek free AI chahiye: Gemini API key (Preferences > Shorts Studio), ya laptop pe Ollama.
 
 
+## Naya in 2.26 - "Zack pass" (asli Zack D Films videos naap ke)
+- 13 Zack videos (12 min) har second dekhe aur naape: brightness 0.39, gehre kaale, saturation 0.45, camera hamesha hilta.
+  Hamari purani video: 0.58 / fika (0.19) / static. Ab har video pe **Zack pass** chalta hai:
+- Look: AgX Punchy, saturation 1.38, din me haze band, glare sirf asli chamak pe.
+- Camera: handheld (lens shift, kisi bhi Track-To ke saath), har shot me push-in, har doosre cut pe whip pan.
+- `fx_speedlines` (gire/tez shot pe hawa ki white lakeerein), `fx_gauge` (Zack jaisa dial, needle kahani ke saath), `zack_measure` / `zack_label`
+  (bold label + shadow, hamesha camera ki taraf).
+- Roof kit: low-angle hero, asli POV (joote edge pe, neeche 10 manzil), face-cam scream, flip upar se, speed dial, neeche dekhti bheed.
+
 ## Naya in 2.25
 
 - **Long take (science):** `STYLE: long_take` (skin / khoon ki nali / body ke andar wale topics me khud on). Ek chalti camera, 30 s me 1-2 cut. `{take:new}` = yahan cut.

@@ -17,7 +17,7 @@ Isme poori kahani hai: app kya hai, kahan rakha hai, kaise install/test hota hai
 - Kaam: title/topic do → research → script → har second ki shot-list → Blender me 3D animation (Zack D Films jaisa vertical YouTube Short, 1080x1920, 30 fps) → voiceover ka text.
 - Code: is repo me `shorts_studio/__init__.py` (ek hi badi file) + `blender_manifest.toml`.
 - Ready zip: `release/shorts_studio-<version>.zip` (Blender > Preferences > Get Extensions > ⌄ > Install from Disk).
-- Abhi ka version: **2.25.0** (laptop ke Blender me install ho chuka hai).
+- Abhi ka version: **2.26.0** (laptop ke Blender me install ho chuka hai).
 
 ## 2. User ke niyam (zaroor maano)
 - Jawab **Hinglish** me.
@@ -152,3 +152,17 @@ Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi ban
 - Code `dev` branch pe push karke Blender seedha GitHub raw (commit SHA) se uthata hai: `_ss_sync\ss_helpers.py` me
   `ss_install(sha)`, `ss_build(script)`, `snapfile(...)` (viewport offscreen draw, render nahi). `world=True` bhaari scene pe crash kar sakta hai.
 - MCP 140 s pe timeout: lambe kaam `bpy.app.timers` se chalao aur baad me result padho.
+
+## 13. 2.26.0 (7 Dec 2026) - Zack pass, user ne 2.25 umbrella video ko 0/10 diya
+- User ne 12 min ki Zack compilation di. Har second dekha (25 contact sheets) + 10 fps pe naapa:
+  Zack: brightness 0.39, p5 kaala 0.024, saturation 0.45, motion 14.5, median shot 3.5 s.
+  Hamari 2.25 render: 0.58 / 0.075 / 0.19 / 5.1 -> fiki, haze, static. Cut speed lagbhag barabar thi (3.1 s).
+- Zack grammar jo dikha: wide-angle (16-20mm) close-ups, low angle hero, POV (haath/joote), top-down, macro, whip pan + motion blur,
+  gehra neela aasmaan, white measure lines + bold label, dial/gauge, red circle, x-ray cutaway, chehre "real se zyada" (eyes/jaw).
+- Code: `ZACK` dict, `zack_pass` (block_mood ke baad), `zack_look`, `zack_camera_energy` (shift_x/y noise, lens push, whip),
+  `_active_cam_proxy` (SS_ACTIVE_CAM markers follow karta hai), `zack_label`, `zack_measure`, `fx_speedlines`, `fx_gauge`, `ZACK_POST` list.
+- auto_check `ss_pov` cameras ko skip karta hai (pehle POV camera ko 33 m door phenk deta tha).
+- Roof kit: naya camera table, fill light, matte facade, onlookers (`CROWD: 6 | watch`), face shape keys slider_max 1.6.
+- Umbrella video dobara bani, 10/10 shot viewport (world on) me dekhe, SS_EDIT pe save. Render nahi kiya.
+- Abhi bhi Zack tak nahi: MakeHuman chehre (Zack ke custom sculpt nahi), buildings procedural boxes (Zack ke detailed sets nahi),
+  bheed ke log ek jaise, x-ray/cutaway aur red-circle callout is video me nahi lage.
