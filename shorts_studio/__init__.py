@@ -3771,7 +3771,7 @@ def _day_facade():
     br.inputs["Mortar"].default_value = (0.62, 0.58, 0.52, 1); lk(cmb.outputs[0], br.inputs["Vector"])
     lk(br.outputs["Color"], b.inputs["Base Color"])
     _sock(b, ["Specular IOR Level", "Specular"], 0.25)                 # no hot sun blob on the wall
-    rr = nt.nodes.new("ShaderNodeMapRange"); rr.inputs["To Min"].default_value = 0.85; rr.inputs["To Max"].default_value = 0.08
+    rr = nt.nodes.new("ShaderNodeMapRange"); rr.inputs["To Min"].default_value = 0.85; rr.inputs["To Max"].default_value = 0.24
     lk(br.outputs["Fac"], rr.inputs["Value"]); lk(rr.outputs[0], b.inputs["Roughness"])          # glass windows shiny, concrete matte
     return m
 
