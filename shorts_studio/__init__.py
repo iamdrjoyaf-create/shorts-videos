@@ -5592,7 +5592,7 @@ def auto_check(fix=True, passes=3):
                 if not inside:
                     issues.append((m.name, "f%d hero frame se bahar" % fr, cam, "far")); break
                 area = (max(q.x for q in inside) - min(q.x for q in inside)) * (max(q.y for q in inside) - min(q.y for q in inside))
-                if area < 0.02 and len(inside) > 0.9 * len(front):
+                if area < 0.02 and len(inside) > 0.9 * len(front) and not any(c_.get("ss_wide_ok") for c_ in _lt_group(cam)):
                     issues.append((m.name, "f%d hero bahut chhota (%.0f%%)" % (fr, area * 100), cam, "far")); break
                 if ground and float(pts[:, 2].min()) < gz - 0.3 * thin and "SS_Slither" not in objs[0].modifiers:
                     issues.append((m.name, "f%d hero zameen mein dhansa" % fr, None, "sunk")); break
@@ -7084,7 +7084,7 @@ def _reentry_capsule(C, frames, heroes):
         sh.scale = (1.25 * s_, 1.25 * s_, 0.75 * s_); sh.keyframe_insert("scale", frame=f)
         tr.scale = (0.9 * s_, 0.9 * s_, 3.2 * s_); tr.keyframe_insert("scale", frame=f)
     for i_ in range(3): _noise_on(cap, "rotation_euler", i_, 0.025, 3.0, 1, frames, i_ * 11.0)
-    gl = D.lights.new("SS_PlasmaGlow", "POINT"); gl.energy = 4000; gl.color = (1.0, 0.45, 0.15); gl.shadow_soft_size = 1.0
+    gl = D.lights.new("SS_PlasmaGlow", "POINT"); gl.energy = 250; gl.color = (1.0, 0.45, 0.15); gl.shadow_soft_size = 1.0
     go = D.objects.new("SS_PlasmaGlow", gl); C.objects.link(go); go.parent = cap; go.location = (0, 0, -1.6)
     heroes.insert(0, ("capsule", "hero", root, 2.2))
 
@@ -7103,6 +7103,7 @@ def kit_space_cams(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, fra
         def off(dd, a): return (dd * math.cos(el) * math.cos(a), dd * math.cos(el) * math.sin(a), dd * math.sin(el))
         _reaim_cam(cams[i], hero, (off(d, az), off(d * (1.35 if last else 0.85), az + math.radians(12))), sf[i][0], sf[i][1], lens=28 if last else 38)
         cams[i].data.dof.aperture_fstop = 8.0
+        if last: cams[i]["ss_wide_ok"] = True
 
 EXTRAS.append(("space_cams", kit_space_cams))
 
