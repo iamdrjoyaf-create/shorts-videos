@@ -3906,9 +3906,9 @@ def block_hook_roof(hook, actor_root, actor_h, sf, frames):
             actor_root.matrix_world = man.matrix_world @ Mw
     # umbrella held over the head with both hands (man-local: +X forward, +Y left)
     umb, can = _umbrella("SS_RJ_Umbrella", C)
-    umb.parent = man; umb.location = (0.12, 0.0, H - 0.12)
+    umb.parent = man; umb.location = (0.1, 0.0, H + 0.02)            # both hands above the head, the face stays clear
     big, bcan = _umbrella("SS_RJ_BigUmbrella", C, R=2.0)
-    big.parent = man; big.location = (0.12, 0.0, H - 0.12); big.scale = (0, 0, 0)
+    big.parent = man; big.location = (0.1, 0.0, H + 0.02); big.scale = (0, 0, 0)
     tgt("umb", O, can); T["umb"].parent = can; T["umb"].matrix_parent_inverse = Matrix.Identity(4); T["umb"].location = (0, 0, 0.8)
     if arm and bm_:
         def empty(nm, loc, par):
@@ -3990,7 +3990,9 @@ def _roof_animate(segs, frames):
     if ms:
         bar = _measure_bar("SS_RJ_Size", C, 1.7, "1.7 m", umb, 0.7); key_visibility(bar, [(ms[0], ms[1] + 1)], True)
         for o in bar.children_recursive: key_visibility(o, [(ms[0], ms[1] + 1)], True)
-    bar2 = _measure_bar("SS_RJ_Size4", C, 4.0 / 2.35, "4 m", big, 0.7)        # inside the big umbrella (scaled x2.35)
+    bar2 = _measure_bar("SS_RJ_Size4", C, 4.0, "4 m", big, 0.18)              # across the rim of the 4 m umbrella
+    for o in bar2.children:
+        if o.type == "FONT": o.location = (0, 0, -0.22)
     for o in [bar2] + list(bar2.children_recursive): key_visibility(o, [(g0 + 6, frames + 1)], True)
     # body: real mocap on the legs / back (arms stay on the umbrella through IK)
     if arm and bm:
