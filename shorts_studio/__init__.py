@@ -3998,7 +3998,7 @@ def _roof_animate(segs, frames):
     if ms:                                                               # clean Zack callout across the rim, label under it
         bar = zack_measure("SS_RJ_Size", C, 1.7, "1.7 m", umb, (0, 0, 0.64), label_size=0.24, below=True)
         for o in [bar] + list(bar.children_recursive): key_visibility(o, [(ms[0], ms[1] + 1)], True)
-    bar2 = zack_measure("SS_RJ_Size4", C, 4.0, "4 m", big, (0, 0, 0.2), label_size=0.5, below=True)
+    bar2 = zack_measure("SS_RJ_Size4", C, 4.0, "4 m", big, (0, 0, 0.2), label_size=0.5, below=True, label_x=1.25)   # beside him, not behind him
     for o in [bar2] + list(bar2.children_recursive): key_visibility(o, [(g0 + 6, frames + 1)], True)
     # body: real mocap on the legs / back (arms stay on the umbrella through IK)
     if arm and bm:
@@ -4045,7 +4045,7 @@ def roof_camera(i, fx, f0, f1, alt=False):
            "rfall":  ("face", 16, (0.32, -0.9, -0.55), (0.28, -0.78, -0.48)),       # face-cam falling with him, screaming
            "rsize":  ("man", 20, (1.5, -3.3, -1.3), (1.3, -2.9, -1.1)),             # whole man + umbrella + the 1.7 m line
            "rflip":  ("umb", 26, (1.5, -1.7, 1.1), (1.25, -1.45, 0.9)),             # above-side: the canopy turns into a bowl
-           "rfast":  ("man", 18, (0.35, -0.55, 2.5), (0.3, -0.45, 2.0)),            # top-down past him: the street rushes up
+           "rfast":  ("man", 18, (1.15, -1.05, 0.95), (0.95, -0.9, 0.8)),           # beside his head, looking down him at the street rushing up
            "rfreeze": ("man", 24, None, None),
            "rgiant": ("man", 22, (5.5, -9.0, -1.2), (4.2, -7.0, -1.6))}
     if alt and x_ == "rgiant": tab["rgiant"] = ("man", 18, (1.2, -2.2, -1.5), (0.9, -1.8, -1.3))   # low, under him as he touches down
@@ -4060,7 +4060,7 @@ def roof_camera(i, fx, f0, f1, alt=False):
         for f, off in ((f0, (0.06, -0.16, H_ * 0.93)), (f1, (0.08, -0.34, H_ * 0.9))):   # his own eyes, leaning out over the edge
             cam.location = ed + __import__("mathutils").Vector(off); cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["street"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
-        cam.data.dof.use_dof = False
+        cam.data.dof.use_dof = False; cam["ss_pov"] = True
     elif x_ == "rfreeze":
         cam.animation_data_clear()
         for k in range(9):
@@ -4086,7 +4086,7 @@ def _roof_zack_post(s, plan, sf, cams, grp):
         f0, f1, _ = sf[i]
         if x_ in ("rfall", "rflip"): fx_speedlines(cam, f0, f1, travel=(0, 1), n=26, seed=i)
         elif x_ == "rfast":
-            fx_speedlines(cam, f0, f1, travel=None, n=30, seed=i)
+            fx_speedlines(cam, f0, f1, travel=(0, 1), n=30, seed=i)
             fr = sorted(curve)
             if fr:
                 vals = {}
@@ -5933,7 +5933,7 @@ def auto_check(fix=True, passes=3):
                     issues.append((m.name, "f%d camera zameen ke neeche" % fr, cam, "low")); break
                 ctgt = next((cn.target for cn in cam.constraints if cn.type == "COPY_LOCATION" and cn.target), None)
                 if ctgt is not None and ctgt.name.startswith(("SS_FOCUS", "SS_GHOST")): continue
-                if cam.get("ss_lt_focus"): continue
+                if cam.get("ss_lt_focus") or cam.get("ss_pov"): continue     # POV = the camera IS his eyes
                 vis = _visible_twins(objs)
                 pts = _sample_points(vis) if vis else None
                 if pts is None or not len(pts): continue
@@ -6856,7 +6856,7 @@ def zack_label(name, C, text, size, parent=None, loc=(0, 0, 0), col=(1, 1, 1)):
     _face_cam(root, s)
     return root
 
-def zack_measure(name, C, length, label, parent, loc, vertical=False, label_size=None, below=False):
+def zack_measure(name, C, length, label, parent, loc, vertical=False, label_size=None, below=False, label_x=0.0):
     """Zack size callout: thin white line with end ticks across the thing + big bold label. Line keeps facing the camera."""
     s = bpy.context.scene; m = _emit_mat("SS_ZackWhite", (1, 1, 1), 2.2)
     root = D.objects.new(name, None); C.objects.link(root); root.parent = parent; root.location = loc
@@ -6873,7 +6873,7 @@ def zack_measure(name, C, length, label, parent, loc, vertical=False, label_size
         c = turn.constraints.new("LOCKED_TRACK"); c.name = "SS_face"; c.target = _active_cam_proxy(s)
         c.lock_axis = "LOCK_Z"; c.track_axis = "TRACK_NEGATIVE_Y"
     ls = label_size or max(0.16, 0.13 * length)
-    lab = zack_label(name + "_Lbl", C, label, ls, parent=root, loc=((0, 0, (-1.15 if below else 0.95) * ls) if not vertical else (ls * 1.6, 0, 0)))
+    lab = zack_label(name + "_Lbl", C, label, ls, parent=turn, loc=((label_x, 0, (-1.15 if below else 0.95) * ls) if not vertical else (ls * 1.6, 0, 0)))
     return root
 
 def fx_speedlines(cam, f0, f1, travel=(0.0, 1.0), n=30, seed=0, depth=(1.2, 5.0), keep_center=0.38):
@@ -7162,8 +7162,8 @@ def kit_crowd(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, 
         ed = HOOK["edge"]; land = Vector((ed.x, ed.y - 3.2, HOOK["O"].z)); spots = []
         for i, rt in enumerate(people):
             for _try in range(40):
-                a = rnd.uniform(math.radians(200), math.radians(340)); r = rnd.uniform(3.6, 7.5)
-                p = land + Vector((math.cos(a) * r * 1.4, math.sin(a) * r * 0.55 - 1.0, 0))
+                a = rnd.uniform(math.radians(15), math.radians(165)); r = rnd.uniform(2.4, 5.5)   # between the landing spot and the building
+                p = land + Vector((math.cos(a) * r * 1.3, math.sin(a) * r * 0.5, 0)); p.y = min(p.y, ed.y - 0.9)
                 if all((p - q).length > 0.9 for q in spots): break
             spots.append(p); p.z = HOOK["O"].z + 0.12; rt.location = p
             arm, meshes = _human_parts(rt); bm = _bone_map(arm)
