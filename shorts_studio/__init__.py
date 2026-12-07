@@ -1059,15 +1059,22 @@ def _num(v, default):
 
 def parse_script(text, p):
     meta = {"topic": p.topic, "template": p.template, "env": "", "hero": None, "props": [], "inside": [], "title": "",
-            "hook": None, "actor": None}
+            "hook": None, "actor": None, "style": "", "mood": "", "crowd": None, "set": "", "space": ""}
     body = []
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"): continue
-        m = re.match(r"^(TOPIC|TEMPLATE|ENV|HERO|PROP|INSIDE|TITLE|HOOK|ACTOR)\s*:\s*(.*)$", line, re.I)
+        m = re.match(r"^(TOPIC|TEMPLATE|ENV|HERO|PROP|INSIDE|TITLE|HOOK|ACTOR|STYLE|MOOD|CROWD|SET|SPACE)\s*:\s*(.*)$", line, re.I)
         if m:
             k, v = m.group(1).upper(), m.group(2).strip()
             if k == "TOPIC": meta["topic"] = v
+            elif k == "STYLE": meta["style"] = "long_take" if re.search(r"long|take|lambi", v, re.I) else ("cuts" if v else "")
+            elif k == "MOOD": meta["mood"] = v.lower() if v.lower() in MOODS else ""
+            elif k == "CROWD":
+                parts = [x.strip() for x in v.split("|")]
+                meta["crowd"] = {"n": int(_num(parts[0], 6)) if parts and parts[0] else 6, "action": parts[1] if len(parts) > 1 else "cheer"}
+            elif k == "SET": meta["set"] = v.lower() if v.lower() in SETS else ""
+            elif k == "SPACE": meta["space"] = v.lower() if v.lower() in SPACE_KINDS else ""
             elif k == "TEMPLATE": meta["template"] = v if v in TEMPLATES else meta["template"]
             elif k == "ENV": meta["env"] = v if v in ENVS else ""
             elif k == "TITLE": meta["title"] = v
@@ -1191,7 +1198,8 @@ def plan_from_script(text, p):
             shots[-1]["end"] = round(t + dur, 2); shots[-1]["narration"] += " " + clean; shots[-1]["action"] = shots[-1]["narration"]
             t += dur; continue                       # keep the rest of a hook sentence on the same (human) shot
         shots.append({"start": round(t, 2), "end": round(t + dur, 2), "camera": cam,
-                      "subject": hero["search"] if hero else "", "action": clean, "narration": clean, "fx": fx})
+                      "subject": hero["search"] if hero else "", "action": clean, "narration": clean, "fx": fx,
+                      "newtake": str(tags.get("take", "")).lower() in ("new", "cut", "naya")})
         t += dur; prev = cam
     if tpl.get("xray_mid") and len(shots) >= 4 and not any("xray" in sh["fx"] for sh in shots):
         mid = shots[len(shots) // 2]; mid["fx"].append("xray"); mid["camera"] = "macro_orbit"
@@ -1220,7 +1228,9 @@ def plan_from_script(text, p):
     stop = {"what", "happens", "does", "with", "your", "this", "that", "into", "when", "how", "why", "from"}
     words = [w for w in re.findall(r"[a-z]+", topic.lower()) if len(w) > 3 and w not in stop]
     used = sorted({f for sh in shots for f in sh["fx"]})
-    return {
+    style = meta["style"]
+    long_take_on = style == "long_take" or (style == "" and (env in ("skin_section", "blood_vessel") or meta["template"] == "inside_body"))
+    return {"long_take": long_take_on, "mood": meta["mood"], "crowd": meta["crowd"], "set": meta["set"], "space": meta["space"],
         "project_name": slug(topic), "template": meta["template"], "titles": make_titles(topic, meta["title"]),
         "hooks": [TAG_RE.sub("", sents[0]).strip(), "Open on an extreme macro of the %s" % (hero["search"] if hero else "subject"),
                   "Start mid-action with fast camera push-in"],
@@ -4977,10 +4987,11 @@ def fx_glow(f0, f1, c, s):
         ld.energy = peak * (1.0 if k % 2 == 0 else 0.45); ld.keyframe_insert("energy", frame=fr); k += 1
     ld.energy = 0; ld.keyframe_insert("energy", frame=f1 + 2)
 
-def cam_noise(cam, strength, scale, f0=None, f1=None):
+def cam_noise(cam, strength, scale, f0=None, f1=None, phase=None):
     for fc in fcurves(cam):
         if fc.data_path != "location": continue
-        m = fc.modifiers.new("NOISE"); m.strength = strength; m.scale = scale; m.phase = random.uniform(0, 100)
+        m = fc.modifiers.new("NOISE"); m.strength = strength; m.scale = scale
+        m.phase = random.uniform(0, 100) if phase is None else phase + 13.0 * fc.array_index
         if f0 is not None and f1 > f0:
             m.use_restricted_range = True; m.frame_start = f0; m.frame_end = f1
             m.blend_in = min(2, (f1 - f0) / 2); m.blend_out = min(8, (f1 - f0) / 2)
@@ -5169,8 +5180,160 @@ def polish(cams, cam_size, hero, punch_frames):
         o.location = (hero.location.x - 1.1 * cam_size, hero.location.y + 1.4 * cam_size, hero.location.z + 0.9 * cam_size)
         tr = o.constraints.new("TRACK_TO"); tr.target = hero; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
     if p.handheld:
-        for c in cams: cam_noise(c, 0.004 * cam_size, 28)
+        for c in cams:
+            if "ss_lt" in c: cam_noise(c, 0.004 * cam_size, 28, phase=17.0 + 31.0 * int(c["ss_lt"]))   # same noise on every camera of a take = no seam
+            else: cam_noise(c, 0.004 * cam_size, 28)
     for cam, f0 in punch_frames: fx_punch(cam, f0)
+
+# ---------------- LONG TAKE (v2.25): Zack science style - one camera that never cuts, only 1-2 hard cuts per video ----------------
+# Every shot keeps its own camera object (editor, checks and shot-list keep working), but all cameras of a "take" ride ONE
+# smooth path: at the frame where shot k ends and shot k+1 begins, both cameras are in exactly the same place, looking at
+# the same point with the same lens -> the cut is invisible. The path goes through each shot's own framing (its middle),
+# so every sentence still gets its picture; the camera glides between them.
+LT_SCIENCE_KITS = ("touch_pain", "sleep_pain", "transfusion")
+
+def _lt_w(cam, f):
+    """How much a per-shot edit may move this camera at frame f: 1 in the middle of the shot, 0 at a joint with the next
+    / previous shot of the same take (so an edit never breaks the seamless joint)."""
+    if "ss_lt" not in cam: return 1.0
+    a, b = float(cam["ss_lt_f0"]), float(cam["ss_lt_f1"]); r = max(3.0, (b - a) * 0.22)
+    wa = 1.0 if not cam.get("ss_lt_in") else (f - a) / r
+    wb = 1.0 if not cam.get("ss_lt_out") else (b - f) / r
+    return max(0.0, min(1.0, wa, wb))
+
+def _cam_pose(s, cam, f):
+    s.frame_set(f)
+    M = cam.matrix_world; pos = M.translation.copy()
+    tr = next((c.target for c in cam.constraints if c.type in ("TRACK_TO", "DAMPED_TRACK") and c.target and c.influence > 0.5), None)
+    if tr is not None: aim = tr.matrix_world.translation.copy()
+    else:
+        from mathutils import Vector
+        aim = pos + (M.to_3x3() @ Vector((0, 0, -1))) * max(0.3, cam.data.dof.focus_distance or 2.0)
+    return pos, aim, float(cam.data.lens)
+
+def _hermite(ts, ps, t):
+    """Smooth curve through (ts[i], ps[i]) - floats or Vectors. Catmull-Rom tangents for uneven times."""
+    n = len(ts)
+    if n == 1 or t <= ts[0]: return ps[0]
+    if t >= ts[-1]: return ps[-1]
+    k = max(i for i in range(n - 1) if ts[i] <= t)
+    def m(i):
+        if i == 0: return (ps[1] - ps[0]) / (ts[1] - ts[0])
+        if i == n - 1: return (ps[-1] - ps[-2]) / (ts[-1] - ts[-2])
+        return (ps[i + 1] - ps[i - 1]) / (ts[i + 1] - ts[i - 1])
+    h = ts[k + 1] - ts[k]; u = (t - ts[k]) / h; u2, u3 = u * u, u * u * u
+    return (2 * u3 - 3 * u2 + 1) * ps[k] + (u3 - 2 * u2 + u) * h * m(k) + (-2 * u3 + 3 * u2) * ps[k + 1] + (u3 - u2) * h * m(k + 1)
+
+def lt_segments(plan, shots, sf, grp):
+    """Which shots ride one camera. A hard cut happens: at the first shot, when the kind of shot changes (person hook ->
+    inside the skin), on {take:new}, at a ready story kit, and once in the middle of a take longer than ~16 s."""
+    if not plan.get("long_take"): return []
+    kit = (plan.get("hook") or {}).get("type", "")
+    segs, cur = [], []
+    for i in range(len(shots)):
+        g = grp[i]
+        ok = g in ("skin", "norm") or (g == "hook" and kit in LT_SCIENCE_KITS)
+        new = (not cur) or g != grp[cur[-1]] or shots[i].get("newtake") or not ok
+        if new and cur: segs.append(cur); cur = []
+        if ok: cur.append(i)
+        elif cur: segs.append(cur); cur = []
+    if cur: segs.append(cur)
+    out = []
+    for sg in segs:
+        dur = (sf[sg[-1]][1] - sf[sg[0]][0]) / 30.0
+        if dur > 16.0 and len(sg) >= 6:                       # Zack: ~2 cuts in 30 s, so one extra cut in a long take
+            mid_t = (sf[sg[0]][0] + sf[sg[-1]][1]) / 2.0
+            j = min(range(2, len(sg) - 2), key=lambda q: abs(sf[sg[q]][0] - mid_t) - (12 if any(x in ("xray", "flash", "zoomin") for x in sf[sg[q]][2]) else 0))
+            out += [sg[:j], sg[j:]]
+        else: out.append(sg)
+    return [sg for sg in out if len(sg) >= 2]
+
+def lt_stitch(s, seg, sid, sf, cams, ends, dive=None):
+    """Re-animate the cameras of one take along a single smooth path. ends[i] = last frame of shot i."""
+    from mathutils import Vector
+    anchors = []                                                 # (frame, pos, aim, lens)
+    for n_, i in enumerate(seg):
+        cam = cams[i]; f0, f1 = sf[i][0], ends[i]
+        mid = (f0 + f1) // 2
+        a0, am, a1 = _cam_pose(s, cam, f0), _cam_pose(s, cam, mid), _cam_pose(s, cam, f1)
+        lens_moves = abs(a1[2] - a0[2]) > 0.25 * min(a0[2], a1[2])
+        if n_ == 0:
+            if dive is not None: anchors.append((f0, dive[0], dive[1], a0[2] * 0.8))
+            else: anchors.append((f0, *a0))
+        elif lens_moves: anchors.append((f0 + 1, *a0))
+        if (f1 - f0) > 72 and not lens_moves:                    # long shot: keep its own slow move
+            anchors.append((f0 + (f1 - f0) // 4, *_cam_pose(s, cam, f0 + (f1 - f0) // 4)))
+            anchors.append((f1 - (f1 - f0) // 4, *_cam_pose(s, cam, f1 - (f1 - f0) // 4)))
+        elif not (n_ == 0 and dive is None and (f1 - f0) < 24): anchors.append((mid, *am))
+        if n_ == len(seg) - 1 or lens_moves: anchors.append((f1, *a1))
+    anchors.sort(key=lambda a: a[0]); clean = []
+    for a in anchors:
+        if clean and a[0] - clean[-1][0] < 4: clean[-1] = a
+        else: clean.append(a)
+    ts = [float(a[0]) for a in clean]; P = [a[1] for a in clean]; A = [a[2] for a in clean]; Ls = [a[3] for a in clean]
+    for k_, i in enumerate(seg):
+        cam = cams[i]; f0, f1 = sf[i][0], ends[i]
+        shakes = []                                              # keep "shake" FX that was on this camera
+        for fc in fcurves(cam):
+            if fc.data_path == "location":
+                for md in fc.modifiers:
+                    if md.type == "NOISE" and md.use_restricted_range:
+                        shakes.append((fc.array_index, md.strength, md.scale, md.frame_start, md.frame_end, md.blend_in, md.blend_out))
+        cam.animation_data_clear(); cam.constraints.clear()
+        if cam.data.animation_data: cam.data.animation_data_clear()
+        aim = D.objects.get("SS_AIM_%02d" % (i + 1)) or D.objects.new("SS_AIM_%02d" % (i + 1), None)
+        if aim.name not in coll("SS_CAMERAS").objects: coll("SS_CAMERAS").objects.link(aim)
+        aim.animation_data_clear(); aim.empty_display_size = 0.05
+        cl = cam.constraints.new("COPY_LOCATION"); cl.target = aim; cl.use_offset = True
+        tr = cam.constraints.new("TRACK_TO"); tr.target = aim; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+        cam.data.dof.use_dof = True; cam.data.dof.focus_object = aim
+        frs = list(range(f0, f1 + 1, 2))
+        if frs[-1] != f1: frs.append(f1)
+        lo, hi = max(1, f0 - 2), f1 + 2                          # one key either side: the joint frames match exactly
+        frs = sorted(set([lo] + frs + [hi]))
+        for f in frs:
+            p_, a_ = _hermite(ts, P, f), _hermite(ts, A, f)
+            aim.location = a_; aim.keyframe_insert("location", frame=f)
+            cam.location = p_ - a_; cam.keyframe_insert("location", frame=f)
+            cam.data.lens = max(12.0, float(_hermite(ts, Ls, f))); cam.data.keyframe_insert("lens", frame=f)
+        set_interp(cam, "LINEAR"); set_interp(aim, "LINEAR"); set_interp(cam.data, "LINEAR")
+        for ax, st_, sc_, fa, fb, bi, bo in shakes:
+            fc = next((c for c in fcurves(cam) if c.data_path == "location" and c.array_index == ax), None)
+            if fc:
+                md = fc.modifiers.new("NOISE"); md.strength, md.scale = st_, sc_
+                md.use_restricted_range = True; md.frame_start, md.frame_end, md.blend_in, md.blend_out = fa, fb, bi, bo
+        cam["ss_lt"] = sid; cam["ss_lt_f0"] = f0; cam["ss_lt_f1"] = f1
+        cam["ss_lt_in"] = k_ > 0; cam["ss_lt_out"] = k_ < len(seg) - 1
+    return len(clean)
+
+def long_take(s, plan, shots, sf, cams, grp):
+    """Returns the set of shot indices that start WITHOUT a visible cut (inside a take)."""
+    segs = lt_segments(plan, shots, sf, grp)
+    if not segs: return set(), []
+    ends = [(sf[i + 1][0] - 1) if i + 1 < len(sf) else sf[i][1] for i in range(len(sf))]
+    inner = set(); info = []
+    for sid, seg in enumerate(segs):
+        dive = None
+        if grp[seg[0]] == "skin" and SKIN.get("ready"):           # Zack: start on the skin surface, then glide down into the cut
+            from mathutils import Vector
+            sx, zt = SKIN["sx"], SKIN["zt"]
+            dive = (Vector((sx + 0.35, -0.55, zt + 2.6)), Vector((sx, 0.6, zt)))
+        try:
+            n = lt_stitch(s, seg, sid, sf, cams, ends, dive)
+            inner.update(seg[1:]); info.append((seg[0] + 1, seg[-1] + 1, n))
+        except Exception as e: print("long take failed", seg, e); traceback.print_exc()
+    if SKIN.get("ready"):                                        # never let the path dip behind the cut face of the skin block
+        for i in inner | {sg[0] for sg in segs}:
+            if grp[i] != "skin": continue
+            aim = D.objects.get("SS_AIM_%02d" % (i + 1)); cam = cams[i]
+            fa = {c.array_index: c for c in fcurves(aim) if c.data_path == "location"}
+            fc = {c.array_index: c for c in fcurves(cam) if c.data_path == "location"}
+            if 1 in fa and 1 in fc and 2 in fa and 2 in fc:
+                for kc, ka, kz, kaz in zip(fc[1].keyframe_points, fa[1].keyframe_points, fc[2].keyframe_points, fa[2].keyframe_points):
+                    wy = kc.co[1] + ka.co[1]; wz = kz.co[1] + kaz.co[1]
+                    if wy > -0.45 and wz < SKIN["zt"] + 0.35: kc.co[1] = -0.45 - ka.co[1]
+                fc[1].update()
+    return inner, info
 
 # --------------------------------------------------------------------------------------
 # 6) AUTO CHECK (bina AI "screenshot dekhna"): har shot ke 3 frame check + auto fix
@@ -5180,13 +5343,15 @@ def _scale_cam(cam, k):
     for fc in fcurves(cam):
         if fc.data_path != "location": continue
         for kp in fc.keyframe_points:
-            kp.co[1] *= k; kp.handle_left[1] *= k; kp.handle_right[1] *= k
+            kk = 1.0 + (k - 1.0) * _lt_w(cam, kp.co[0])          # long take: joints with the next shot stay put
+            kp.co[1] *= kk; kp.handle_left[1] *= kk; kp.handle_right[1] *= kk
 
 def _raise_cam(cam, dz):
     for fc in fcurves(cam):
         if fc.data_path == "location" and fc.array_index == 2:
             for kp in fc.keyframe_points:
-                kp.co[1] += dz; kp.handle_left[1] += dz; kp.handle_right[1] += dz
+                d_ = dz * _lt_w(cam, kp.co[0])
+                kp.co[1] += d_; kp.handle_left[1] += d_; kp.handle_right[1] += d_
 
 def _visible_twins(objs):
     """During x-ray shots the real mesh is hidden and its XR_ copy is shown: measure whatever is visible."""
@@ -5883,6 +6048,226 @@ def run_ui(fn, *a):
         with bpy.context.temp_override(**ov): return fn(*a)
     return fn(*a)
 
+# ---------------- GLOW FX (v2.25): glowing particles (pus / germs / energy) + glowing arrows (pressure / force), any scene ----------------
+GLOW_COLORS = {"pus": (1.0, 0.86, 0.18), "germ": (0.45, 1.0, 0.2), "bacteria": (0.45, 1.0, 0.2), "energy": (0.55, 0.8, 1.0),
+               "electr": (0.55, 0.8, 1.0), "heat": (1.0, 0.45, 0.1), "oxygen": (0.4, 0.75, 1.0), "sugar": (1.0, 0.95, 0.7)}
+
+def _glow_mat(name, col, strength):
+    m = principled_mat(name, col, rough=0.4, emit=col, emit_strength=strength)
+    return m
+
+def _arrow3d_mesh(name="SS_Arrow3D"):
+    """Fat arrow (shaft + head) in the XZ plane pointing +Z, 0.12 thick, rounded - reads from any angle."""
+    import bmesh
+    me = D.meshes.get(name)
+    if me: return me
+    bm = bmesh.new()
+    pts = [(-0.11, -0.5), (0.11, -0.5), (0.11, 0.12), (0.27, 0.12), (0.0, 0.5), (-0.27, 0.12), (-0.11, 0.12)]
+    vs = [bm.verts.new((x, -0.06, z)) for x, z in pts]; f = bm.faces.new(vs)
+    ex = bmesh.ops.extrude_face_region(bm, geom=[f]); vv = [e for e in ex["geom"] if isinstance(e, bmesh.types.BMVert)]
+    bmesh.ops.translate(bm, verts=vv, vec=(0, 0.12, 0)); bm.normal_update()
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    return me
+
+def _fx_words_color(text):
+    low = (text or "").lower()
+    return next((c for k, c in GLOW_COLORS.items() if k in low), (1.0, 0.9, 0.3))
+
+def fx_glowdots(f0, f1, c, s, cam=None, text=""):
+    """A cloud of small glowing blobs that pop in one after another, drift and pulse (pus, germs, energy, molecules)."""
+    from mathutils import Vector
+    col = _fx_words_color(text); m = _glow_mat("SS_GlowDot_%d" % f0, col, 6.0)
+    F = coll("SS_FX"); rnd = random.Random(f0 * 7 + 3); n = 70; R = 0.45 * s
+    me = _icosphere_mesh("SS_ico2", 2).copy(); me.name = "SS_GlowDotMe_%d" % f0; me.materials.clear(); me.materials.append(m)
+    for p_ in me.polygons: p_.use_smooth = True
+    for k in range(n):
+        o = D.objects.new("SS_FX_GlowDot_%d_%02d" % (f0, k), me); F.objects.link(o)
+        d = Vector((rnd.gauss(0, 1), rnd.gauss(0, 1), rnd.gauss(0, 1))).normalized() * (R * rnd.random() ** 0.5)
+        base = Vector(c) + d; r = s * rnd.uniform(0.012, 0.03)
+        t = int(f0 + (f1 - f0) * 0.6 * k / n)
+        o.location = base; o.keyframe_insert("location", frame=f0)
+        o.location = base + Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(0, 1.2))) * 0.12 * s; o.keyframe_insert("location", frame=f1)
+        o.scale = (0, 0, 0); o.keyframe_insert("scale", frame=max(1, t))
+        o.scale = (r * 1.35,) * 3; o.keyframe_insert("scale", frame=t + 4)
+        for q in range(t + 10, f1, 14):
+            o.scale = (r * (1.0 if (q // 14 + k) % 2 else 1.25),) * 3; o.keyframe_insert("scale", frame=q)
+        o.scale = (0, 0, 0); o.keyframe_insert("scale", frame=f1 + 6)
+    ld, lo = _light("SS_FX_GlowDotLight_%d" % f0, "POINT", c, col, 0.3 * s)
+    ld.energy = 0; ld.keyframe_insert("energy", frame=max(1, f0 - 1)); ld.energy = 60.0 * max(s, 0.1) ** 2
+    ld.keyframe_insert("energy", frame=f0 + 10); ld.keyframe_insert("energy", frame=f1); ld.energy = 0; ld.keyframe_insert("energy", frame=f1 + 6)
+    return n
+
+def fx_arrows(f0, f1, c, s, cam=None, text=""):
+    """Glowing 3D arrows around the point: pointing IN (pressure / squeeze / force), OUT (expand / swell / explode)
+    or UP (rise / pushed out / to the surface). They face the camera of the shot and pump in and out."""
+    from mathutils import Vector, Matrix
+    low = (text or "").lower()
+    mode = "up" if re.search(r"\b(up|upward|rises?|surface|out of|pushe?s? .*out|lift)", low) else \
+           "out" if re.search(r"\b(expand|swell|explod|outward|spread|burst|grow)", low) else "in"
+    m = _glow_mat("SS_GlowArrow", (0.8, 0.92, 1.0), 5.0); me = _arrow3d_mesh()
+    if not me.materials: me.materials.append(m)
+    C_ = Vector(c); F = coll("SS_FX")
+    view = Vector((0, -1, 0)); up_w = Vector((0, 0, 1))
+    if cam is not None:
+        sc = bpy.context.scene; keep = sc.frame_current; sc.frame_set((f0 + f1) // 2)
+        view = (C_ - cam.matrix_world.translation).normalized(); sc.frame_set(keep)
+    side = view.cross(up_w)
+    if side.length < 1e-3: side = Vector((1, 0, 0))
+    side.normalize(); up = side.cross(view).normalized()
+    n = 4 if mode != "up" else 3; L = 0.32 * s; ring = 0.62 * s
+    for k in range(n):
+        if mode == "up":
+            off = side * ((k - (n - 1) / 2) * 0.45 * s) - up * 0.45 * s; dirv = up
+        else:
+            a = 2 * math.pi * k / n + math.pi / 4; radial = side * math.cos(a) + up * math.sin(a)
+            off = radial * ring; dirv = -radial if mode == "in" else radial
+        o = D.objects.new("SS_FX_Arrow_%d_%d" % (f0, k), me); F.objects.link(o)
+        zx = dirv.normalized(); yx = view.normalized(); xx = yx.cross(zx).normalized(); yx = zx.cross(xx).normalized()
+        o.matrix_world = Matrix.Translation(C_ + off) @ Matrix((xx, yx, zx)).transposed().to_4x4() @ Matrix.Scale(L, 4)
+        rest = o.location.copy(); push = zx * 0.18 * s
+        key_visibility(o, [(f0, f1 + 1)], True)
+        for q in range(f0, f1 + 1, 16):
+            o.location = rest - push * 0.5; o.keyframe_insert("location", frame=q)
+            o.location = rest + push * 0.5; o.keyframe_insert("location", frame=min(f1, q + 11))
+        sc_ = o.scale.copy(); o.scale = (0, 0, 0); o.keyframe_insert("scale", frame=f0); o.scale = sc_; o.keyframe_insert("scale", frame=f0 + 5)
+    return n
+
+GEN_FX = {"glowdots": fx_glowdots, "arrows": fx_arrows}
+for _k, _w in (("glowdots", ["pus", "glowing particles", "particles", "molecul", "atoms", "germs", "bacteria", "energy"]),
+               ("arrows", ["pressure", "force", "pushes", "pushing", "pulls", "pulled", "squeezes"])):
+    FX_WORDS[_k] = _w
+    if _k not in FX_LIST: FX_LIST.append(_k)
+
+# ---------------- MOOD (v2.25): colour grade + fog + light tint actually put on the scene ----------------
+MOODS = {   # lift, gamma, gain (RGB), saturation, vignette, fog (per camera distance), fog colour, sun scale, sun tint, world scale
+    "night":   dict(lift=(0.96, 1.0, 1.05), gamma=(0.94, 1.02, 1.07), gain=(0.80, 0.97, 1.08), sat=0.9, vig=0.62, fog=0.55,
+                    fog_col=(0.45, 0.68, 0.78), sun=0.25, sun_col=(0.55, 0.72, 1.0), world=0.35),
+    "warm":    dict(lift=(1.02, 0.99, 0.96), gamma=(1.05, 1.0, 0.93), gain=(1.08, 1.0, 0.84), sat=1.06, vig=0.7, fog=0.16,
+                    fog_col=(1.0, 0.82, 0.62), sun=1.0, sun_col=(1.0, 0.82, 0.6), world=0.8),
+    "science": dict(lift=(0.98, 1.0, 1.03), gamma=(1.0, 1.0, 1.02), gain=(1.0, 1.01, 1.04), sat=1.12, vig=0.85, fog=0.0,
+                    fog_col=(1, 1, 1), sun=1.0, sun_col=None, world=1.0),
+    "day":     dict(lift=(1.0, 0.975, 1.01), gamma=(1.0, 1.0, 1.0), gain=(1.05, 1.01, 0.93), sat=1.1, vig=0.8, fog=0.08,
+                    fog_col=(0.85, 0.9, 1.0), sun=1.0, sun_col=None, world=1.0),
+}
+NIGHT_RX = r"\b(night|midnight|moon|dark|darkness|fog|teal|torch|flashlight|creepy|ghost)\b"
+WARM_RX = r"\b(warm|lamp|candle|indoor|bedroom|kitchen|living room|fireplace|cozy|evening light)\b"
+
+def mood_for(plan, env):
+    if plan.get("mood") in MOODS: return plan["mood"], "script"
+    if env in ("skin_section", "blood_vessel", "dark_studio"): return "science", "env"
+    if env == "city_night": return "night", "env"
+    if env == "indoor_room": return "warm", "env"
+    try: sp, _ = load_screenplay(plan)
+    except Exception: sp = []
+    txt = " ".join((d.get("light") or "") for d in sp) + " " + " ".join(sh.get("narration", "") for sh in plan.get("shots", []))
+    n_ = len(re.findall(NIGHT_RX, txt, re.I)); w_ = len(re.findall(WARM_RX, txt, re.I))
+    if n_ >= 2 and n_ >= w_: return "night", "shot-list"
+    if w_ >= 2: return "warm", "shot-list"
+    return "day", "default"
+
+def _comp_grade(ng, M):
+    N = ng.nodes; lk = ng.links.new
+    cb = next((n for n in N if n.bl_idname == "CompositorNodeColorBalance"), None)
+    hs = next((n for n in N if n.bl_idname == "CompositorNodeHueSat"), None)
+    if cb is not None:
+        for nm in ("lift", "gamma", "gain"):
+            sk = next((i for i in cb.inputs if i.type == "RGBA" and i.name.lower() == nm), None)
+            if sk is not None: sk.default_value = (*M[nm], 1)
+    if hs is not None:
+        try: hs.inputs["Saturation"].default_value = M["sat"]
+        except Exception: pass
+    out = next((n for n in N if n.bl_idname in ("NodeGroupOutput", "CompositorNodeComposite")), None)
+    if hs is None or out is None or M["vig"] >= 0.99: return False
+    for n in [n for n in N if n.name.startswith("SS_VIG")]: N.remove(n)
+    em = N.new("CompositorNodeEllipseMask"); em.name = "SS_VIG_mask"
+    try:
+        em.inputs["Operation"].default_value = "Subtract"
+        em.inputs["Mask"].default_value = 1.0; em.inputs["Value"].default_value = 1.0
+        em.inputs["Size"].default_value = (0.92, 0.78)
+    except Exception as e: print("vignette mask", e)
+    bl = N.new("CompositorNodeBlur"); bl.name = "SS_VIG_blur"
+    try: bl.inputs["Size"].default_value = (220, 220)
+    except Exception: pass
+    lk(em.outputs[0], bl.inputs["Image"])
+    dk = N.new("CompositorNodeHueSat"); dk.name = "SS_VIG_dark"
+    dk.inputs["Value"].default_value = M["vig"]; lk(bl.outputs[0], dk.inputs["Factor"])
+    lk(hs.outputs[0], dk.inputs["Image"]); lk(dk.outputs[0], out.inputs[0])
+    return True
+
+def _fog_box(s, hero, cam_size, M):
+    """Bounded fog volume around the action (EEVEE): density scaled to the camera distance so it reads the same at any size."""
+    from mathutils import Vector
+    old = D.objects.get("SS_FOG")
+    if old: D.objects.remove(old, do_unlink=True)
+    if M["fog"] <= 0: return None
+    pts = [hero.matrix_world.translation.copy()]; dists = []
+    keep = s.frame_current
+    for m in s.timeline_markers:
+        if m.camera:
+            s.frame_set(m.frame + 3); cp = m.camera.matrix_world.translation.copy(); pts.append(cp)
+            tr = next((c.target for c in m.camera.constraints if c.type == "TRACK_TO" and c.target), None)
+            if tr: dists.append((tr.matrix_world.translation - cp).length)
+    s.frame_set(keep)
+    dists.sort(); dcam = dists[len(dists) // 2] if dists else 3.0 * cam_size
+    mn = Vector([min(p[i] for p in pts) for i in range(3)]); mx = Vector([max(p[i] for p in pts) for i in range(3)])
+    pad = max(6.0 * dcam, 4.0 * cam_size)
+    ctr = (mn + mx) / 2; size = (mx - mn) + Vector((pad, pad, pad))
+    size.z = max(size.z, 3.0 * dcam)
+    import bmesh
+    me = D.meshes.new("SS_FOG"); bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0); bm.to_mesh(me); bm.free()
+    o = D.objects.new("SS_FOG", me); coll("SS_LIGHTS").objects.link(o)
+    o.location = (ctr.x, ctr.y, ctr.z - 0.1 * size.z); o.scale = size; o.display_type = "BOUNDS"
+    o.visible_shadow = False
+    m = D.materials.get("SS_FogMat") or D.materials.new("SS_FogMat")
+    try: m.use_nodes = True
+    except Exception: pass
+    nt = m.node_tree; nt.nodes.clear(); out = nt.nodes.new("ShaderNodeOutputMaterial"); pv = nt.nodes.new("ShaderNodeVolumePrincipled")
+    pv.inputs["Density"].default_value = M["fog"] / max(dcam, 0.05)
+    pv.inputs["Color"].default_value = (*M["fog_col"], 1)
+    try: pv.inputs["Anisotropy"].default_value = 0.35
+    except Exception: pass
+    nt.links.new(pv.outputs[0], out.inputs["Volume"]); me.materials.append(m)
+    e = s.eevee
+    for a, v in (("volumetric_start", max(0.01, 0.05 * dcam)), ("volumetric_end", max(size) * 1.2), ("volumetric_tile_size", "8"),
+                 ("volumetric_samples", 48), ("use_volumetric_shadows", False)):
+        try: setattr(e, a, v)
+        except Exception: pass
+    return o
+
+def block_mood(s, plan, env, cam_size, hero):
+    mood, why = mood_for(plan, env); M = MOODS[mood]
+    s["ss_mood"] = mood; HOOK["mood"] = (mood, why)
+    ng = getattr(s, "compositing_node_group", None) or getattr(s, "node_tree", None)
+    vig = _comp_grade(ng, M) if ng else False
+    if env not in ("skin_section", "blood_vessel", "underwater"): _fog_box(s, hero, cam_size, M)
+    sun = D.objects.get("SS_SUN")
+    if sun and sun.data:
+        sun.data.energy *= M["sun"]
+        if M["sun_col"]: sun.data.color = M["sun_col"]
+    w = s.world
+    if w and w.node_tree and M["world"] != 1.0:
+        for n in w.node_tree.nodes:
+            if n.type == "BACKGROUND": n.inputs["Strength"].default_value *= M["world"]
+    if mood == "night" and not D.objects.get("SS_MOON"):          # cold rim from the sky so silhouettes still read in the dark
+        ld = D.lights.new("SS_MOON", "SUN"); ld.energy = 1.2; ld.color = (0.5, 0.7, 1.0); ld.angle = math.radians(2)
+        o = D.objects.new("SS_MOON", ld); coll("SS_LIGHTS").objects.link(o); o.rotation_euler = (math.radians(58), 0, math.radians(150))
+    if mood == "warm" and not D.objects.get("SS_PRACTICAL"):    # a warm lamp just off frame
+        ld = D.lights.new("SS_PRACTICAL", "POINT"); ld.energy = 180.0 * max(cam_size, 0.3) ** 2; ld.color = (1.0, 0.66, 0.36)
+        ld.shadow_soft_size = 0.4 * max(cam_size, 0.3)
+        o = D.objects.new("SS_PRACTICAL", ld); coll("SS_LIGHTS").objects.link(o)
+        h = hero.matrix_world.translation; o.location = (h.x + 1.4 * cam_size, h.y - 0.6 * cam_size, h.z + 1.1 * cam_size)
+    return mood, vig
+
+def _ss_extras_before_cams(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events):
+    """Hook for the section-11 kits (crowd, set, space ...). Runs after the per-shot cameras exist."""
+    for name, fn in EXTRAS:
+        try: fn(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events)
+        except Exception as e: print("extra '%s' failed" % name, e); traceback.print_exc()
+
+EXTRAS = []          # (name, function) - filled by the kits below
+SETS = {}            # filled by the set kits
+SPACE_KINDS = {}     # filled by the space kit
+
 def build_scene(plan):
     p = S(); fps = 30
     shots = plan.get("shots") or [{"start": 0, "end": p.duration, "camera": "side_track"}]
@@ -5988,11 +6373,11 @@ def build_scene(plan):
     if env == "blood_vessel":
         try: block_vessel(cam_size, frames, root)
         except Exception as e: print("vessel failed", e); traceback.print_exc()
-    s = bpy.context.scene; s.timeline_markers.clear(); cuts = []; cams = []; punch = []; events = []; xr = []
+    s = bpy.context.scene; s.timeline_markers.clear(); cuts = []; cams = []; punch = []; events = []; xr = []; grp = []
     for i, sh in enumerate(shots):
         f0, f1, fx = sf[i]
         if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake", "lion_attack")):
-            cam = hook_camera(i, fx, f0, f1); cams.append(cam)
+            cam = hook_camera(i, fx, f0, f1); cams.append(cam); grp.append("hook")
             m = s.timeline_markers.new("%02d_hook" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
             for x in fx:
                 if x == "shake": fx_shake(cam, f0, f1, 0.35)
@@ -6004,11 +6389,12 @@ def build_scene(plan):
             while j + 1 < len(shots) and not sf[j + 1][2] and (shots[j + 1].get("narration") or "")[:1].islower(): j += 1
             h = i
             while h > 0 and not sf[h][2] and (shots[h].get("narration") or "")[:1].islower(): h -= 1
-            cam = skin_camera(i, sf[h][2] if h != i else fx, f0, f1, alt=(h != i)); cams.append(cam)
+            cam = skin_camera(i, sf[h][2] if h != i else fx, f0, f1, alt=(h != i)); cams.append(cam); grp.append("skin")
             m = s.timeline_markers.new("%02d_skin" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
             for x in fx:
                 try:
                     if x in SKIN_FX: SKIN_FX[x](f0, sf[j][1])
+                    elif x in GEN_FX: GEN_FX[x](f0, sf[j][1], tuple(SKIN["T"]["center"].location), 0.9, cam, sh.get("narration", ""))
                     elif x == "shake": fx_shake(cam, f0, f1, 0.4)
                     elif x == "punch": punch.append((cam, f0))
                     if x != "punch": events.append((f0, x, f1 - f0))
@@ -6044,7 +6430,7 @@ def build_scene(plan):
         if i == len(shots) - 1 and len(shots) > 2 and D.objects.get("ROOT_OLDSKIN") and info:
             tgt, tsz = ghost_target(info), max(cam_size, info["L"] * 0.3)     # final reveal: the shed skin left behind
         if VES.get("tube") and not vfocus and tgt is hero: tsz = cam_size * 1.9     # hero cell small in frame, flow around it
-        cam = make_camera("SS_CAM_%02d" % (i + 1), kind, f0, f1, tgt, tsz); cams.append(cam)
+        cam = make_camera("SS_CAM_%02d" % (i + 1), kind, f0, f1, tgt, tsz); cams.append(cam); grp.append("norm")
         if VES.get("tube"):
             cam.data.lens = 35 if vfocus else 45
             vessel_clamp(cam, tgt)
@@ -6058,6 +6444,10 @@ def build_scene(plan):
                 elif x == "flash": fx_flash(f0, f1, c, fxs)
                 elif x == "glow": fx_glow(f0, f1, c, fxs)
                 elif x == "lightning": fx_lightning(f0, f1, c, cam_size)
+                elif x in GEN_FX:
+                    j_ = i
+                    while j_ + 1 < len(shots) and not sf[j_ + 1][2] and (shots[j_ + 1].get("narration") or "")[:1].islower(): j_ += 1
+                    GEN_FX[x](f0, sf[j_][1], c, fxs, cam, sh.get("narration", ""))
                 elif x in BODY_FX and VES.get("tube"):
                     j_ = i                                 # body FX play over the whole sentence, not just its first chunk
                     while j_ + 1 < len(shots) and not sf[j_ + 1][2] and (shots[j_ + 1].get("narration") or "")[:1].islower(): j_ += 1
@@ -6103,13 +6493,26 @@ def build_scene(plan):
     if xr and root:
         try: fx_xray(root, xr)
         except Exception as e: print("xray failed", e); traceback.print_exc()
+    try: _ss_extras_before_cams(s, plan, shots, sf, cams, grp, hero, cam_size, root, env, frames, events)
+    except Exception as e: print("extras failed", e); traceback.print_exc()
+    lt_inner, lt_info = set(), []
+    try: lt_inner, lt_info = long_take(s, plan, shots, sf, cams, grp)
+    except Exception as e: print("long take failed", e); traceback.print_exc()
+    if lt_inner:                                   # inside a take there is no cut: no snap-zoom, no whoosh, no flash
+        punch = [(c_, f_) for c_, f_ in punch if f_ not in {sf[i][0] for i in lt_inner}]
+        cuts = [f_ for f_ in cuts if f_ not in {sf[i][0] for i in lt_inner}]
+        for i in lt_inner: cams[i]["ss_lt_inner"] = True
+    HOOK["lt"] = lt_info
     s.camera = D.objects.get("SS_CAM_01")
     polish(cams, cam_size, hero, punch)
     block_compositor()
+    try: block_mood(s, plan, env, cam_size, hero)
+    except Exception as e: print("mood failed", e); traceback.print_exc()
     for f in HOOK.get("flash", []):
         try: flash_cut(s, f, 3.0)
         except Exception as e: print("flash failed", e)
     for i, (f0, f1, fx) in enumerate(sf):
+        if i in lt_inner and not any(x in fx for x in ("flash", "lightning", "xray")): continue
         if (i > 0 and ("xray" in fx or "flash" in fx)) or "lightning" in fx:
             try: flash_cut(s, f0)
             except Exception as e: print("flash failed", e)
@@ -6164,7 +6567,9 @@ def build_scene(plan):
     warn = []
     if not root: warn.append("hero model nahi mila (Sketchfab token daalo ya HERO search badlo)")
     if info and not info["ok"]: warn.append("slither path par nahi chala - SS_CHECK dekho")
-    return "Scene ready: %d shots, %d frames. %s %s%sRender NAHI kiya." % (
+    if lt_info: warn_lt = "Long take: %d hard cut (%s). " % (len(cuts) - 1, ", ".join("shot %d-%d ek camera" % (a, b) for a, b, n in lt_info))
+    else: warn_lt = ""
+    return warn_lt + "Scene ready: %d shots, %d frames. %s %s%sRender NAHI kiya." % (
         len(shots), frames, ("CHECK OK - har frame theek (%d fix kiye)." % dfix) if c_ok else ("CHECK: %d fix, %s jagah dikkat - SS_CHECK_ALL dekho." % (dfix, dweak)), ("WARN: " + "; ".join(warn) + ". ") if warn else "",
         "SS_EDIT khula hai: seedha Render > Render Animation (30fps, 1080x1920, captions + sound). " if p.captions else "")
 
@@ -6523,8 +6928,8 @@ def _ed_orbit(cam, deg):
     fx = next((c for c in fcurves(cam) if c.data_path == "location" and c.array_index == 0), None)
     fy = next((c for c in fcurves(cam) if c.data_path == "location" and c.array_index == 1), None)
     if not (fx and fy): return
-    a = math.radians(deg); ca, sa = math.cos(a), math.sin(a)
     for kx, ky in zip(fx.keyframe_points, fy.keyframe_points):
+        a = math.radians(deg) * _lt_w(cam, kx.co[0]); ca, sa = math.cos(a), math.sin(a)
         for attr in ("co", "handle_left", "handle_right"):
             px, py = getattr(kx, attr)[1], getattr(ky, attr)[1]
             getattr(kx, attr)[1] = px * ca - py * sa; getattr(ky, attr)[1] = px * sa + py * ca
@@ -7196,7 +7601,8 @@ MOOD_WORDS = [("dard", r"\b(pain|hurts?|ouch|agony|cramp|aches?|burns?)\b"),
               ("gussa", r"\b(angry|furious|rage)\b")]
 FX_SOUND = {"xray": "deep whoosh into the body", "sparks": "electric crackle", "smoke": "hiss", "mist": "soft spray", "drops": "drips",
             "flash": "camera-flash pop", "shake": "low rumble", "glow": "warm hum", "slither": "scales on ground", "punch": "snap-zoom whoosh",
-            "lightning": "thunder crack", "rain": "rain", "pain": "sharp sting + gasp", "sleep": "slow breathing", "grab": "cloth rustle"}
+            "lightning": "thunder crack", "rain": "rain", "pain": "sharp sting + gasp", "sleep": "slow breathing", "grab": "cloth rustle",
+            "glowdots": "soft bubbling fizz", "arrows": "low pressure thump"}
 
 SCREENPLAY_SYSTEM = """You are the director and storyboard artist of a Zack D Films style vertical 3D Short.
 For EVERY shot write a precise movie-script description so an animator knows exactly what each second looks like.
