@@ -7194,9 +7194,9 @@ def fx_pour(f0, f1, c, s, cam=None, text=""):
     em = _cyl_obj("SS_FX_PourSrc_%d" % f0, F, 0.05 * s_, 0.12 * s_); em.location = Vector(c) + Vector((0.15 * s_, 0, 0.95 * s_)); em.hide_render = True
     fs = _fluid_flow(em, "LIQUID"); fs.use_initial_velocity = True; fs.velocity_coord = (-0.4, 0, -1.2)
     em.modifiers["Fluid"].flow_settings.use_plane_init = False
-    for f, v in ((max(1, f0 - 1), False), (f0, True), (f1 - 10, True), (f1 - 9, False)):     # pour only during the shot
-        try: em.modifiers["Fluid"].flow_settings.use_flow = v; em.modifiers["Fluid"].flow_settings.keyframe_insert("use_flow", frame=f)
-        except Exception: break
+    fs_ = em.modifiers["Fluid"].flow_settings
+    for f, v in ((max(1, f0 - 1), False), (f0, True), (f1 - 12, True), (f1 - 11, False)):     # pour only during the shot
+        fs_.use_inflow = v; fs_.keyframe_insert("use_inflow", frame=f)
     gz = Vector(c).z
     dom, ds = _fluid_domain("SS_FX_PourDomain_%d" % f0, (c[0], c[1], gz + 0.55 * s_), (0.6 * s_, 0.6 * s_, 0.55 * s_), "LIQUID", 56,
                             os.path.join(project_dir(), "cache", "pour_%d" % f0), max(1, f0 - 2), f1 + 15)
@@ -7241,13 +7241,22 @@ def fx_debris(f0, f1, c, s, cam=None, text=""):
     rw = sc.rigidbody_world; rw.point_cache.frame_start = 1; rw.point_cache.frame_end = sc.frame_end
     if rw.collection is None: rw.collection = D.collections.get("SS_RB") or D.collections.new("SS_RB")
     mat = _set_mat("SS_FX_Concrete", (0.55, 0.53, 0.5), 0.9, 0.35, 6)
-    dims = (1.2 * s_, 0.35 * s_, 1.0 * s_); base = Vector(c) + Vector((0, 0.4 * s_, 0.5 * s_))
+    toward = Vector((0, -1, 0))                                     # the wall stands between the subject and the camera, faces it
+    if cam is not None:
+        sc.frame_set(f0); v_ = cam.matrix_world.translation - Vector(c); v_.z = 0
+        if v_.length > 1e-3: toward = v_.normalized()
+    gz = D.objects["SS_GROUND"].matrix_world.translation.z if D.objects.get("SS_GROUND") else 0.0
+    dims = (1.2 * s_, 0.3 * s_, 1.0 * s_)
+    base = Vector((c[0], c[1], gz)) + toward * (0.9 * s_) + Vector((0, 0, 0.5 * s_ + 0.01))
+    yaw = math.atan2(toward.y, toward.x) + math.pi / 2
     chunks = []
     for k, bmk in enumerate(_fracture_mesh(dims, 4, f0)):
         ctr = sum((v.co for v in bmk.verts), Vector()) / len(bmk.verts)
         bmesh.ops.translate(bmk, verts=bmk.verts, vec=-ctr)
         me = D.meshes.new("SS_FX_Chunk"); bmk.to_mesh(me); bmk.free(); me.materials.append(mat)
-        o = D.objects.new("SS_FX_Chunk_%d_%02d" % (f0, k), me); F.objects.link(o); o.location = base + ctr
+        o = D.objects.new("SS_FX_Chunk_%d_%02d" % (f0, k), me); F.objects.link(o)
+        from mathutils import Matrix as _M
+        o.location = base + _M.Rotation(yaw, 3, "Z") @ ctr; o.rotation_euler.z = yaw
         rw.collection.objects.link(o)
         with bpy.context.temp_override(**_ctx_obj(o)): bpy.ops.rigidbody.object_add()
         rb = o.rigid_body; rb.collision_shape = "CONVEX_HULL"; rb.mass = 2.0; rb.friction = 0.7
@@ -7258,7 +7267,7 @@ def fx_debris(f0, f1, c, s, cam=None, text=""):
     if g is not None and g.rigid_body is None:
         rw.collection.objects.link(g)
         with bpy.context.temp_override(**_ctx_obj(g)): bpy.ops.rigidbody.object_add(type="PASSIVE")
-    fld = D.objects.new("SS_FX_Blast_%d" % f0, None); F.objects.link(fld); fld.location = Vector(c) + Vector((0, -0.2 * s_, 0.5 * s_))
+    fld = D.objects.new("SS_FX_Blast_%d" % f0, None); F.objects.link(fld); fld.location = base - toward * (0.45 * s_)      # blast from behind: pieces fly at the camera
     with bpy.context.temp_override(**_ctx_obj(fld)): bpy.ops.object.forcefield_toggle()
     fld.field.type = "FORCE"; fld.field.flow = 0
     fld.field.strength = 0; fld.field.keyframe_insert("strength", frame=f0 - 1)
