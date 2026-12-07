@@ -1,5 +1,12 @@
 # Shorts Studio – handoff (naye account / nayi chat ke liye)
 
+## User ko kya karna hai (sirf ye)
+1. Naye account me nayi chat kholo, ye file attach karo, aur likho: **"Ye padh ke Shorts Studio pe kaam aage badhao. Section 9 se shuru karo."**
+2. Laptop pe Blender khula rakho (Blender MCP add-on chalu). Claude desktop app me naye account se login ho, aur BlenderProjects folder connected ho.
+3. AI se script chahiye to free Gemini key (aistudio.google.com/apikey) **khud** Blender > Edit > Preferences > Add-ons > Shorts Studio me daalo, AI = Gemini.
+4. Key/token kabhi chat me paste mat karna. Dono accounts se ek saath app pe kaam mat karwana. Render sirf **SS_EDIT** scene se.
+
+
 Is file ko nayi Claude chat me do aur bolo: **"Ye padh ke Shorts Studio pe kaam aage badhao."**
 Isme poori kahani hai: app kya hai, kahan rakha hai, kaise install/test hota hai, abhi kya bacha hai.
 
@@ -10,7 +17,7 @@ Isme poori kahani hai: app kya hai, kahan rakha hai, kaise install/test hota hai
 - Kaam: title/topic do → research → script → har second ki shot-list → Blender me 3D animation (Zack D Films jaisa vertical YouTube Short, 1080x1920, 30 fps) → voiceover ka text.
 - Code: is repo me `shorts_studio/__init__.py` (ek hi badi file) + `blender_manifest.toml`.
 - Ready zip: `release/shorts_studio-<version>.zip` (Blender > Preferences > Get Extensions > ⌄ > Install from Disk).
-- Abhi ka version: **2.23.0**.
+- Abhi ka version: **2.24.0** (laptop ke Blender me install ho chuka hai).
 
 ## 2. User ke niyam (zaroor maano)
 - Jawab **Hinglish** me.
@@ -64,11 +71,18 @@ Build ~5 min + full check ~5 min. MCP call 140 s pe timeout ho jaata hai jab Ble
 - **Checks**: `auto_check`, `deep_check`, `character_check`, `full_check` → `SS_CHECK_ALL`.
 - **Render lock**: `_ss_lock_output` (1080x1920, 30 fps, H.264 MP4, AAC). Render hamesha `SS_EDIT` scene se (captions + sound wahi hain).
 
-## 6. Abhi ki haalat
-- 2.21 editor: Blender me test ho gaya, theek chala.
-- 2.22 title→research→shot-list: test ho gaya. Research chalta hai. **Laptop pe koi AI set nahi hai** (Ollama install nahi, Gemini key nahi). Isliye script/shot-list AI se nahi bante. User ko free Gemini key (aistudio.google.com/apikey) khud Preferences > Shorts Studio me daalni hai.
-- 2.23 asli movement (mocap): **code GitHub pe hai, Blender me abhi TEST NAHI hua** (laptop offline tha). Sabse pehle isko test karo.
-- User ka render (3c48f710-0001-0944.mkv) galat scene "Scene.001" se hua: 720p, 24 fps, na awaaz na captions. Render lock ne us scene pe kaam nahi kiya. Isko theek karna hai (har scene / render ke waqt lock pakka lage).
+## 6. Abhi ki haalat (7 Dec 2026)
+- **2.24.0 Blender me installed hai**, sab panels/buttons load hote hain.
+- Editor (2.21): test ho gaya, theek.
+- Title → research → shot-list (2.22): test ho gaya. Research chalta hai.
+  **Laptop pe koi AI set nahi** (Ollama nahi, Gemini key nahi) → script/shot-list AI se nahi bante. User free Gemini key khud Preferences > Shorts Studio me daalega.
+- Asli movement / mocap (2.23): **test ho gaya** sher wali file pe. CMU index (2548 clips) download hota hai, sahi clip chunta hai:
+  mudna → `105_32 scaredwalk` (sirf upar ka body), dive → `127_23 run dive over roll run`, saans → `142_13 relaxed`. Dive me ab body roll karti dikhti hai.
+  Kamzori: "stands up tall" wale shot me get-up clip ne haath-upar wala pose bigaad diya tha → ab "stands up tall" pe mocap nahi lagta. Clip ke shabd CMU ki vocabulary se milane padte hain (`ACTIONS` list).
+- Render lock (2.24): **theek ho gaya.** Pehle render handler file kholte hi hat jaata tha (persistent nahi tha), isliye user ka render 720p/24fps aaya. Ab har file load ke baad bhi lagta hai, render_init + render_pre dono pe. Test: default 24fps/1920x1080 PNG scene → 30fps 1080x1920 MP4 AAC ban gaya.
+  Panel me laal warning aati hai jab active scene SS_EDIT nahi hai, saath me "Final scene (SS_EDIT) + save" button.
+- Zack rules (2.24): story script prompt me 3–7 shabd wali lines (1–1.5 s shots), characters kabhi ladte/chhoote nahi, simple mocap-wale kaam, bade expressions. Science prompt me body topics ke liye `ENV skin_section` (Zack-blue studio) + sirf body part. Shot-list prompt me low/high angles, bade expressions, night teal + fog / warm indoor light.
+  **Ye AI prompts hain, AI key ke bina test nahi hue.**
 
 ## 7. Sher wali video ki galtiyan (theek karni hain)
 - Sher aadmi ke andar se guzarta hai (attack/stand shots) → takraav rokna.
@@ -89,14 +103,12 @@ Build ~5 min + full check ~5 min. MCP call 140 s pe timeout ho jaata hai jab Ble
 - Captions: 2–3 shabd, safed bold, kaali shadow, neeche (app me ye pehle se same hai).
 
 ## 9. Agla kaam (is order me)
-1. Blender khulwa ke 2.23 install + test. Mocap sher video pe dekho (mudna, dive, uthna, saans).
-2. Render lock theek karo (koi bhi scene render ho to settings sahi hon, ya SS_EDIT pe hi render ho).
-3. Zack style app me daalo:
-   - science topics: studio blue background, sirf body part, lambi camera + cross-section, glow particles + arrows.
-   - kahani topics: 1–1.5 s shots, tez angles, color grade + dhund, bade expressions, simple mocap actions.
-   - script AI ko niyam: characters ladte/takraate nahi.
-4. Ek science topic banao (splinter jaisa) aur Zack ki video ke saath side-by-side dikhao.
-5. Har badlav ke baad version badhao, `release/` zip banao, GitHub pe push karo.
+1. User se Gemini key Preferences me daalwao (khud mat daalo). Phir ek science topic chalao (jaise "How splinters come out by themselves") aur Zack ki splinter video ke saath side-by-side screenshots dikhao.
+2. Science videos me **lambi chalti camera** (Zack: 30 s me sirf 2 cut): abhi app har sentence pe naya shot banata hai. `plan_from_script` / camera code me "long take" mode chahiye jahan camera surface se andar cross-section me jaaye.
+3. Glowing particles + glowing arrows wale effects (pus / pressure jaisa) FX list me.
+4. Mood color grade + dhund asli scene pe lagana (compositor / world): night teal, warm indoor, science bright blue. Abhi sirf shot-list me likha jaata hai.
+5. Sher wali video: sher-aadmi overlap (stand/back shots), zameen ka kinara, sher ka peechha. Ya topic hi chhod do (Zack aise takraav nahi dikhata).
+6. Har badlav ke baad version badhao, `release/` zip banao, GitHub pe push karo.
 
 ## 10. GitHub
 - Repo: `iamdrjoyaf-create/shorts-videos`

@@ -6246,6 +6246,8 @@ STYLE: 25-35 seconds, 70-100 words, 10-14 short lines. Line 1 is the hook and al
 how it works step by step, one X-ray/inside moment, the most dramatic consequence, and a short punchline ending.
 Simple words a 12-year-old understands. Every line is something we can SHOW on screen.
 FACTS: use ONLY facts found in RESEARCH. No numbers or claims that are not in RESEARCH. No exaggeration.
+ZACK LOOK: for anything about the human body use ENV skin_section (clean Zack-blue studio) and show only the body part that
+matters (a finger, a hand, a knee), not a whole person. Show the inside with an x-ray / cross-section line.
 FORMAT (nothing else, no markdown, no explanations):
 TOPIC: <the question>
 TEMPLATE: <one of: TEMPLATES>
@@ -6685,9 +6687,9 @@ MOCAP_AVOID = ("dance", "salsa", "playground", "basketball", "soccer", "golf", "
 # action -> (regex on the line, CMU description words to look for, root motion?, keep legs (sitting) allowed?)
 ACTIONS = [
     ("dive", r"\b(dives?|diving|dodges?|dodging|throws? (him|her)self|leaps? (aside|away|sideways)|jumps? (aside|away|sideways)|rolls? (away|aside))\b",
-     ["dive", "dodge", "roll", "jump to the side", "jump sideways", "fall"], True),
-    ("fall", r"\b(falls?|fell|falling|trips?|collapses?|slips?)\b", ["fall", "trip", "collapse"], True),
-    ("get_up", r"\b(gets? up|got up|stands? up|stood up|rises?|getting up)\b", ["get up", "stand up", "getting up"], True),
+     ["jump sideways", "ducking", "duck under", "dive", "roll"], True),
+    ("fall", r"\b(falls?|fell|falling|trips?|collapses?|slips?)\b", ["fall on face", "fall", "trip", "collapse"], True),
+    ("get_up", r"\b(gets? up|got up|stands? up(?! tall)|stood up(?! tall)|rises?|getting up)\b", ["get up", "stand up", "getting up"], True),
     ("sit_down", r"\b(sits? down|sat down)\b", ["sit down", "sit on"], True),
     ("lie_down", r"\b(lies? down|lay down|lying down)\b", ["lie down", "lying"], True),
     ("crawl", r"\b(crawls?|crawling)\b", ["crawl"], True),
@@ -6696,12 +6698,12 @@ ACTIONS = [
     ("run", r"\b(runs?|running|ran|sprints?|flees?|fled|races?)\b", ["run", "jog"], True),
     ("walk", r"\b(walks?|walking|walked|strolls?)\b", ["walk"], True),
     ("startled", r"\b(startled|flinch(es)?|jumps? back|freezes?|froze|panics?|terrified|scared|shocked|gasps?)\b",
-     ["startled", "scared", "frightened", "surprise", "jump back"], False),
+     ["scared", "surprised", "ducking"], False),
     ("turn", r"\b(turns? (around|back|his head|her head)|spins? around|looks? (back|behind|around))\b",
-     ["turn around", "look around", "look back", "turn"], False),
+     ["scared", "look around", "turn around"], False),
     ("look", r"\b(looks?|stares?|watches?|notices?|gazes?|peeks?)\b", ["look around", "look", "searching"], False),
     ("relief", r"\b(relief|relieved|breath(e|es|ing)?|sighs?|exhausted|tired|pants?|panting|catches? (his|her) breath)\b",
-     ["exhausted", "tired", "breath", "rest", "wipe"], False),
+     ["relaxed", "relaxing"], False),
     ("pain", r"\b(clutch(es)?|grabs? (his|her) (leg|arm|chest|stomach|head)|in pain|hurts?|limps?)\b", ["hurt", "injured", "limp", "pain"], False),
     ("cry", r"\b(cries|crying|cried|sobs?|weeps?)\b", ["cry", "sad"], False),
     ("celebrate", r"\b(celebrat\w*|cheers?|cheering|wins?|won|victory)\b", ["celebrate", "cheer", "victory"], False),
@@ -6763,7 +6765,7 @@ def pick_mocap(words, n=4):
             if re.search(r"\b" + re.escape(w), desc): sc += 30 - i * 3
         if sc == 0: return -1
         if any(a in desc for a in MOCAP_AVOID) and not any(a in " ".join(words) for a in MOCAP_AVOID): sc -= 25
-        return sc - len(desc.split()) * 0.8
+        return sc - len(desc.split()) * 1.5 - desc.count(",") * 8
     ranked = sorted(((score(d), t, d) for t, d in mocap_index()), key=lambda x: -x[0])
     return [(t, d) for sc, t, d in ranked if sc > 0][:n]
 
@@ -7146,9 +7148,12 @@ def research_deep(topic, info, cfg):
     return text, sources
 
 STORY_SYSTEM = """You write a short STORY Short in the exact style of Zack D Films, in a strict text format for a Blender add-on.
-STYLE: 25-35 seconds, 70-100 words, 10-14 short lines, narrated in third person, present tense.
+STYLE: 25-35 seconds, 70-100 words, 14-20 VERY short lines (3-7 words each = one 1-1.5 second shot), third person, present tense.
 Line 1 is the hook: the danger or the strange moment, right away. Build tension line by line, one clear action per line,
 the climax, then a short relief / punchline ending. Simple words. Every line must be something we can SHOW.
+ZACK RULES: characters NEVER fight, wrestle, grab or touch each other or an animal - show danger with close-ups of eyes,
+faces, hands and the threat, and with quick cuts. People only do simple actions: stand, walk, run, turn around, look, point,
+pick up, fall, get up, sit, scream, breathe out. Strong reactions on faces (scream, wide eyes). One location, few objects.
 REALISM: animals, people and physics behave exactly as in RESEARCH (how they move, hunt, react). No fantasy.
 KIT: KITLINE
 FORMAT (nothing else, no markdown, no explanations):
@@ -7195,8 +7200,11 @@ FX_SOUND = {"xray": "deep whoosh into the body", "sparks": "electric crackle", "
 
 SCREENPLAY_SYSTEM = """You are the director and storyboard artist of a Zack D Films style vertical 3D Short.
 For EVERY shot write a precise movie-script description so an animator knows exactly what each second looks like.
-Zack rules: camera almost always moving, something happens every second, faces show strong clear emotion,
-close-ups for feelings, wide only to show scale or danger, low angles for threat, slow motion on the key moment.
+Zack rules: camera almost always moving, something happens every second, faces show BIG exaggerated emotion
+(mouth wide open screaming, eyes wide), close-ups of faces, hands and objects for feelings, wide only to show scale or danger,
+low angles for threat, high angles for helplessness, slow motion on the key moment.
+Characters never touch / fight each other: danger is shown by cutting between the threat and the reaction.
+Light: night stories = deep blue-teal with fog, indoor = warm lamp light, science = clean bright studio blue.
 Return ONLY JSON {"shots":[...]} with exactly N items, in order, each:
 {"framing": one of FRAMING, "angle": one of ANGLES, "move": one of MOVES, "lens_mm": 18-135, "blur": true/false,
  "subject": "what is in frame", "beats": [{"t": seconds from the start of the shot, "what": "exact action at that moment"}],
@@ -7381,6 +7389,11 @@ class SS_PT_main(bpy.types.Panel):
     bl_label = "Shorts Studio"; bl_space_type = "VIEW_3D"; bl_region_type = "UI"; bl_category = "Shorts"; bl_order = 1
     def draw(self, ctx):
         p = S(); L = self.layout
+        if bpy.data.scenes.get("SS_EDIT") and ctx.scene.name != "SS_EDIT":
+            wb = L.box(); wb.alert = True
+            wb.label(text="Render se pehle FINAL scene kholo!", icon="ERROR")
+            wb.label(text="Is scene se render = bina awaaz, bina captions")
+            wb.operator("ss.shot_edit", text="Final scene (SS_EDIT) + save", icon="RENDER_ANIMATION").action = "done"
         box = L.box(); box.label(text=p.status, icon="TIME" if p.busy else "INFO")
         # ---- AUTO (no AI)
         tb = L.box(); tb.label(text="1 CLICK: sirf topic do", icon="LIGHT")
@@ -7479,6 +7492,7 @@ def _ss_lock_output(only_if_ss=True):
             r.use_sequencer = True
         except Exception as e: print("Shorts Studio lock output:", e)
 
+@bpy.app.handlers.persistent
 def _ss_render_guard(scene, *a):
     if not bpy.data.scenes.get("SS_EDIT") or _SS_CHECKING[0]: return
     _ss_lock_output()
@@ -7508,8 +7522,8 @@ def register():
     global _PREVIEWS
     import bpy.utils.previews
     _PREVIEWS = bpy.utils.previews.new()
-    if _ss_render_guard not in bpy.app.handlers.render_init: bpy.app.handlers.render_init.append(_ss_render_guard)
-    for h, lst in ((_ss_on_load, bpy.app.handlers.load_post), (_ss_on_save, bpy.app.handlers.save_pre)):
+    for h, lst in ((_ss_render_guard, bpy.app.handlers.render_init), (_ss_render_guard, bpy.app.handlers.render_pre),
+                   (_ss_on_load, bpy.app.handlers.load_post), (_ss_on_save, bpy.app.handlers.save_pre)):
         for old in [f for f in lst if getattr(f, "__name__", "") == h.__name__]: lst.remove(old)
         lst.append(h)
     for c in CLASSES: bpy.utils.register_class(c)
@@ -7517,9 +7531,8 @@ def register():
 
 def unregister():
     global _PREVIEWS
-    if _ss_render_guard in bpy.app.handlers.render_init: bpy.app.handlers.render_init.remove(_ss_render_guard)
-    for lst in (bpy.app.handlers.load_post, bpy.app.handlers.save_pre):
-        for old in [f for f in lst if getattr(f, "__name__", "") in ("_ss_on_load", "_ss_on_save")]: lst.remove(old)
+    for lst in (bpy.app.handlers.render_init, bpy.app.handlers.render_pre, bpy.app.handlers.load_post, bpy.app.handlers.save_pre):
+        for old in [f for f in lst if getattr(f, "__name__", "") in ("_ss_on_load", "_ss_on_save", "_ss_render_guard")]: lst.remove(old)
     del bpy.types.Scene.ss
     for c in reversed(CLASSES): bpy.utils.unregister_class(c)
     if _PREVIEWS is not None:
