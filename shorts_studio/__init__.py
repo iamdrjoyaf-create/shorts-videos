@@ -3462,7 +3462,12 @@ def block_hook_lion(hook, actor_root, actor_h, sf, frames):
         if x_ is None and segs: segs[-1][2] = f1; continue
         segs.append([x_ or "lsit", f0, f1])
     HOOK["segs"] = segs
+    if HOOK.get("lion"):
+        try: HOOK["stride"] = animal_strides(HOOK["lion"], HOOK["larm"], HOOK["lacts"])
+        except Exception as e: print("stride measure failed", e); HOOK["stride"] = {}
     _lion_animate(segs, frames)
+    try: n_ = keep_apart(HOOK.get("lion"), _man_points, frames); print("lion clearance: %d frames pushed" % n_)
+    except Exception as e: print("clearance failed", e); traceback.print_exc()
 
 def _lion_animate(segs, frames):
     from mathutils import Vector
@@ -3569,12 +3574,118 @@ def _lion_animate(segs, frames):
     k = 0
     def clip(n, a, b, sp=1.0):
         nonlocal k
-        if b > a: animal_clip(la, A, n, a, b, sp, k); k += 1
+        if b > a:
+            n2, sp2 = gait_speed(lion, HOOK.get("stride", {}), n, a, b, sp)     # feet match the ground speed: no sliding
+            animal_clip(la, A, n2, a, b, sp2, k); k += 1
     clip("Idle", 1, st_[0]); clip("Walk", st_[0], t[1], 0.55)              # slow, careful stalk
     clip("Runing Fast", t[1], c[1]); clip("Jumping", c[1], dg[1], 21.0 / max(8, dg[1] - c[1]))      # the leap in slow motion
     clip("Attack Right Paw", dg[1], ms[0] + 12); clip("Roarning", ms[0] + 12, stn[1])
     clip("Walk Back", stn[1], bk[1]); clip("Runing", bk[1], end)
     HOOK["slowmo"] = (lp[0], dg[1])
+
+LOCOMOTION = {"Walk": "Runing", "Runing": "Runing Fast", "Walk Back": None, "Runing Fast": None}
+
+def animal_strides(ctrl, arm, acts):
+    """Measure how far each walk/run clip carries the body per cycle (foot travel relative to the hips, in the animal's
+    own forward axis). Used so the legs move exactly as fast as the animal travels."""
+    from mathutils import Vector
+    s = bpy.context.scene; keep = s.frame_current; ad = arm.animation_data or arm.animation_data_create(); old = ad.action
+    pb = arm.pose.bones
+    feet = [b for b in pb if re.search(r"foot|paw|toe|ankle|hoof", b.name, re.I) and not b.children] or \
+           sorted([b for b in pb if not b.children], key=lambda b: (arm.matrix_world @ b.bone.head_local).z)[:4]
+    hip = next((b for b in pb if b.name.endswith("ROOTSHJnt_01") or "pelvis" in b.name.lower() or "hip" in b.name.lower()), pb[0])
+    out = {}
+    inv = ctrl.matrix_world.inverted()
+    for name in LOCOMOTION:
+        a = acts.get(name)
+        if a is None: continue
+        ad.action = a
+        f0, f1 = int(a.frame_range[0]), int(a.frame_range[1]); rng = []
+        for b in feet[:4]:
+            xs = []
+            for f in range(f0, f1 + 1, max(1, (f1 - f0) // 24)):
+                s.frame_set(f); M = inv @ arm.matrix_world
+                xs.append((M @ b.head).x - (M @ hip.head).x)
+            if xs: rng.append(max(xs) - min(xs))
+        rng.sort()
+        if rng: out[name] = (max(0.05, rng[len(rng) // 2]), max(1, f1 - f0))
+    ad.action = old; s.frame_set(keep)
+    print("strides:", out)
+    return out
+
+def _path_len(obj, a, b):
+    from mathutils import Vector
+    fc = {c.array_index: c for c in fcurves(obj) if c.data_path == "location"}
+    if 0 not in fc or 1 not in fc: return 0.0
+    d = 0.0; px, py = fc[0].evaluate(a), fc[1].evaluate(a)
+    for f in range(int(a) + 1, int(b) + 1):
+        x, y = fc[0].evaluate(f), fc[1].evaluate(f); d += math.hypot(x - px, y - py); px, py = x, y
+    return d
+
+def gait_speed(obj, strides, name, a, b, default):
+    """Playback speed so one stride of the clip covers one stride of ground. Too fast for a walk -> switch to a run."""
+    if name not in strides or b <= a: return name, default
+    dist = _path_len(obj, a, b)
+    if dist < 0.05: return name, default
+    while True:
+        st, cyc = strides[name]
+        sp = dist * cyc / (st * (b - a))
+        up = LOCOMOTION.get(name)
+        if sp > 1.8 and up and up in strides: name = up; continue
+        return name, max(0.25, min(2.5, sp))
+
+def _man_points():
+    """World points along the man's body (posed bones), for keep_apart."""
+    from mathutils import Vector
+    arm = HOOK.get("arm"); bm = HOOK.get("bm", {}); man = HOOK.get("man")
+    if arm and bm:
+        pts = []
+        for k in ("head", "thighl", "thighr", "shinl", "shinr", "upperarml", "upperarmr", "forearml", "forearmr"):
+            if k in bm and bm[k] in arm.pose.bones: pts.append(arm.matrix_world @ arm.pose.bones[bm[k]].head)
+        for n in bm.get("spines", [])[-1:]:
+            pts.append(arm.matrix_world @ arm.pose.bones[n].head)
+        if pts: return pts
+    if man: return [man.matrix_world.translation + Vector((0, 0, z)) for z in (0.3, 0.9, 1.5)]
+    return []
+
+def keep_apart(obj, other_points, frames, clear=0.85, body=((-1.0, 0.85), (-0.4, 0.9), (0.3, 0.95), (0.9, 1.0), (1.5, 1.05), (1.85, 1.0))):
+    """Zack rule - characters never touch: wherever the animal's body comes closer than `clear` to the person, slide the
+    animal away sideways (smoothly, over a few frames either side). Returns how many frames needed a push."""
+    from mathutils import Vector
+    if obj is None: return 0
+    s = bpy.context.scene; keep = s.frame_current
+    fc = {c.array_index: c for c in fcurves(obj) if c.data_path == "location"}
+    if not all(i in fc for i in range(3)): return 0
+    LP = [Vector((x, 0, z)) for x, z in body]; total = 0
+    for it in range(3):
+        push = {}
+        for f in range(1, frames + 1, 2):
+            s.frame_set(f); M = obj.matrix_world; mp = other_points(); best = Vector((0, 0, 0))
+            for lp in LP:
+                w = M @ lp
+                for q in mp:
+                    d = w - q; dist = d.length
+                    if dist < clear:
+                        h = Vector((d.x, d.y, 0)); h = h.normalized() if h.length > 1e-4 else Vector((-1, 0, 0))
+                        cand = h * (clear - dist + 0.05)
+                        if cand.length > best.length: best = cand
+            if best.length > 1e-4: push[f] = best
+        if not push: break
+        total += len(push)
+        lo, hi = max(1, min(push) - 12), min(frames, max(push) + 12)
+        base = {f: Vector([fc[i].evaluate(f) for i in range(3)]) for f in range(lo, hi + 1)}
+        def off(f):                                                  # smooth envelope of the pushes around f
+            acc = Vector((0, 0, 0)); best_w = 0.0
+            for g, v in push.items():
+                w_ = max(0.0, 1.0 - abs(g - f) / 12.0)
+                if w_ > 0 and v.length * w_ > acc.length: acc = v * w_
+            return acc
+        for f in range(lo, hi + 1, 2):
+            v = base[f] + off(f)
+            for i in range(3): fc[i].keyframe_points.insert(f, v[i])
+        for i in range(3): fc[i].update()
+    s.frame_set(keep)
+    return total
 
 def lion_camera(i, fx, f0, f1, alt=False):
     T = HOOK["T"]; x_ = next((x for x in fx if x in LION_FX), "lsit")
@@ -3587,6 +3698,11 @@ def lion_camera(i, fx, f0, f1, alt=False):
     tn, lens, a, b = tab.get(x_, tab["lsit"])
     if tn not in T: tn = "man"
     if alt: a, b = b, tuple(v * 1.12 for v in b)
+    lion = HOOK.get("lion")
+    if lion is not None and tn in ("lion", "lionhead"):          # offsets are written for a lion facing +X: turn them with the lion
+        fc = next((c for c in fcurves(lion) if c.data_path == "rotation_euler" and c.array_index == 2), None)
+        yaw = fc.evaluate((f0 + f1) / 2) if fc else 0.0; cy, sy = math.cos(yaw), math.sin(yaw)
+        a = (a[0] * cy - a[1] * sy, a[0] * sy + a[1] * cy, a[2]); b = (b[0] * cy - b[1] * sy, b[0] * sy + b[1] * cy, b[2])
     cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
     cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.0 if x_ in ("lwatch", "lturn", "lrelief") else 4.0
     for f, v in ((f0, a), (f1, b)):
@@ -6092,7 +6208,7 @@ def _fx_words_color(text):
 def fx_glowdots(f0, f1, c, s, cam=None, text=""):
     """A cloud of small glowing blobs that pop in one after another, drift and pulse (pus, germs, energy, molecules)."""
     from mathutils import Vector
-    col = _fx_words_color(text); m = _glow_mat("SS_GlowDot_%d" % f0, col, 6.0)
+    col = _fx_words_color(text); m = _glow_mat("SS_GlowDot_%d" % f0, col, 2.6)      # low enough that the colour still reads
     F = coll("SS_FX"); rnd = random.Random(f0 * 7 + 3); n = 70; R = 0.45 * s
     me = _icosphere_mesh("SS_ico2", 2).copy(); me.name = "SS_GlowDotMe_%d" % f0; me.materials.clear(); me.materials.append(m)
     for p_ in me.polygons: p_.use_smooth = True
@@ -6130,7 +6246,7 @@ def fx_arrows(f0, f1, c, s, cam=None, text=""):
     side = view.cross(up_w)
     if side.length < 1e-3: side = Vector((1, 0, 0))
     side.normalize(); up = side.cross(view).normalized()
-    n = 4 if mode != "up" else 3; L = 0.32 * s; ring = 0.62 * s
+    n = 4 if mode != "up" else 3; L = 0.22 * s; ring = 0.7 * s
     for k in range(n):
         if mode == "up":
             off = side * ((k - (n - 1) / 2) * 0.45 * s) - up * 0.45 * s; dirv = up
@@ -6463,7 +6579,8 @@ def build_scene(plan):
                 elif x in GEN_FX:
                     j_ = i
                     while j_ + 1 < len(shots) and not sf[j_ + 1][2] and (shots[j_ + 1].get("narration") or "")[:1].islower(): j_ += 1
-                    GEN_FX[x](f0, sf[j_][1], c, fxs, cam, sh.get("narration", ""))
+                    cx = tuple(tgt.matrix_world.translation) if x == "arrows" else c     # arrows sit around the middle of what the camera looks at
+                    GEN_FX[x](f0, sf[j_][1], cx, fxs, cam, sh.get("narration", ""))
                 elif x in BODY_FX and VES.get("tube"):
                     j_ = i                                 # body FX play over the whole sentence, not just its first chunk
                     while j_ + 1 < len(shots) and not sf[j_ + 1][2] and (shots[j_ + 1].get("narration") or "")[:1].islower(): j_ += 1
