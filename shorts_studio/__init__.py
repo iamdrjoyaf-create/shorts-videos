@@ -3807,7 +3807,7 @@ def _umbrella(name, C, R=0.85, col=(0.75, 0.04, 0.05)):
     for p in me.polygons: p.use_smooth = True
     can = D.objects.new(name + "_Canopy", me); C.objects.link(can); can.parent = root
     so = can.modifiers.new("Thick", "SOLIDIFY"); so.thickness = 0.004
-    can.shape_key_add(name="Basis", from_mix=False); kb = can.shape_key_add(name="Inside", from_mix=False)
+    can.shape_key_add(name="Basis", from_mix=False); kb = can.shape_key_add(name="Inside", from_mix=False); kb.value = 0.0   # 5.x starts new keys at 1
     for v, pv in zip(kb.data, me.vertices):                         # wind pushes the rim up past the top: a bowl, ribs bent
         x, y, z = pv.co; r = math.hypot(x, y); t = r / R
         if r > 1e-5:
