@@ -3998,7 +3998,7 @@ def _roof_animate(segs, frames):
     if ms:                                                               # clean Zack callout across the rim, label under it
         bar = zack_measure("SS_RJ_Size", C, 1.7, "1.7 m", umb, (0, 0, 0.64), label_size=0.24, below=True)
         for o in [bar] + list(bar.children_recursive): key_visibility(o, [(ms[0], ms[1] + 1)], True)
-    bar2 = zack_measure("SS_RJ_Size4", C, 4.0, "4 m", big, (0, 0, 0.2), label_size=0.5, below=True, label_x=1.25)   # beside him, not behind him
+    bar2 = zack_measure("SS_RJ_Size4", C, 4.0, "4 m", big, (0, 0, 0.2), label_size=0.5, below=True, label_x=0.85)   # beside him, not behind him
     for o in [bar2] + list(bar2.children_recursive): key_visibility(o, [(g0 + 6, frames + 1)], True)
     # body: real mocap on the legs / back (arms stay on the umbrella through IK)
     if arm and bm:
@@ -4048,7 +4048,7 @@ def roof_camera(i, fx, f0, f1, alt=False):
            "rfast":  ("man", 18, (1.15, -1.05, 0.95), (0.95, -0.9, 0.8)),           # beside his head, looking down him at the street rushing up
            "rfreeze": ("man", 24, None, None),
            "rgiant": ("man", 22, (5.5, -9.0, -1.2), (4.2, -7.0, -1.6))}
-    if alt and x_ == "rgiant": tab["rgiant"] = ("man", 18, (1.2, -2.2, -1.5), (0.9, -1.8, -1.3))   # low, under him as he touches down
+    if alt and x_ == "rgiant": tab["rgiant"] = ("man", 18, (1.7, -3.0, -1.6), (1.35, -2.5, -1.4))   # low, under him as he touches down
     tn, lens, a, b = tab.get(x_, tab["rstand"])
     if tn not in T: tn = "man"
     if alt and a is not None and x_ != "rgiant": a, b = b, tuple(v * 1.1 for v in b)
@@ -4057,7 +4057,7 @@ def roof_camera(i, fx, f0, f1, alt=False):
     if x_ == "rlook":
         cam.animation_data_clear(); cam.constraints.clear()
         ed = HOOK["edge"]; H_ = HOOK.get("H", 1.78)
-        for f, off in ((f0, (0.06, -0.16, H_ * 0.93)), (f1, (0.08, -0.34, H_ * 0.9))):   # his own eyes, leaning out over the edge
+        for f, off in ((f0, (0.06, -0.3, H_ * 1.02)), (f1, (0.08, -0.48, H_ * 0.98))):   # his own eyes, leaning out over the edge
             cam.location = ed + __import__("mathutils").Vector(off); cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["street"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
         cam.data.dof.use_dof = False; cam["ss_pov"] = True
@@ -4084,9 +4084,9 @@ def _roof_zack_post(s, plan, sf, cams, grp):
         x_ = cam.get("ss_rj") if cam else None
         if not x_: continue
         f0, f1, _ = sf[i]
-        if x_ in ("rfall", "rflip"): fx_speedlines(cam, f0, f1, travel=(0, 1), n=26, seed=i)
+        if x_ in ("rfall", "rflip"): fx_speedlines(cam, f0, f1, travel=(0, 1), n=18, seed=i)
         elif x_ == "rfast":
-            fx_speedlines(cam, f0, f1, travel=(0, 1), n=30, seed=i)
+            fx_speedlines(cam, f0, f1, travel=(0, 1), n=22, seed=i)
             fr = sorted(curve)
             if fr:
                 vals = {}
@@ -6881,12 +6881,12 @@ def fx_speedlines(cam, f0, f1, travel=(0.0, 1.0), n=30, seed=0, depth=(1.2, 5.0)
     the streaks move (x, y): (0, 1) = up the frame (falling), (0, -1) = down (rising), (-1, 0) = to the left."""
     from mathutils import Vector
     C = coll("SS_FX"); rnd = random.Random(seed + f0)
-    m = _emit_mat("SS_ZackStreak", (1, 1, 1), 3.0, alpha=0.55)
+    m = _emit_mat("SS_ZackStreak", (1, 1, 1), 2.5, alpha=0.32)
     me = D.meshes.get("SS_StreakMesh")
     if me is None:
         import bmesh
         me = D.meshes.new("SS_StreakMesh"); bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0)
-        for v in bm.verts: v.co.x *= 0.006; v.co.z *= 0.006
+        for v in bm.verts: v.co.x *= 0.0035; v.co.z *= 0.0035
         bm.to_mesh(me); bm.free(); me.materials.append(m)
     lens = cam.data.lens; radial = travel is None
     d_ = Vector((0, 1, 0)) if radial else Vector((travel[0], travel[1], 0)).normalized(); ang = math.atan2(d_.y, d_.x) - math.pi / 2
