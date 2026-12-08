@@ -1,0 +1,22 @@
+TOPIC: What if you jump out of a moving car onto a skateboard?
+TEMPLATE: how_it_works
+ENV: sunny_street
+HOOK: car_skate
+ACTOR: mpfb man shoes | 1.78
+MOOD: day
+STYLE: cuts
+TITLE: What If You Jump Out of a Moving Car Onto a Skateboard?
+# Facts: you keep the car's speed when you leave it (inertia); street boards start to wobble around 30-40 km/h;
+#   a 1 cm pebble can lock a 52 mm wheel; 60 km/h = 16.7 m/s -> v^2/2g = 14.2 m, about 5 floors;
+#   record standing skateboard speed 151.83 km/h (Diego Poncelet, 22 Sept 2026, Guinness World Records).
+
+This guy thinks he can jump out of a moving truck onto a skateboard. {fx:cride}
+The truck is doing 60 kilometers per hour. {fx:cspeed}
+He drops his board and jumps. {fx:cjump}
+But his body is still moving at 60, just like the truck. {fx:cair}
+Somehow, he lands it. {fx:cland}
+But small street wheels start to shake above about 40. {fx:cwobble}
+Then a pebble just one centimeter wide locks a wheel. {fx:cpebble}
+The board stops. He doesn't. {fx:cthrow}
+Hitting the road at 60 is like falling from 14 meters. {fx:cfreeze}
+That's a five-story building. {fx:cbuild}

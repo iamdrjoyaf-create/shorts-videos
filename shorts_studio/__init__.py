@@ -1734,6 +1734,7 @@ def block_hook(hook, actor_root, actor_h, sf, frames):
     if (hook or {}).get("type") == "quake": return block_hook_quake(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "lion_attack": return block_hook_lion(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "roof_jump": return block_hook_roof(hook, actor_root, actor_h, sf, frames)
+    if (hook or {}).get("type") == "car_skate": return block_hook_carskate(hook, actor_root, actor_h, sf, frames)
     O = Vector(HOOK_AT); H = actor_h or 1.8
     def fr(name):                                       # first shot with that hook fx -> (f0, f1)
         for f0, f1, fx in sf:
@@ -2070,6 +2071,11 @@ def _hook_face(meshes, f_pain, frames, sleep=True, f_grab=None, end=None):
 
 def hook_camera(i, fx, f0, f1):
     T = HOOK["T"]
+    if HOOK.get("type") == "car_skate":
+        prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in CS_FX]
+        cur = next((x for x in fx if x in CS_FX), None)
+        if cur is None: return cs_camera(i, prev[-1:] or ["cride"], f0, f1, alt=True)
+        return cs_camera(i, fx, f0, f1, alt=bool(prev) and prev[-1] == cur)
     if HOOK.get("type") == "roof_jump":
         if not any(x in RJ_FX for x in fx):
             prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in RJ_FX]
@@ -4124,6 +4130,411 @@ def _roof_zack_post(s, plan, sf, cams, grp):
                 vals[f0] = 0.6 * vals[f0]                                # needle swings up as the shot starts
                 fx_gauge(cam, f0, f1, vals, 100, "km/h", corner=(-1, 1), ticks=[0, 25, 50, 75, 100])
 ZACK_POST.append(_roof_zack_post)
+
+# ---------------- CAR SKATE KIT (v2.28): a man jumps off a moving pickup onto a skateboard ----------------
+# Facts used by the example script: you keep the car's speed when you leave it (inertia); street boards start to wobble
+# around 30-40 km/h; a small pebble can lock a 52 mm wheel; hitting the road at 60 km/h = falling ~14 m (v^2 / 2g),
+# about 5 floors; record standing skateboard speed 151.83 km/h (Diego Poncelet, Les Eboulements, 22 Sept 2026, GWR).
+CS_FX = ("cride", "cspeed", "cjump", "cair", "cland", "cwobble", "cpebble", "cthrow", "cfreeze", "cbuild")
+FX_LIST += [x for x in CS_FX if x not in FX_LIST]
+HOOK_FX = tuple(HOOK_FX) + tuple(x for x in CS_FX if x not in HOOK_FX)
+CS_TRUCK = ("e1654a399b9d448a9a7ce200410ac91d", "Carry Pickup | Suzuki | Game ready", "Sketchfab (CC BY)")   # uid, title, author
+CS_V = 0.3                                                             # story speed, m per frame (60 km/h shown ~1.9x slowed)
+
+def _asphalt_mat():
+    m = D.materials.get("SS_CS_Asphalt")
+    if m: return m
+    m = D.materials.new("SS_CS_Asphalt"); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled"); lk(b.outputs[0], out.inputs["Surface"])
+    geo = nt.nodes.new("ShaderNodeNewGeometry")                         # metres: grain streams past at the real speed
+    n1 = nt.nodes.new("ShaderNodeTexNoise"); n1.inputs["Scale"].default_value = 9.0; n1.inputs["Detail"].default_value = 12
+    n2 = nt.nodes.new("ShaderNodeTexNoise"); n2.inputs["Scale"].default_value = 0.35; n2.inputs["Detail"].default_value = 3
+    lk(geo.outputs["Position"], n1.inputs["Vector"]); lk(geo.outputs["Position"], n2.inputs["Vector"])
+    ramp = nt.nodes.new("ShaderNodeValToRGB"); ramp.color_ramp.elements[0].position = 0.35; ramp.color_ramp.elements[0].color = (0.07, 0.07, 0.075, 1)
+    ramp.color_ramp.elements[1].position = 0.75; ramp.color_ramp.elements[1].color = (0.24, 0.235, 0.23, 1); lk(n1.outputs["Fac"], ramp.inputs[0])
+    mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.blend_type = "MULTIPLY"; mx.inputs["Factor"].default_value = 0.45
+    lk(ramp.outputs["Color"], mx.inputs[6]); lk(n2.outputs["Color"], mx.inputs[7]); lk(mx.outputs[2], b.inputs["Base Color"])
+    b.inputs["Roughness"].default_value = 0.85
+    bmp = nt.nodes.new("ShaderNodeBump"); bmp.inputs["Strength"].default_value = 0.35; lk(n1.outputs["Fac"], bmp.inputs["Height"]); lk(bmp.outputs[0], b.inputs["Normal"])
+    return m
+
+def _skateboard(name, C):
+    """Street skateboard (~80 x 20 cm deck, 52 mm wheels), origin on the road under its centre, length along +X."""
+    import bmesh
+    root = D.objects.new(name, None); C.objects.link(root)
+    grip = principled_mat("SS_CS_Grip", (0.02, 0.02, 0.022), rough=0.95)
+    art = _set_mat("SS_CS_DeckArt", (0.9, 0.35, 0.05), 0.5, 0.4, 3.0)
+    wood = principled_mat("SS_CS_Wood", (0.78, 0.6, 0.38), rough=0.6)
+    metal = principled_mat("SS_CS_Truck", (0.62, 0.63, 0.66), rough=0.3); _sock(next(n for n in metal.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), ["Metallic"], 1.0)
+    urethane = principled_mat("SS_CS_Wheel", (0.95, 0.93, 0.85), rough=0.45)
+    bm = bmesh.new(); L, W, T_ = 0.8, 0.205, 0.012; nx, ny = 24, 6
+    rows = []
+    for i in range(nx + 1):
+        u = -L / 2 + L * i / nx; row = []
+        for j in range(ny + 1):
+            v = -W / 2 + W * j / ny
+            end = max(0.0, (abs(u) - (L / 2 - 0.13)) / 0.13)              # rounded nose / tail
+            v *= math.sqrt(max(0.0, 1 - end ** 2)) if end > 0 else 1.0
+            z = 0.045 * end ** 1.6 + 0.004 * (abs(v) / (W / 2)) ** 2      # kicktails + concave
+            row.append(bm.verts.new((u, v, z)))
+        rows.append(row)
+    for i in range(nx):
+        for j in range(ny): bm.faces.new((rows[i][j], rows[i + 1][j], rows[i + 1][j + 1], rows[i][j + 1]))
+    me = D.meshes.new(name + "_Deck"); bm.to_mesh(me); bm.free()
+    me.materials.append(grip); me.materials.append(art)
+    deck = D.objects.new(name + "_Deck", me); C.objects.link(deck); deck.parent = root; deck.location = (0, 0, 0.095)
+    so = deck.modifiers.new("Ply", "SOLIDIFY"); so.thickness = T_; so.material_offset = 1; so.offset = -1
+    deck.modifiers.new("Smooth", "SUBSURF").levels = 1
+    for p in me.polygons: p.use_smooth = True
+    wheels = []
+    for sx in (-1, 1):
+        tr = _box(name + "_Truck", C, (sx * 0.27, 0, 0.065), (0.05, 0.16, 0.035), metal, bevel=0.008); tr.parent = root
+        ax = _cyl_obj(name + "_Axle", C, 0.006, 0.2, 8); ax.parent = root; ax.location = (sx * 0.27, 0, 0.026); ax.rotation_euler = (math.pi / 2, 0, 0); ax.data.materials.append(metal)
+        for sy in (-1, 1):
+            w = _cyl_obj(name + "_Wheel", C, 0.026, 0.032, 20); w.data.materials.append(urethane)
+            piv = D.objects.new(name + "_WheelPivot", None); C.objects.link(piv); piv.parent = root; piv.location = (sx * 0.27, sy * 0.09, 0.026)
+            w.parent = piv; w.rotation_euler = (math.pi / 2, 0, 0); wheels.append(piv)
+            bev = w.modifiers.new("Round", "BEVEL"); bev.width = 0.006; bev.segments = 3
+    root["ss_wheels"] = [p.name for p in wheels]
+    return root, deck, wheels
+
+def _pebble(name, C, size=0.012):
+    import bmesh
+    bm = bmesh.new(); bmesh.ops.create_icosphere(bm, subdivisions=2, radius=size)
+    rnd = random.Random(7)
+    for v in bm.verts: v.co *= 1.0 + rnd.uniform(-0.18, 0.18); v.co.z *= 0.7
+    me = D.meshes.new(name); bm.to_mesh(me); bm.free()
+    me.materials.append(_set_mat("SS_CS_Stone", (0.42, 0.38, 0.33), 0.8, 0.5, 300.0))
+    for p in me.polygons: p.use_smooth = True
+    o = D.objects.new(name, me); C.objects.link(o); return o
+
+def _cs_truck(C, O):
+    """The Sketchfab Suzuki Carry, scaled to a real 0.6 m tyre, facing +X, wheels on pivots so they can roll."""
+    from mathutils import Vector, Matrix
+    uid, title, author = CS_TRUCK
+    tok = (prefs().sketchfab_token or "").strip()
+    folder = os.path.join(os.path.expanduser(prefs().project_root), "_assets", "sketchfab_carry")
+    hits = [os.path.join(dp, f) for dp, _, fs in os.walk(folder) for f in fs if f.lower().endswith((".glb", ".gltf"))] if os.path.isdir(folder) else []
+    if not hits:
+        if not tok: raise RuntimeError("Truck ke liye Sketchfab token chahiye: Preferences > Shorts Studio > Sketchfab token")
+        os.makedirs(folder, exist_ok=True); hits = [fetch_sketchfab({"uid": uid, "name": title}, folder, {"sketchfab_token": tok})["gltf"]]
+    add_credit({"name": title, "author": author, "url": "https://sketchfab.com/3d-models/" + uid, "license": "CC BY 4.0"})
+    before = set(D.objects); bpy.ops.import_scene.gltf(filepath=hits[0]); new = [o for o in D.objects if o not in before]
+    for o in new:
+        for c in list(o.users_collection): c.objects.unlink(o)
+        C.objects.link(o)
+    tops = [o for o in new if o.parent is None]
+    root = D.objects.new("SS_CS_Truck", None); C.objects.link(root)
+    for o in tops: o.parent = root
+    bpy.context.view_layer.update()
+    meshes = [o for o in new if o.type == "MESH"]
+    def bb(o):
+        ps = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        return ps, Vector([max(p[i] for p in ps) - min(p[i] for p in ps) for i in range(3)]), sum(ps, Vector()) / 8
+    tyres = []
+    for o in meshes:
+        ps, d, c = bb(o)
+        if c.z < 1.6 and d.z > 1.4 and abs(d.y - d.z) < 0.3 and d.x < 0.8: tyres.append(o)
+    k = 0.6 / max(1e-6, (bb(tyres[0])[1].z if tyres else 1.75))      # tyre 0.6 m
+    root.scale = (k, k, k); root.rotation_euler = (0, 0, -math.pi / 2)      # model front +Y -> world +X
+    bpy.context.view_layer.update()
+    pts = [p for o in meshes for p in bb(o)[0]]
+    ctr = Vector(((max(p.x for p in pts) + min(p.x for p in pts)) / 2, (max(p.y for p in pts) + min(p.y for p in pts)) / 2, min(p.z for p in pts)))
+    root.location += Vector((O.x, O.y, O.z)) - ctr; bpy.context.view_layer.update()
+    rims = []
+    for o in meshes:
+        ps, d, c = bb(o)
+        if o in tyres: continue
+        if any((c - bb(t)[2]).length < 0.12 and d.z < bb(t)[1].z * 1.01 for t in tyres): rims.append(o)
+    pivots = []
+    for t in tyres:
+        c = bb(t)[2]; piv = D.objects.new("SS_CS_TruckWheel", None); C.objects.link(piv)
+        piv.parent = root; piv.matrix_world = Matrix.Translation(c) @ Matrix.Rotation(-math.pi / 2, 4, "Z")
+        for o in [t] + [r for r in rims if (bb(r)[2] - c).length < 0.12]:
+            mw = o.matrix_world.copy(); o.parent = piv; o.matrix_world = mw
+        pivots.append(piv)
+    length = max(p.x for p in pts) - min(p.x for p in pts)
+    return root, pivots, length
+
+def block_hook_carskate(hook, actor_root, actor_h, sf, frames):
+    from mathutils import Vector, Matrix
+    C = coll("SS_HOOK"); O = Vector(HOOK_AT); H = actor_h or 1.78; T = {}
+    def tgt(name, loc, parent=None):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.location = loc
+        if parent is not None: e.parent = parent; e.matrix_parent_inverse = Matrix.Identity(4); e.location = loc
+        T[name] = e; return e
+    jp0 = next((f0 for f0, f1, fx in sf if "cjump" in fx), int(frames * 0.15))
+    X0 = O.x + CS_V * (1 - jp0) - 30; X1 = O.x + CS_V * (frames - jp0) + 30      # the whole trip, with city on both sides
+    Lr = X1 - X0 + 80; Xc = (X0 + X1) / 2
+    # ---------------- road and city ----------------
+    fac = _day_facade(); side = _set_mat("SS_CS_Side", (0.42, 0.41, 0.4), 0.8, 0.2, 10)
+    line = principled_mat("SS_CS_Line", (0.9, 0.88, 0.8), rough=0.5); kerb = principled_mat("SS_CS_Kerb", (0.6, 0.58, 0.55), rough=0.7)
+    _box("SS_CS_Road", C, Vector((Xc, O.y, O.z - 0.05)), (Lr, 13, 0.1), _asphalt_mat())
+    for sy in (-1, 1):
+        _box("SS_CS_Walk%d" % sy, C, Vector((Xc, O.y + sy * 8.5, O.z + 0.07)), (Lr, 4, 0.14), side)
+        _box("SS_CS_Kerb%d" % sy, C, Vector((Xc, O.y + sy * 6.5, O.z + 0.07)), (Lr, 0.2, 0.15), kerb)
+        _box("SS_CS_Edge%d" % sy, C, Vector((Xc, O.y + sy * 5.9, O.z + 0.003)), (Lr, 0.15, 0.008), line)
+    x = X0 - 30
+    while x < X1 + 30:
+        _box("SS_CS_Dash", C, Vector((x, O.y, O.z + 0.003)), (3, 0.15, 0.008), line); x += 9
+    rnd = random.Random(21); pole = principled_mat("SS_CS_Pole", (0.25, 0.26, 0.27), rough=0.4)
+    for sy in (-1, 1):                                                   # blocks of buildings, a gap now and then
+        x = X0 - 40
+        while x < X1 + 40:
+            w = rnd.uniform(10, 17); h = rnd.uniform(9, 34)
+            _box("SS_CS_Bld", C, Vector((x + w / 2, O.y + sy * (10.6 + 7), O.z + h / 2)), (w - 0.6, 14, h), fac); x += w + rnd.choice((0.4, 0.4, 0.4, 3.5))
+        x = X0 - 20
+        while x < X1 + 20:                                               # street lamps: something to whip past the lens
+            p_ = _cyl_obj("SS_CS_Lamp", C, 0.07, 6.0, 10); p_.location = (x, O.y + sy * 7.0, O.z + 3.0); p_.data.materials.append(pole)
+            arm_ = _box("SS_CS_LampArm", C, Vector((x, O.y + sy * 6.3, O.z + 5.9)), (0.12, 1.4, 0.1), pole); x += 24
+    _box("SS_CS_Ground", C, Vector((Xc, O.y, O.z - 0.12)), (Lr + 200, 200, 0.1), _set_mat("SS_CS_Dirt", (0.25, 0.24, 0.22), 0.9, 0.2, 2))
+    sun = D.lights.new("SS_CS_Sun", "SUN"); sun.energy = 4.2; sun.color = (1.0, 0.94, 0.84); sun.angle = math.radians(4.0)
+    so = D.objects.new("SS_CS_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(48), 0, math.radians(-30))
+    # ---------------- truck ----------------
+    lane = O.y + 1.6; land_y = O.y - 1.2
+    truck, pivots, tlen = _cs_truck(C, Vector((O.x, lane, O.z)))
+    truck_x0 = truck.location.x - O.x                                    # offset of the root from the truck centre
+    bpy.context.view_layer.update()
+    hit = bpy.context.scene.ray_cast(bpy.context.evaluated_depsgraph_get(), Vector((O.x - 0.28 * tlen, lane, O.z + 4)), Vector((0, 0, -1)))
+    bed_z = hit[1].z if hit[0] else O.z + 0.78; bed_dx = -0.28 * tlen     # standing spot in the open bed, behind the cab
+    # ---------------- skateboard, pebble ----------------
+    board, deck, bwheels = _skateboard("SS_CS_Board", C)
+    peb = _pebble("SS_CS_Pebble", C)
+    # ---------------- the man (faces the kerb = -Y, skater stance on a board rolling along +X) ----------------
+    man = D.objects.new("SS_CS_Man", None); C.objects.link(man); man.rotation_mode = "XYZ"; man.rotation_euler = (0, 0, -math.pi / 2)
+    man.location = Vector((O.x + bed_dx, lane, bed_z))
+    arm = None; bm_ = {}
+    if actor_root:
+        kids = [actor_root] + list(actor_root.children_recursive)
+        for o in kids:
+            for c in list(o.users_collection): c.objects.unlink(o)
+            C.objects.link(o)
+        arm = next((o for o in kids if o.type == "ARMATURE"), None); meshes = [o for o in kids if o.type == "MESH"]
+        bpy.context.view_layer.update()
+        pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+        k_ = H / max(1e-6, max(p.z for p in pts) - min(p.z for p in pts)); actor_root.scale = tuple(v * k_ for v in actor_root.scale)
+        bpy.context.view_layer.update(); bm_ = _bone_map(arm) if arm else {}
+        if arm and all(x in bm_ for x in ("head", "upperarml", "upperarmr", "thighl", "thighr", "forearml", "forearmr")):
+            up = (_wpos(arm, bm_["head"]) - (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2).normalized()
+            left = _wpos(arm, bm_["upperarml"]) - _wpos(arm, bm_["upperarmr"]); left = (left - up * left.dot(up)).normalized()
+            Rm = Matrix((left, up, left.cross(up))).transposed().inverted()
+            actor_root.matrix_world = (Matrix(((0, 0, 1), (1, 0, 0), (0, 1, 0))) @ Rm).to_4x4() @ actor_root.matrix_world
+            bpy.context.view_layer.update()
+            pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+            pel = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2
+            actor_root.location += Vector((-pel.x, -pel.y, -min(p.z for p in pts)))
+            bpy.context.view_layer.update()
+            Mw = actor_root.matrix_world.copy(); actor_root.parent = man; actor_root.matrix_parent_inverse = Matrix.Identity(4)
+            actor_root.matrix_world = man.matrix_world @ Mw
+    if arm and bm_:
+        tgt("face", O); e = T["face"]; e.parent = arm; e.parent_type = "BONE"; e.parent_bone = bm_["head"]
+        bpy.context.view_layer.update(); e.matrix_world = Matrix.Translation(arm.matrix_world @ arm.pose.bones[bm_["head"]].head + Vector((0, -0.08, 0.06)))
+        sp = (bm_.get("spines") or [bm_["head"]])[-1]
+        tgt("man", O); e = T["man"]; e.parent = arm; e.parent_type = "BONE"; e.parent_bone = sp
+        bpy.context.view_layer.update(); e.matrix_world = Matrix.Translation(arm.matrix_world @ arm.pose.bones[sp].head)
+    else:
+        tgt("face", Vector((0, 0, H * 0.92)), man); tgt("man", Vector((0, 0, H * 0.55)), man)
+    tgt("truck", Vector((0, 0, 0)), truck); T["truck"].matrix_world = Matrix.Translation(Vector((O.x, lane, O.z + 0.9)))
+    T["truck"].parent = truck; T["truck"].matrix_parent_inverse = truck.matrix_world.inverted()
+    tgt("wheel", Vector((0, 0, 0)), board); T["wheel"].location = (0.27, -0.09, 0.03)
+    tgt("board", Vector((0, 0, 0)), board); T["board"].location = (0, 0, 0.12)
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="car_skate", man=man, arm=arm, bm=bm_, truck=truck, tpiv=pivots,
+                board=board, bwheels=bwheels, peb=peb, lane=lane, land_y=land_y, bed_z=bed_z, bed_dx=bed_dx, X0=X0)
+    segs = []
+    for f0, f1, fx in sf:
+        x_ = next((x for x in fx if x in CS_FX), None)
+        if x_ is None and segs: segs[-1][2] = f1; continue
+        segs.append([x_ or "cride", f0, f1])
+    HOOK["segs"] = segs
+    try: _cs_animate(segs, frames)
+    except Exception as e: print("car skate animate failed", e); traceback.print_exc()
+
+def _cs_animate(segs, frames):
+    from mathutils import Vector, Matrix
+    H_ = HOOK; man = H_["man"]; O = H_["O"]; arm = H_.get("arm"); bm = H_.get("bm", {}); V = CS_V
+    truck, board, peb = H_["truck"], H_["board"], H_["peb"]
+    lane, land_y, bed_z, bed_dx = H_["lane"], H_["land_y"], H_["bed_z"], H_["bed_dx"]
+    def S(n, d): return next(((a, b) for x, a, b in segs if x == n), d)
+    jp = S("cjump", (120, 150)); ar = S("cair", (jp[1] + 1, jp[1] + 40)); ld = S("cland", (ar[1] + 1, ar[1] + 50))
+    wb = S("cwobble", (ld[1] + 1, ld[1] + 60)); pb = S("cpebble", (wb[1] + 1, wb[1] + 45)); th = S("cthrow", (pb[1] + 1, pb[1] + 50))
+    fz = S("cfreeze", (th[1] + 1, th[1] + 60)); bd = S("cbuild", (fz[1] + 1, frames))
+    def X(f): return O.x + V * (f - jp[0])                               # x of the moving world (truck centre)
+    # truck: constant speed the whole film, wheels rolling
+    tx0 = truck.location.x - O.x
+    for f in (1, frames):
+        truck.location.x = X(f) + tx0; truck.keyframe_insert("location", index=0, frame=f)
+    for piv in H_["tpiv"]:
+        for f in (1, frames):
+            piv.rotation_euler = (-(X(f) - X(1)) / 0.3, 0, 0); piv.keyframe_insert("rotation_euler", index=0, frame=f)
+    for o in [truck] + H_["tpiv"]:
+        for fc in fcurves(o):
+            for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+    # timing inside the jump
+    crouch = jp[0] + 6; drop = jp[0] + 4; t_off = jp[0] + 14; t_land = max(t_off + 10, ar[1] - 2)
+    p_hit = pb[0] + 8                                                    # pebble locks the front wheel
+    def mkey(f, x, y, z, pitch=0.0, roll=0.0):
+        man.location = (x, y, z); man.keyframe_insert("location", frame=int(f))
+        man.rotation_euler = (roll - pitch, 0, -math.pi / 2); man.keyframe_insert("rotation_euler", frame=int(f))
+    bx = bed_dx
+    mkey(1, X(1) + bx, lane, bed_z); mkey(crouch - 2, X(crouch - 2) + bx, lane, bed_z)
+    mkey(crouch + 3, X(crouch + 3) + bx, lane, bed_z - 0.1)                       # crouch
+    for k in range(0, 11):                                               # leap: sideways off the bed, still at the truck's speed
+        t = k / 10; f = t_off + (t_land - t_off) * t
+        y = lane + (land_y - lane) * (1 - (1 - t) ** 1.6); z = bed_z * (1 - t) + 0.11 * t + 0.55 * math.sin(math.pi * t) * (1 - 0.3 * t)
+        mkey(f, X(f) + bx + 0.08 * t, y, z)
+    bx2 = bx + 0.08
+    mkey(t_land + 3, X(t_land + 3) + bx2, land_y, 0.09); mkey(t_land + 6, X(t_land + 6) + bx2, land_y, 0.11)   # knees absorb it
+    for f in range(t_land + 8, p_hit + 1, 6):                            # riding; then the wobble shakes his whole body
+        w = max(0.0, (f - wb[0]) / max(1, p_hit - wb[0])); sway = math.radians(9) * w * math.sin(f * 1.05)
+        mkey(f, X(f) + bx2, land_y + 0.03 * w * math.sin(f * 1.05), 0.11, roll=sway)
+    # thrown: the board stops, he keeps going (ballistic, tipping forward)
+    fly_end = fz[0]; z_fz = 0.55
+    for k in range(1, 13):
+        t = k / 12; f = p_hit + (fly_end - p_hit) * t
+        x = X(p_hit) + bx2 + V * (f - p_hit) * (1 - 0.15 * t)
+        z = 0.11 + 0.9 * math.sin(math.pi * min(1, t * 0.8)) * (1 - t) + (z_fz - 0.11) * t
+        mkey(f, x, land_y - 0.25 * t, z, pitch=math.radians(78) * t ** 0.8)
+    mkey(bd[1] if bd else frames, man.location.x, man.location.y, man.location.z, pitch=math.radians(78))   # FREEZE till the end
+    H_["x_freeze"] = man.location.x
+    for fc in fcurves(man):
+        for kp in fc.keyframe_points:
+            kp.interpolation = "BEZIER" if kp.co.x <= t_land + 7 else "LINEAR"
+            if abs(kp.co.x - fly_end) < 0.5: kp.interpolation = "CONSTANT"
+    # board: hangs from his right hand, tossed onto the road at the truck's speed, rolls, wobbles, hits the pebble
+    def bkey(f, x, y, z, rx=0.0, ry=0.0, rz=0.0):
+        board.location = (x, y, z); board.keyframe_insert("location", frame=int(f))
+        board.rotation_euler = (rx, ry, rz); board.keyframe_insert("rotation_euler", frame=int(f))
+    hold = Vector((-0.42, -0.05, 0.42))                                   # man-local (+X = his -Y side... world): right side, hanging
+    bkey(1, X(1) + bx - 0.42, lane - 0.05, bed_z + 0.42, 0, math.radians(-85)); bkey(drop, X(drop) + bx - 0.42, lane - 0.05, bed_z + 0.42, 0, math.radians(-85))
+    t_road = drop + 9
+    bkey(drop + 4, X(drop + 4) + bx2, (lane + land_y) / 2, bed_z * 0.6, 0, math.radians(-30))
+    bkey(t_road, X(t_road) + bx2, land_y, 0.0, 0, 0)
+    bkey(t_road + 2, X(t_road + 2) + bx2, land_y, 0.012, 0, 0); bkey(t_road + 4, X(t_road + 4) + bx2, land_y, 0.0, 0, 0)
+    for f in range(t_road + 6, p_hit + 1, 3):
+        w = max(0.0, (f - wb[0]) / max(1, p_hit - wb[0])); roll = math.radians(11) * w ** 1.3 * math.sin(f * 1.05)
+        yaw = math.radians(5) * w ** 1.3 * math.sin(f * 1.05 + 1.2)
+        bkey(f, X(f) + bx2, land_y, 0.0, roll, 0, yaw)
+    xs = X(p_hit) + bx2; peb.location = (xs + 0.27 + 0.026 + 0.01, land_y - 0.09, O.z + 0.006)
+    for k, (df, dx, pitch) in enumerate(((2, 0.06, 6), (4, 0.09, 14), (7, 0.1, 8), (11, 0.1, 0))):   # front wheel stops dead, tail kicks up
+        bkey(p_hit + df, xs + dx, land_y, 0.0 + 0.02 * (pitch > 0), 0, math.radians(pitch))
+    for fc in fcurves(board):
+        for kp in fc.keyframe_points: kp.interpolation = "LINEAR" if kp.co.x >= t_road + 6 else "BEZIER"
+    for piv in H_["bwheels"]:                                            # skate wheels roll with the board, lock at the pebble
+        for f, d in ((t_road, 0.0), (p_hit, X(p_hit) - X(t_road)), (frames, X(p_hit) - X(t_road) + 0.1)):
+            piv.rotation_euler = (0, d / 0.026, 0); piv.keyframe_insert("rotation_euler", index=1, frame=f)
+        for fc in fcurves(piv):
+            for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
+    H_.update(t_land=t_land, p_hit=p_hit, t_road=t_road, drop=drop, t_off=t_off)
+    C = coll("SS_HOOK")
+    # callouts: the pebble, and the 14 m drop that 60 km/h equals
+    lab = zack_label("SS_CS_PebLbl", C, "1 cm", 0.035, parent=None, loc=(peb.location.x, peb.location.y, 0.07))
+    for o in [lab] + list(lab.children_recursive): key_visibility(o, [pb], True)
+    if bd:
+        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 1.5, O.y - 10.4, O.z + 7.0), vertical=True, label_size=1.6)
+        for o in [bar] + list(bar.children_recursive): key_visibility(o, [(bd[0] + 6, frames + 1)], True)
+        tgt_e = D.objects.new("SS_FOCUS_HOOK_bar", None); coll("SS_CAMERAS").objects.link(tgt_e); tgt_e.location = (H_["x_freeze"] + 1.0, O.y - 6, O.z + 5.5)
+        H_["T"]["bar"] = tgt_e
+    # IK: right hand on the board until he lets go
+    if arm and bm and "forearmr" in bm:
+        hand_t = D.objects.new("SS_CS_Hand_r", None); C.objects.link(hand_t); hand_t.parent = board; hand_t.location = (0.36, -0.03, 0.1)
+        pole = D.objects.new("SS_CS_Elbow_r", None); C.objects.link(pole); pole.parent = man; pole.location = (-0.3, -0.6, 1.0)
+        c = arm.pose.bones[bm["forearmr"]].constraints.new("IK"); c.target = hand_t; c.pole_target = pole; c.chain_count = 2; c.pole_angle = math.radians(-90)
+        for f, v in ((1, 1.0), (drop, 1.0), (drop + 3, 0.0)): c.influence = v; c.keyframe_insert("influence", frame=f)
+    # body: real mocap
+    if arm and bm:
+        def clip(words, a, b, start_name, parts=("spine", "head", "legs"), speed=1.0):
+            for trial, desc in pick_mocap(words, n=4):
+                src = bvh_source(trial)
+                if src is None: continue
+                try:
+                    if mocap_apply_src(arm, bm, src, a, b, parts=parts, root_motion=False, src_start=_best_start(src, start_name), speed=speed, step=2):
+                        H_.setdefault("mocap", []).append("%s %d-%d" % (src["name"], a, b)); return True
+                except Exception as e: print("car skate mocap", e)
+            return False
+        clip(["relaxed", "stand"], 1, crouch - 2, "relief", parts=("spine", "head", "legs", "arms"))
+        clip(["jump forward", "jump"], crouch - 1, t_land + 6, "jump", parts=("spine", "head", "legs", "arms"))
+        clip(["balance", "balancing", "wobble"], t_land + 7, p_hit, "relief", parts=("spine", "head", "arms", "legs"), speed=0.8)
+        clip(["fall", "falling", "flail"], p_hit + 1, fz[0], "fall", parts=("spine", "head", "arms", "legs"), speed=0.6)
+        body = next((cc for cc in arm.children_recursive if cc.type == "MESH" and cc.data.shape_keys and "eyeWideLeft" in cc.data.shape_keys.key_blocks), None)
+        if body:
+            kbs = body.data.shape_keys.key_blocks
+            for kb_ in kbs[1:]:
+                if re.match(r"(eyeWide|browInnerUp|jawOpen|mouthStretch|mouthFunnel|browOuterUp)", kb_.name): kb_.slider_max = 1.6
+            def face(f, **kv):
+                for base, v in kv.items():
+                    for n in (base, base + "Left", base + "Right"):
+                        if n in kbs: kbs[n].value = v; kbs[n].keyframe_insert("value", frame=int(f))
+            calm = dict(eyeWide=0, browInnerUp=0, jawOpen=0, mouthStretch=0, mouthSmile=0, browDown=0, eyeSquint=0, mouthFunnel=0, browOuterUp=0)
+            face(1, **dict(calm, mouthSmile=0.7, eyeSquint=0.25))                                          # cocky
+            face(crouch, **dict(calm, mouthSmile=0.35, browDown=0.5, eyeSquint=0.3))                       # focus
+            face(t_land + 4, **dict(calm, mouthSmile=0.8, eyeWide=0.3))                                     # he made it!
+            face(wb[0] + 10, **dict(calm, eyeWide=1.1, browInnerUp=1.0, jawOpen=0.35, mouthStretch=0.5))    # uh oh
+            face(p_hit + 3, **dict(calm, eyeWide=1.5, browInnerUp=1.4, jawOpen=1.3, mouthStretch=1.2, browOuterUp=1.3))   # AAAH
+            face(fz[0], **dict(calm, eyeWide=1.55, browInnerUp=1.45, jawOpen=1.4, mouthStretch=1.25, browOuterUp=1.35))
+
+def cs_camera(i, fx, f0, f1, alt=False):
+    from mathutils import Vector
+    T = HOOK["T"]; x_ = next((x for x in fx if x in CS_FX), "cride")
+    tab = {"cride":  ("truck", 20, (-3.5, -7.5, -0.2), (-2.6, -6.4, 0.1)),        # low wide: the pickup, him standing in the back
+           "cspeed": ("truck", 18, (2.2, -3.2, -0.55), (1.6, -2.7, -0.6)),          # low by the front wheel, road screaming past
+           "cjump":  ("man", 18, (3.2, -4.0, -0.7), (2.2, -4.6, -0.9)),
+           "cair":   ("face", 16, (0.35, -1.05, -0.15), (0.3, -0.9, -0.2)),         # face-cam in the air beside the truck
+           "cland":  ("board", 16, (1.1, -0.9, 0.02), (0.9, -0.75, 0.04)),          # road level: the wheels slap down
+           "cwobble": ("board", 20, (1.6, -0.55, 0.12), (1.25, -0.45, 0.1)),        # from the front, board and legs shaking
+           "cpebble": ("pebble", 55, None, None),
+           "cthrow": ("man", 20, (1.5, -6.0, 0.2), (2.4, -5.0, 0.3)),
+           "cfreeze": ("man", 24, None, None),
+           "cbuild": ("bar", 18, None, None)}
+    if alt: tab["cride"] = ("face", 22, (0.9, -1.3, -0.35), (0.75, -1.1, -0.3))
+    tn, lens, a, b = tab.get(x_, tab["cride"])
+    if tn == "pebble":
+        e = T.get("pebble") or D.objects.new("SS_FOCUS_HOOK_pebble", None)
+        if "pebble" not in T: coll("SS_CAMERAS").objects.link(e); T["pebble"] = e
+        e.location = HOOK["peb"].location + Vector((-0.05, 0, 0.02))
+    if tn not in T: tn = "man"
+    cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
+    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ in ("cride", "cspeed", "cpebble") else 5.6
+    if x_ == "cpebble":                                                  # macro, locked off on the road: the board arrives and stops dead
+        cam.animation_data_clear(); cam.constraints.clear(); p = HOOK["peb"].location
+        for f, off in ((f0, (-0.42, -0.62, 0.05)), (f1, (-0.36, -0.55, 0.06))):
+            cam.location = p + Vector(off); cam.keyframe_insert("location", frame=f)
+        tr = cam.constraints.new("TRACK_TO"); tr.target = T["pebble"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+        cam.data.dof.use_dof = True; cam.data.dof.focus_object = T["pebble"]; cam.data.dof.aperture_fstop = 2.0
+        cam.data.clip_start = 0.005; cam["ss_pov"] = True
+    elif x_ == "cfreeze":
+        cam.animation_data_clear()
+        for k in range(9):
+            t = k / 8; f = int(f0 + (f1 - f0) * t); az = math.radians(-150 + 110 * t); r = 2.8
+            cam.location = (r * math.cos(az), r * math.sin(az), 0.1 + 0.5 * t); cam.keyframe_insert("location", frame=f)
+        set_interp(cam, "BEZIER")
+    elif x_ == "cbuild":                                                 # crane up the 14 m line beside the frozen man
+        cam.animation_data_clear(); cam.constraints.clear(); xf = HOOK["x_freeze"]; O = HOOK["O"]
+        for f, p in ((f0, (xf - 3.0, O.y + 6.5, O.z + 1.2)), (f1, (xf - 4.5, O.y + 9.0, O.z + 6.5))):
+            cam.location = p; cam.keyframe_insert("location", frame=f)
+        tr = cam.constraints.new("TRACK_TO"); tr.target = T["bar"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
+        cam.data.dof.use_dof = False; cam["ss_pov"] = True
+    else:
+        for f, v in ((f0, a), (f1, b)):
+            cam.location = v; cam.keyframe_insert("location", frame=f)
+    if x_ in ("cair", "cwobble", "cthrow", "cspeed", "cland"):
+        for idx in range(3): _noise_on(cam, "location", idx, 0.03 if x_ != "cwobble" else 0.05, 2.5, f0, f1, idx * 5.0 + i)
+    if x_ in ("cair", "cthrow", "cland", "cwobble"): cam.data.dof.use_dof = False
+    cam["ss_cs"] = x_
+    return cam
+
+def _cs_zack_post(s, plan, sf, cams, grp):
+    """Wind streaks past the lens on the fast shots, the 60 km/h dial."""
+    if HOOK.get("type") != "car_skate": return
+    for i, cam in enumerate(cams):
+        x_ = cam.get("ss_cs") if cam else None
+        if not x_: continue
+        f0, f1, _ = sf[i]
+        if x_ in ("cair", "cthrow", "cwobble", "cspeed"): fx_speedlines(cam, f0, f1, travel=(-1, 0), n=18, seed=i)
+        if x_ in ("cspeed", "cair", "cfreeze"):
+            vals = {f: 60.0 for f in range(f0, f1 + 1, 4)}; vals[f0] = 0.0; vals[f0 + 6] = 62.0; vals[f0 + 10] = 60.0
+            if x_ != "cspeed": vals[f0] = 60.0
+            fx_gauge(cam, f0, f1, vals, 100, "km/h", corner=(-1, 1), ticks=[0, 25, 50, 75, 100])
+ZACK_POST.append(_cs_zack_post)
 
 # ---------------- TOUCH HOOK: actor standing at an old wooden fence, slides his hand, gets stabbed, pulls back ----------------
 def block_hook_touch(hook, actor_root, actor_h, sf, frames):
@@ -8089,7 +8500,7 @@ def build_scene(plan):
     s = bpy.context.scene; s.timeline_markers.clear(); cuts = []; cams = []; punch = []; events = []; xr = []; grp = []
     for i, sh in enumerate(shots):
         f0, f1, fx = sf[i]
-        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake", "lion_attack", "roof_jump")):
+        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake", "lion_attack", "roof_jump", "car_skate")):
             cam = hook_camera(i, fx, f0, f1); cams.append(cam); grp.append("hook")
             m = s.timeline_markers.new("%02d_hook" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
             for x in fx:
@@ -9162,7 +9573,7 @@ def _is_sitting(arm, bm, f):
     leg = (hip - knee).length + (knee - foot).length
     return (hip.z - foot.z) < 0.7 * leg
 
-NO_MOTION_KITS = {"sleep_pain", "touch_pain", "transfusion", "wheelie", "hair_lift", "roof_jump"}   # bed / bike / rope contact: kit keeps control
+NO_MOTION_KITS = {"sleep_pain", "touch_pain", "transfusion", "wheelie", "hair_lift", "roof_jump", "car_skate"}   # bed / bike / rope contact: kit keeps control
 
 def apply_actor_motion(s, plan, sp=None):
     """Every shot where the human DOES something (from the shot-list beats or the voiceover line) gets real motion capture
@@ -9272,6 +9683,7 @@ HOOK_KITS = {
     "quake": "how earthquakes happen: plates, fault, waves, a street shaking",
     "lion_attack": "a lion stalks a man sitting at a valley edge, charges, he dives aside, relief",
     "roof_jump": "a man jumps off a tall building roof holding an umbrella like a parachute; it flips; freeze before the ground",
+    "car_skate": "a man jumps off a moving pickup truck onto a skateboard; he keeps the car's speed, wobble, a pebble stops the board, he flies",
 }
 STORY_HINT = re.compile(r"\b(a|the|an)\s+(man|woman|boy|girl|kid|child|person|guy|lion|tiger|dog|cat|shark|bear|snake)\b.*\b("
                         r"attack|attacks|saves?|runs?|falls?|jumps?|chases?|fights?|escapes?|sits?|walks?|finds?|meets?|dodges?|bites?)",
