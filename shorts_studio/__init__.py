@@ -4450,9 +4450,9 @@ def _cs_animate(segs, frames):
     lab = zack_label("SS_CS_PebLbl", C, "1 cm", 0.03, parent=None, loc=(peb.location.x + 0.02, peb.location.y - 0.06, 0.06), plate=True)
     for o in [lab] + list(lab.children_recursive): key_visibility(o, [(pb[0], p_hit - 6)], True)
     if bd:
-        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 2.0, O.y + 10.45, O.z + 7.0), vertical=True, label_size=2.2, col=(1.0, 0.82, 0.08), plate=True)
+        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 2.0, O.y + 8.4, O.z + 7.0), vertical=True, label_size=2.2, col=(1.0, 0.82, 0.08), plate=True)
         for o in [bar] + list(bar.children_recursive): key_visibility(o, [(bd[0] + 6, frames + 1)], True)
-        tgt_e = D.objects.new("SS_FOCUS_HOOK_bar", None); coll("SS_CAMERAS").objects.link(tgt_e); tgt_e.location = (H_["x_freeze"] + 1.0, O.y + 3.0, O.z + 4.2)
+        tgt_e = D.objects.new("SS_FOCUS_HOOK_bar", None); coll("SS_CAMERAS").objects.link(tgt_e); tgt_e.location = (H_["x_freeze"] + 1.0, O.y + 2.0, O.z + 4.6)
         H_["T"]["bar"] = tgt_e
     # body: real mocap
     if arm and bm:
@@ -4553,10 +4553,10 @@ def cs_camera(i, fx, f0, f1, alt=False):
         set_interp(cam, "BEZIER")
     elif x_ == "cbuild":                                                 # crane up the 14 m line beside the frozen man
         cam.animation_data_clear(); cam.constraints.clear(); xf = HOOK["x_freeze"]; O = HOOK["O"]
-        for f, p in ((f0, (xf - 5.0, O.y - 5.0, O.z + 0.7)), (f1, (xf - 6.5, O.y - 7.5, O.z + 3.2))):   # behind-left, rising: frozen man + the 14 m wall
+        for f, p in ((f0, (xf - 2.4, O.y - 3.8, O.z + 0.45)), (f1, (xf - 3.4, O.y - 5.4, O.z + 1.8))):   # close behind-left, rising: big frozen man + the 14 m wall
             cam.location = p; cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["bar"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
-        cam.data.dof.use_dof = False; cam["ss_pov"] = True; cam.data.lens = 15
+        cam.data.dof.use_dof = False; cam["ss_pov"] = True; cam.data.lens = 14
     else:
         for f, v in ((f0, a), (f1, b)):
             cam.location = v; cam.keyframe_insert("location", frame=f)
@@ -7353,7 +7353,7 @@ def zack_measure(name, C, length, label, parent, loc, vertical=False, label_size
     s = bpy.context.scene; m = _emit_mat("SS_ZackWhite" if col == (1, 1, 1) else "SS_ZackLine_%d%d%d" % tuple(int(v * 9) for v in col), col, 2.2)
     root = D.objects.new(name, None); C.objects.link(root); root.parent = parent; root.location = loc
     turn = D.objects.new(name + "_Turn", None); C.objects.link(turn); turn.parent = root
-    th = max(0.008, 0.006 * length)
+    th = max(0.008, (0.011 if vertical else 0.006) * length)
     if vertical:
         bar = _box(name + "_Bar", C, (0, 0, 0), (th, th, length), m); ticks = [(0, 0, sz * length / 2) for sz in (-1, 1)]; tdim = (0.07 * length, th, th)
     else:
