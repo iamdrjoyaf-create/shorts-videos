@@ -4281,7 +4281,7 @@ def block_hook_carskate(hook, actor_root, actor_h, sf, frames):
     for sy in (-1, 1):                                                   # blocks of buildings, a gap now and then
         x = X0 - 40
         while x < X1 + 40:
-            w = rnd.uniform(10, 17); h = rnd.uniform(9, 34)
+            w = rnd.uniform(10, 17); h = rnd.uniform(4.5, 9.5) if sy < 0 else rnd.uniform(17, 40)
             _box("SS_CS_Bld", C, Vector((x + w / 2, O.y + sy * (10.6 + 7), O.z + h / 2)), (w - 0.6, 14, h), fac); x += w + rnd.choice((0.4, 0.4, 0.4, 3.5))
         x = X0 - 20
         while x < X1 + 20:                                               # street lamps: something to whip past the lens
@@ -4289,14 +4289,19 @@ def block_hook_carskate(hook, actor_root, actor_h, sf, frames):
             arm_ = _box("SS_CS_LampArm", C, Vector((x, O.y + sy * 6.3, O.z + 5.9)), (0.12, 1.4, 0.1), pole); x += 24
     _box("SS_CS_Ground", C, Vector((Xc, O.y, O.z - 0.12)), (Lr + 200, 200, 0.1), _set_mat("SS_CS_Dirt", (0.25, 0.24, 0.22), 0.9, 0.2, 2))
     sun = D.lights.new("SS_CS_Sun", "SUN"); sun.energy = 4.2; sun.color = (1.0, 0.94, 0.84); sun.angle = math.radians(4.0)
-    so = D.objects.new("SS_CS_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(48), 0, math.radians(-30))
+    so = D.objects.new("SS_CS_Sun", sun); C.objects.link(so); so.rotation_euler = (math.radians(30), 0, math.radians(-30))   # high sun: short shadows, road in the light
     # ---------------- truck ----------------
     lane = O.y + 1.6; land_y = O.y - 1.2
-    truck, pivots, tlen = _cs_truck(C, Vector((O.x, lane, O.z)))
-    truck_x0 = truck.location.x - O.x                                    # offset of the root from the truck centre
+    truck, pivots, _ = _cs_truck(C, Vector((O.x, lane, O.z)))
     bpy.context.view_layer.update()
-    hit = bpy.context.scene.ray_cast(bpy.context.evaluated_depsgraph_get(), Vector((O.x - 0.28 * tlen, lane, O.z + 4)), Vector((0, 0, -1)))
-    bed_z = hit[1].z if hit[0] else O.z + 0.78; bed_dx = -0.28 * tlen     # standing spot in the open bed, behind the cab
+    tpts = [o.matrix_world @ Vector(c) for o in truck.children_recursive if o.type == "MESH" for c in o.bound_box]
+    txa, txb = min(p.x for p in tpts), max(p.x for p in tpts); tcx = (txa + txb) / 2; tlen = txb - txa
+    bed_x = txa + 0.28 * tlen; bed_z = O.z + 0.78                         # standing spot in the open bed, behind the cab
+    dg = bpy.context.evaluated_depsgraph_get()
+    for dy in (0.0, 0.15, -0.15):
+        hit = bpy.context.scene.ray_cast(dg, Vector((bed_x, lane + dy, O.z + 3.5)), Vector((0, 0, -1)))
+        if hit[0] and O.z + 0.4 < hit[1].z < O.z + 1.3: bed_z = hit[1].z; break
+    bed_dx = bed_x - tcx; H_tc = tcx - O.x
     # ---------------- skateboard, pebble ----------------
     board, deck, bwheels = _skateboard("SS_CS_Board", C)
     peb = _pebble("SS_CS_Pebble", C)
@@ -4334,12 +4339,11 @@ def block_hook_carskate(hook, actor_root, actor_h, sf, frames):
         bpy.context.view_layer.update(); e.matrix_world = Matrix.Translation(arm.matrix_world @ arm.pose.bones[sp].head)
     else:
         tgt("face", Vector((0, 0, H * 0.92)), man); tgt("man", Vector((0, 0, H * 0.55)), man)
-    tgt("truck", Vector((0, 0, 0)), truck); T["truck"].matrix_world = Matrix.Translation(Vector((O.x, lane, O.z + 0.9)))
-    T["truck"].parent = truck; T["truck"].matrix_parent_inverse = truck.matrix_world.inverted()
+    tgt("truck", truck.matrix_world.inverted() @ Vector((tcx, lane, O.z + 0.9)), truck)
     tgt("wheel", Vector((0, 0, 0)), board); T["wheel"].location = (0.27, -0.09, 0.03)
     tgt("board", Vector((0, 0, 0)), board); T["board"].location = (0, 0, 0.12)
     HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="car_skate", man=man, arm=arm, bm=bm_, truck=truck, tpiv=pivots,
-                board=board, bwheels=bwheels, peb=peb, lane=lane, land_y=land_y, bed_z=bed_z, bed_dx=bed_dx, X0=X0)
+                board=board, bwheels=bwheels, peb=peb, lane=lane, land_y=land_y, bed_z=bed_z, bed_dx=bed_dx, X0=X0, tc=H_tc)
     segs = []
     for f0, f1, fx in sf:
         x_ = next((x for x in fx if x in CS_FX), None)
@@ -4373,10 +4377,10 @@ def _cs_animate(segs, frames):
             s_ += r * (min(f, fb) - fa)
         return s_
     tau0 = tau(jp[0])
-    def X(f): return O.x + V * (tau(f) - tau0)                           # x of the moving world (truck centre)
+    def X(f): return O.x + H_.get("tc", 0.0) + V * (tau(f) - tau0)      # x of the moving world (truck centre)
     H_.update(r_air=r_air, r_fly=r_fly)
     # truck: constant speed (in story time), wheels rolling
-    tx0 = truck.location.x - O.x; kf = sorted({1, frames} | {b for b, _ in brk})
+    tx0 = truck.location.x - O.x - H_.get("tc", 0.0); kf = sorted({1, frames} | {b for b, _ in brk})
     for f in kf:
         truck.location.x = X(f) + tx0; truck.keyframe_insert("location", index=0, frame=f)
     for piv in H_["tpiv"]:
@@ -4444,9 +4448,9 @@ def _cs_animate(segs, frames):
     lab = zack_label("SS_CS_PebLbl", C, "1 cm", 0.035, parent=None, loc=(peb.location.x, peb.location.y, 0.07))
     for o in [lab] + list(lab.children_recursive): key_visibility(o, [pb], True)
     if bd:
-        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 1.5, O.y - 10.4, O.z + 7.0), vertical=True, label_size=1.6)
+        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 2.0, O.y + 10.45, O.z + 7.0), vertical=True, label_size=1.6)
         for o in [bar] + list(bar.children_recursive): key_visibility(o, [(bd[0] + 6, frames + 1)], True)
-        tgt_e = D.objects.new("SS_FOCUS_HOOK_bar", None); coll("SS_CAMERAS").objects.link(tgt_e); tgt_e.location = (H_["x_freeze"] + 1.0, O.y - 6, O.z + 5.5)
+        tgt_e = D.objects.new("SS_FOCUS_HOOK_bar", None); coll("SS_CAMERAS").objects.link(tgt_e); tgt_e.location = (H_["x_freeze"] + 1.2, O.y + 4.0, O.z + 5.0)
         H_["T"]["bar"] = tgt_e
     # IK: right hand on the board until he lets go
     if arm and bm and "forearmr" in bm:
@@ -4454,6 +4458,15 @@ def _cs_animate(segs, frames):
         pole = D.objects.new("SS_CS_Elbow_r", None); C.objects.link(pole); pole.parent = man; pole.location = (-0.3, -0.6, 1.0)
         c = arm.pose.bones[bm["forearmr"]].constraints.new("IK"); c.target = hand_t; c.pole_target = pole; c.chain_count = 2; c.pole_angle = math.radians(-90)
         for f, v in ((1, 1.0), (drop, 1.0), (drop + 3, 0.0)): c.influence = v; c.keyframe_insert("influence", frame=f)
+    # feet stay on the deck from the landing to the pebble (IK), left foot forward
+    if arm and bm and "shinl" in bm and "shinr" in bm:
+        for s_, dx in (("l", 0.19), ("r", -0.19)):
+            ft = D.objects.new("SS_CS_Foot_" + s_, None); C.objects.link(ft); ft.parent = board; ft.location = (dx, 0.0, 0.17)
+            kp_ = D.objects.new("SS_CS_Knee_" + s_, None); C.objects.link(kp_); kp_.parent = board; kp_.location = (dx * 1.3, -0.7, 0.55)
+            c = arm.pose.bones[bm["shin" + s_]].constraints.new("IK"); c.target = ft; c.pole_target = kp_; c.chain_count = 2
+            c.pole_angle = math.radians(-90)
+            for f, v in ((1, 0.0), (t_land - 1, 0.0), (t_land + 2, 1.0), (p_hit, 1.0), (p_hit + 2, 0.0)):
+                c.influence = v; c.keyframe_insert("influence", frame=f)
     # body: real mocap
     if arm and bm:
         def clip(words, a, b, start_name, parts=("spine", "head", "legs"), speed=1.0):
@@ -4524,7 +4537,7 @@ def cs_camera(i, fx, f0, f1, alt=False):
         set_interp(cam, "BEZIER")
     elif x_ == "cbuild":                                                 # crane up the 14 m line beside the frozen man
         cam.animation_data_clear(); cam.constraints.clear(); xf = HOOK["x_freeze"]; O = HOOK["O"]
-        for f, p in ((f0, (xf - 3.0, O.y + 6.5, O.z + 1.2)), (f1, (xf - 4.5, O.y + 9.0, O.z + 6.5))):
+        for f, p in ((f0, (xf - 2.5, O.y - 5.0, O.z + 0.9)), (f1, (xf - 3.5, O.y - 7.5, O.z + 4.5))):   # behind him, rising: man + 14 m wall
             cam.location = p; cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["bar"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
         cam.data.dof.use_dof = False; cam["ss_pov"] = True
