@@ -167,10 +167,20 @@ Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi ban
 - Abhi bhi Zack tak nahi: MakeHuman chehre (Zack ke custom sculpt nahi), buildings procedural boxes (Zack ke detailed sets nahi),
   bheed ke log ek jaise, x-ray/cutaway aur red-circle callout is video me nahi lage.
 
-## 14. 2.27.0 (7 Dec 2026) - Mixamo library (BLENDER ME ABHI TEST NAHI HUA: PC bridge disconnected tha)
+## 14. 2.27.0 (7 Dec 2026) - Mixamo library (install + folder logic Blender me chala; asli Mixamo FBX abhi folder me nahi)
 - User: "Mixamo me sab hai, Sketchfab use kar, baaki movement normal control". Mixamo ka koi public download API nahi (Adobe login),
   isliye library folder: `<Projects>/_mixamo/characters` (With Skin) + `moves` (Without Skin, 30 fps). Preferences me `Mixamo folder`.
 - `ACTOR: mixamo remy | 1.78` -> `mixamo_actor` (nahi mila to MakeHuman). `pick_mocap` pehle library ke moves deta hai (+40 score,
   trial "mx:<path>"), `bvh_source` "mx:" ko `fbx_source` se padhta hai (cache) -> har kit me apne-aap. Path/fall/jump keyframes waise hi.
 - Button "Mixamo library check" (`ss.mixamo_pack`): folder banata hai, `SS_MIXAMO` text me missing list (`MIXAMO_PACK`).
 - Pending test: Mixamo character pe roof kit (IK grip, _bone_map), FBX moves ka retarget, Mixamo chehre pe shape keys nahi (expression nahi).
+
+## 15. 2.28.0 (8 Dec 2026) - car_skate kit: "What if you jump out of a moving car onto a skateboard?"
+- `HOOK: car_skate`, fx: cride cspeed cjump cair cland cwobble cpebble cthrow cfreeze cbuild. Script: scripts/car_skate_script.txt.
+- Truck: Sketchfab "Carry Pickup | Suzuki" (CC BY, token se, cache `_assets/sketchfab_carry`), tyre 0.6 m pe scale, pahiye pivots pe ghoomte hain.
+  Skateboard (`_skateboard`), pebble, asphalt (Geometry Position noise) procedural.
+- BULLET TIME: `tau(f)` - hawa me aur udte waqt poori duniya slow, freeze pe time ruk jaata hai (truck bhi). Travel (x) keys hamesha LINEAR.
+- IK mocap ke BAAD lagao (mocap action badal deta hai, constraint influence keys mit jaati hain): board grip, haath faile, hawa me ghutne,
+  deck pe pair. Labels: `zack_label(plate=True)`, `zack_measure(col=, plate=)`.
+- Facts: inertia; wobble ~30-40 km/h (street boards); 60 km/h -> v^2/2g = 14.2 m (~5 manzil); record 151.83 km/h (Poncelet, 22 Sep 2026).
+- Video bani, 10/10 shot viewport (world on) me dekhe, SS_EDIT pe save, render nahi.

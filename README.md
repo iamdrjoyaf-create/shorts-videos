@@ -37,6 +37,10 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 Iske liye ek free AI chahiye: Gemini API key (Preferences > Shorts Studio), ya laptop pe Ollama.
 
 
+## Naya in 2.28 - car_skate kit
+- "What if you jump out of a moving car onto a skateboard?" - Sketchfab pickup truck, skateboard, bullet time, pebble macro, 14 m comparison.
+- Mixamo library (2.27): `_mixamo/characters` + `_mixamo/moves`, har kit apne-aap use karta hai.
+
 ## Naya in 2.26 - "Zack pass" (asli Zack D Films videos naap ke)
 - 13 Zack videos (12 min) har second dekhe aur naape: brightness 0.39, gehre kaale, saturation 0.45, camera hamesha hilta.
   Hamari purani video: 0.58 / fika (0.19) / static. Ab har video pe **Zack pass** chalta hai:
