@@ -4448,25 +4448,10 @@ def _cs_animate(segs, frames):
     lab = zack_label("SS_CS_PebLbl", C, "1 cm", 0.035, parent=None, loc=(peb.location.x, peb.location.y, 0.07))
     for o in [lab] + list(lab.children_recursive): key_visibility(o, [pb], True)
     if bd:
-        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 2.0, O.y + 10.45, O.z + 7.0), vertical=True, label_size=1.6)
+        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 2.0, O.y + 10.45, O.z + 7.0), vertical=True, label_size=2.4)
         for o in [bar] + list(bar.children_recursive): key_visibility(o, [(bd[0] + 6, frames + 1)], True)
         tgt_e = D.objects.new("SS_FOCUS_HOOK_bar", None); coll("SS_CAMERAS").objects.link(tgt_e); tgt_e.location = (H_["x_freeze"] + 1.2, O.y + 4.0, O.z + 5.0)
         H_["T"]["bar"] = tgt_e
-    # IK: right hand on the board until he lets go
-    if arm and bm and "forearmr" in bm:
-        hand_t = D.objects.new("SS_CS_Hand_r", None); C.objects.link(hand_t); hand_t.parent = board; hand_t.location = (0.36, -0.03, 0.1)
-        pole = D.objects.new("SS_CS_Elbow_r", None); C.objects.link(pole); pole.parent = man; pole.location = (-0.3, -0.6, 1.0)
-        c = arm.pose.bones[bm["forearmr"]].constraints.new("IK"); c.target = hand_t; c.pole_target = pole; c.chain_count = 2; c.pole_angle = math.radians(-90)
-        for f, v in ((1, 1.0), (drop, 1.0), (drop + 3, 0.0)): c.influence = v; c.keyframe_insert("influence", frame=f)
-    # feet stay on the deck from the landing to the pebble (IK), left foot forward
-    if arm and bm and "shinl" in bm and "shinr" in bm:
-        for s_, dx in (("l", 0.19), ("r", -0.19)):
-            ft = D.objects.new("SS_CS_Foot_" + s_, None); C.objects.link(ft); ft.parent = board; ft.location = (dx, 0.0, 0.17)
-            kp_ = D.objects.new("SS_CS_Knee_" + s_, None); C.objects.link(kp_); kp_.parent = board; kp_.location = (dx * 1.3, -0.7, 0.55)
-            c = arm.pose.bones[bm["shin" + s_]].constraints.new("IK"); c.target = ft; c.pole_target = kp_; c.chain_count = 2
-            c.pole_angle = math.radians(-90)
-            for f, v in ((1, 0.0), (t_land - 1, 0.0), (t_land + 2, 1.0), (p_hit, 1.0), (p_hit + 2, 0.0)):
-                c.influence = v; c.keyframe_insert("influence", frame=f)
     # body: real mocap
     if arm and bm:
         def clip(words, a, b, start_name, parts=("spine", "head", "legs"), speed=1.0):
@@ -4483,6 +4468,35 @@ def _cs_animate(segs, frames):
              speed=(t_off - crouch + AIR + 7) / max(1, t_land + 7 - crouch))
         clip(["balance", "balancing", "wobble"], t_land + 7, p_hit, "relief", parts=("spine", "head", "arms", "legs"), speed=0.8)
         clip(["fall", "falling", "flail"], p_hit + 1, fz[0], "fall", parts=("spine", "head", "arms", "legs"), speed=max(0.2, r_fly * 1.2))
+        # IK AFTER the mocap (mocap replaces the armature action, which also holds constraint influence keys)
+        def ik(bone, target, pole, keys, name):
+            c = arm.pose.bones[bone].constraints.new("IK"); c.name = name; c.target = target; c.pole_target = pole
+            c.chain_count = 2; c.pole_angle = math.radians(-90)
+            for f, v in keys: c.influence = v; c.keyframe_insert("influence", frame=int(f))
+            return c
+        def emp(nm, par, loc):
+            e = D.objects.new(nm, None); C.objects.link(e); e.parent = par; e.location = loc; e.empty_display_size = 0.05; return e
+        def moving(e, keys):
+            for f, loc in keys: e.location = loc; e.keyframe_insert("location", frame=int(f))
+        a_in, a_out = t_off - 2, t_land - 3
+        # right hand on the board until he lets go; then both arms: spread in the air, out for balance on the board
+        hb = emp("SS_CS_Hand_board", board, (0.36, -0.03, 0.1)); eb = emp("SS_CS_Elbow_board", man, (-0.3, -0.6, 1.0))
+        ik(bm["forearmr"], hb, eb, ((1, 1.0), (drop, 1.0), (drop + 3, 0.0)), "SS_IK_board")
+        for s_, sy in (("l", 1), ("r", -1)):
+            ht = emp("SS_CS_HandT_" + s_, man, (0.1, sy * 0.72, 1.45)); el = emp("SS_CS_ElbowT_" + s_, man, (-0.45, sy * 0.7, 1.1))
+            moving(ht, ((a_in, (0.25, sy * 0.55, 1.25)), (a_in + 8, (0.1, sy * 0.78, 1.55)), (a_out, (0.15, sy * 0.74, 1.45)),
+                        (t_land + 6, (0.2, sy * 0.7, 1.15)), (p_hit, (0.15, sy * 0.72, 1.3)), (p_hit + 6, (0.35, sy * 0.6, 1.7))))
+            for k_ in range(t_land + 10, p_hit, 5):                        # arms windmill as the wobble grows
+                w = max(0.0, (k_ - wb[0]) / max(1, p_hit - wb[0]))
+                ht.location = (0.15 + 0.25 * w * math.sin(k_ * 0.9 + sy), sy * 0.72, 1.2 + 0.35 * w * math.cos(k_ * 0.9 + sy)); ht.keyframe_insert("location", frame=k_)
+            ik(bm["forearm" + s_], ht, el, ((1, 0.0), (drop + 2, 0.0), (drop + 8, 0.85), (p_hit + 4, 0.85), (p_hit + 10, 0.0)), "SS_IK_arm")
+        # legs: knees tucked in the air, then feet glued to the deck from the landing to the pebble
+        for s_, sy, dx in (("l", 1, 0.19), ("r", -1, -0.19)):
+            fa = emp("SS_CS_FootAir_" + s_, man, (0.18 if s_ == "l" else 0.02, sy * 0.13, 0.62 if s_ == "l" else 0.5))
+            ka = emp("SS_CS_KneeAir_" + s_, man, (0.9, sy * 0.15, 0.75))
+            ik(bm["shin" + s_], fa, ka, ((1, 0.0), (a_in, 0.0), (a_in + 6, 1.0), (a_out, 1.0), (t_land, 0.0)), "SS_IK_air")
+            ft = emp("SS_CS_Foot_" + s_, board, (dx, 0.0, 0.17)); kp_ = emp("SS_CS_Knee_" + s_, board, (dx * 1.3, -0.7, 0.55))
+            ik(bm["shin" + s_], ft, kp_, ((1, 0.0), (t_land - 1, 0.0), (t_land + 2, 1.0), (p_hit, 1.0), (p_hit + 2, 0.0)), "SS_IK_deck")
         body = next((cc for cc in arm.children_recursive if cc.type == "MESH" and cc.data.shape_keys and "eyeWideLeft" in cc.data.shape_keys.key_blocks), None)
         if body:
             kbs = body.data.shape_keys.key_blocks
@@ -4503,9 +4517,9 @@ def _cs_animate(segs, frames):
 def cs_camera(i, fx, f0, f1, alt=False):
     from mathutils import Vector
     T = HOOK["T"]; x_ = next((x for x in fx if x in CS_FX), "cride")
-    tab = {"cride":  ("truck", 20, (-3.5, -7.5, -0.2), (-2.6, -6.4, 0.1)),        # low wide: the pickup, him standing in the back
+    tab = {"cride":  ("truck", 20, (-2.6, -4.8, -0.2), (-1.9, -4.1, 0.0)),        # low wide: the pickup, him standing in the back
            "cspeed": ("truck", 18, (2.2, -3.2, -0.55), (1.6, -2.7, -0.6)),          # low by the front wheel, road screaming past
-           "cjump":  ("man", 18, (3.2, -4.0, -0.7), (2.2, -4.6, -0.9)),
+           "cjump":  ("man", 18, (2.2, -2.9, -0.6), (1.4, -3.4, -0.8)),
            "cair":   ("face", 16, (0.35, -1.05, -0.15), (0.3, -0.9, -0.2)),         # face-cam in the air beside the truck
            "cland":  ("board", 16, (1.1, -0.9, 0.02), (0.9, -0.75, 0.04)),          # road level: the wheels slap down
            "cwobble": ("board", 20, (1.6, -0.55, 0.12), (1.25, -0.45, 0.1)),        # from the front, board and legs shaking
@@ -4537,10 +4551,10 @@ def cs_camera(i, fx, f0, f1, alt=False):
         set_interp(cam, "BEZIER")
     elif x_ == "cbuild":                                                 # crane up the 14 m line beside the frozen man
         cam.animation_data_clear(); cam.constraints.clear(); xf = HOOK["x_freeze"]; O = HOOK["O"]
-        for f, p in ((f0, (xf - 2.5, O.y - 5.0, O.z + 0.9)), (f1, (xf - 3.5, O.y - 7.5, O.z + 4.5))):   # behind him, rising: man + 14 m wall
+        for f, p in ((f0, (xf - 1.2, O.y - 2.6, O.z + 0.5)), (f1, (xf - 2.0, O.y - 4.2, O.z + 2.6))):   # just behind him, rising: man + 14 m wall
             cam.location = p; cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["bar"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
-        cam.data.dof.use_dof = False; cam["ss_pov"] = True
+        cam.data.dof.use_dof = False; cam["ss_pov"] = True; cam.data.lens = 15
     else:
         for f, v in ((f0, a), (f1, b)):
             cam.location = v; cam.keyframe_insert("location", frame=f)
