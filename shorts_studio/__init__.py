@@ -4415,7 +4415,8 @@ def _cs_animate(segs, frames):
     H_["x_freeze"] = man.location.x
     for fc in fcurves(man):
         for kp in fc.keyframe_points:
-            kp.interpolation = "BEZIER" if kp.co.x <= t_land + 7 else "LINEAR"
+            along = fc.data_path == "location" and fc.array_index == 0       # travel along the road: never eased (would lag the truck)
+            kp.interpolation = "BEZIER" if kp.co.x <= t_land + 7 and not along else "LINEAR"
             if abs(kp.co.x - fly_end) < 0.5: kp.interpolation = "CONSTANT"
     # board: hangs from his right hand, tossed onto the road at the truck's speed, rolls, wobbles, hits the pebble
     def bkey(f, x, y, z, rx=0.0, ry=0.0, rz=0.0):
@@ -4436,7 +4437,8 @@ def _cs_animate(segs, frames):
     for k, (df, dx, pitch) in enumerate(((2, 0.06, 6), (4, 0.09, 14), (7, 0.1, 8), (11, 0.1, 0))):   # front wheel stops dead, tail kicks up
         bkey(p_hit + df, xs + dx, land_y, 0.0 + 0.02 * (pitch > 0), 0, math.radians(pitch))
     for fc in fcurves(board):
-        for kp in fc.keyframe_points: kp.interpolation = "LINEAR" if kp.co.x >= t_road + 6 else "BEZIER"
+        along = fc.data_path == "location" and fc.array_index == 0
+        for kp in fc.keyframe_points: kp.interpolation = "LINEAR" if kp.co.x >= t_road + 6 or along else "BEZIER"
     for piv in H_["bwheels"]:                                            # skate wheels roll with the board, lock at the pebble
         for f, d in ((t_road, 0.0), (t_off, X(t_off) - X(t_road)), (t_land, X(t_land) - X(t_road)), (p_hit, X(p_hit) - X(t_road)), (frames, X(p_hit) - X(t_road) + 0.1)):
             piv.rotation_euler = (0, d / 0.026, 0); piv.keyframe_insert("rotation_euler", index=1, frame=f)
@@ -4445,12 +4447,12 @@ def _cs_animate(segs, frames):
     H_.update(t_land=t_land, p_hit=p_hit, t_road=t_road, drop=drop, t_off=t_off)
     C = coll("SS_HOOK")
     # callouts: the pebble, and the 14 m drop that 60 km/h equals
-    lab = zack_label("SS_CS_PebLbl", C, "1 cm", 0.035, parent=None, loc=(peb.location.x, peb.location.y, 0.07))
-    for o in [lab] + list(lab.children_recursive): key_visibility(o, [pb], True)
+    lab = zack_label("SS_CS_PebLbl", C, "1 cm", 0.03, parent=None, loc=(peb.location.x + 0.02, peb.location.y - 0.06, 0.06), plate=True)
+    for o in [lab] + list(lab.children_recursive): key_visibility(o, [(pb[0], p_hit - 6)], True)
     if bd:
-        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 2.0, O.y + 10.45, O.z + 7.0), vertical=True, label_size=2.4)
+        bar = zack_measure("SS_CS_14m", C, 14.0, "14 m", None, (H_["x_freeze"] + 2.0, O.y + 10.45, O.z + 7.0), vertical=True, label_size=2.2, col=(1.0, 0.82, 0.08), plate=True)
         for o in [bar] + list(bar.children_recursive): key_visibility(o, [(bd[0] + 6, frames + 1)], True)
-        tgt_e = D.objects.new("SS_FOCUS_HOOK_bar", None); coll("SS_CAMERAS").objects.link(tgt_e); tgt_e.location = (H_["x_freeze"] + 1.2, O.y + 4.0, O.z + 5.0)
+        tgt_e = D.objects.new("SS_FOCUS_HOOK_bar", None); coll("SS_CAMERAS").objects.link(tgt_e); tgt_e.location = (H_["x_freeze"] + 1.0, O.y + 3.0, O.z + 4.2)
         H_["T"]["bar"] = tgt_e
     # body: real mocap
     if arm and bm:
@@ -4551,7 +4553,7 @@ def cs_camera(i, fx, f0, f1, alt=False):
         set_interp(cam, "BEZIER")
     elif x_ == "cbuild":                                                 # crane up the 14 m line beside the frozen man
         cam.animation_data_clear(); cam.constraints.clear(); xf = HOOK["x_freeze"]; O = HOOK["O"]
-        for f, p in ((f0, (xf - 1.2, O.y - 2.6, O.z + 0.5)), (f1, (xf - 2.0, O.y - 4.2, O.z + 2.6))):   # just behind him, rising: man + 14 m wall
+        for f, p in ((f0, (xf - 5.0, O.y - 5.0, O.z + 0.7)), (f1, (xf - 6.5, O.y - 7.5, O.z + 3.2))):   # behind-left, rising: frozen man + the 14 m wall
             cam.location = p; cam.keyframe_insert("location", frame=f)
         tr = cam.constraints.new("TRACK_TO"); tr.target = T["bar"]; tr.track_axis = "TRACK_NEGATIVE_Z"; tr.up_axis = "UP_Y"
         cam.data.dof.use_dof = False; cam["ss_pov"] = True; cam.data.lens = 15
@@ -7324,7 +7326,7 @@ def _face_cam(o, s, upright=True):
     for c in [c for c in o.constraints if c.name.startswith("SS_face")]: o.constraints.remove(c)
     c = o.constraints.new("TRACK_TO"); c.name = "SS_face"; c.target = px; c.track_axis = "TRACK_Z"; c.up_axis = "UP_Y" if upright else "UP_X"
 
-def zack_label(name, C, text, size, parent=None, loc=(0, 0, 0), col=(1, 1, 1)):
+def zack_label(name, C, text, size, parent=None, loc=(0, 0, 0), col=(1, 1, 1), plate=False):
     """Bold white label with a soft dark shadow, always readable from the shot's camera."""
     s = bpy.context.scene; fnt = _zack_font()
     root = D.objects.new(name, None); C.objects.link(root)
@@ -7339,12 +7341,16 @@ def zack_label(name, C, text, size, parent=None, loc=(0, 0, 0), col=(1, 1, 1)):
             cu.materials.append(_emit_mat("SS_ZackShadow", (0, 0, 0), 0.0, alpha=0.55))
             cu.offset = size * 0.05; o.location = (size * 0.06, -size * 0.06, -0.004 * max(1.0, size / 0.2))
         _no_shadow(o)
+    if plate:                                                            # dark rounded backing so white text reads on white walls / sky
+        w_ = size * (0.62 * len(text) + 0.7); h_ = size * 1.45
+        pl = _box(name + "_Plate", C, (0, 0, -0.02 * max(1.0, size / 0.2)), (w_, h_, 0.001), _emit_mat("SS_ZackPlate", (0.0, 0.0, 0.0), 0.0, alpha=0.5), bevel=min(w_, h_) * 0.3)
+        pl.parent = root; _no_shadow(pl)
     _face_cam(root, s)
     return root
 
-def zack_measure(name, C, length, label, parent, loc, vertical=False, label_size=None, below=False, label_x=0.0):
+def zack_measure(name, C, length, label, parent, loc, vertical=False, label_size=None, below=False, label_x=0.0, col=(1, 1, 1), plate=False):
     """Zack size callout: thin white line with end ticks across the thing + big bold label. Line keeps facing the camera."""
-    s = bpy.context.scene; m = _emit_mat("SS_ZackWhite", (1, 1, 1), 2.2)
+    s = bpy.context.scene; m = _emit_mat("SS_ZackWhite" if col == (1, 1, 1) else "SS_ZackLine_%d%d%d" % tuple(int(v * 9) for v in col), col, 2.2)
     root = D.objects.new(name, None); C.objects.link(root); root.parent = parent; root.location = loc
     turn = D.objects.new(name + "_Turn", None); C.objects.link(turn); turn.parent = root
     th = max(0.008, 0.006 * length)
@@ -7359,7 +7365,7 @@ def zack_measure(name, C, length, label, parent, loc, vertical=False, label_size
         c = turn.constraints.new("LOCKED_TRACK"); c.name = "SS_face"; c.target = _active_cam_proxy(s)
         c.lock_axis = "LOCK_Z"; c.track_axis = "TRACK_NEGATIVE_Y"
     ls = label_size or max(0.16, 0.13 * length)
-    lab = zack_label(name + "_Lbl", C, label, ls, parent=turn, loc=((label_x, 0, (-1.15 if below else 0.95) * ls) if not vertical else (ls * 1.6, 0, 0)))
+    lab = zack_label(name + "_Lbl", C, label, ls, parent=turn, loc=((label_x, 0, (-1.15 if below else 0.95) * ls) if not vertical else (ls * 1.6, 0, 0)), plate=plate)
     return root
 
 def fx_speedlines(cam, f0, f1, travel=(0.0, 1.0), n=30, seed=0, depth=(1.2, 5.0), keep_center=0.38):
