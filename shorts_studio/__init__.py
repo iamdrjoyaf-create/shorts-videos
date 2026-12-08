@@ -4358,20 +4358,33 @@ def _cs_animate(segs, frames):
     jp = S("cjump", (120, 150)); ar = S("cair", (jp[1] + 1, jp[1] + 40)); ld = S("cland", (ar[1] + 1, ar[1] + 50))
     wb = S("cwobble", (ld[1] + 1, ld[1] + 60)); pb = S("cpebble", (wb[1] + 1, wb[1] + 45)); th = S("cthrow", (pb[1] + 1, pb[1] + 50))
     fz = S("cfreeze", (th[1] + 1, th[1] + 60)); bd = S("cbuild", (fz[1] + 1, frames))
-    def X(f): return O.x + V * (f - jp[0])                               # x of the moving world (truck centre)
-    # truck: constant speed the whole film, wheels rolling
-    tx0 = truck.location.x - O.x
-    for f in (1, frames):
+    # timing: the board drops, he crouches and leaves inside the jump shot, lands as "he lands it" starts
+    drop = jp[0] + 10; crouch = jp[0] + 20; t_off = min(jp[1] - 2, jp[0] + 34); t_land = ld[0] + 3
+    p_hit = min(pb[1] - 20, pb[0] + 30)                                   # the board rolls into the macro shot, then the pebble
+    # BULLET TIME: the whole world (truck, board, him) slows while he is in the air and while he flies; freeze = time stops
+    AIR, FLY = 36.0, 30.0                                                 # story frames those moments really take
+    r_air = AIR / max(1, t_land - t_off); r_fly = FLY / max(1, fz[0] - p_hit)
+    brk = [(1, 1.0), (t_off, r_air), (t_land, 1.0), (p_hit, r_fly), (fz[0], 0.0)]
+    def tau(f):
+        s_ = 0.0
+        for k, (fa, r) in enumerate(brk):
+            fb = brk[k + 1][0] if k + 1 < len(brk) else 10 ** 6
+            if f <= fa: break
+            s_ += r * (min(f, fb) - fa)
+        return s_
+    tau0 = tau(jp[0])
+    def X(f): return O.x + V * (tau(f) - tau0)                           # x of the moving world (truck centre)
+    H_.update(r_air=r_air, r_fly=r_fly)
+    # truck: constant speed (in story time), wheels rolling
+    tx0 = truck.location.x - O.x; kf = sorted({1, frames} | {b for b, _ in brk})
+    for f in kf:
         truck.location.x = X(f) + tx0; truck.keyframe_insert("location", index=0, frame=f)
     for piv in H_["tpiv"]:
-        for f in (1, frames):
+        for f in kf:
             piv.rotation_euler = (-(X(f) - X(1)) / 0.3, 0, 0); piv.keyframe_insert("rotation_euler", index=0, frame=f)
     for o in [truck] + H_["tpiv"]:
         for fc in fcurves(o):
             for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
-    # timing inside the jump
-    crouch = jp[0] + 6; drop = jp[0] + 4; t_off = jp[0] + 14; t_land = max(t_off + 10, ar[1] - 2)
-    p_hit = pb[0] + 8                                                    # pebble locks the front wheel
     def mkey(f, x, y, z, pitch=0.0, roll=0.0):
         man.location = (x, y, z); man.keyframe_insert("location", frame=int(f))
         man.rotation_euler = (roll - pitch, 0, -math.pi / 2); man.keyframe_insert("rotation_euler", frame=int(f))
@@ -4391,7 +4404,7 @@ def _cs_animate(segs, frames):
     fly_end = fz[0]; z_fz = 0.55
     for k in range(1, 13):
         t = k / 12; f = p_hit + (fly_end - p_hit) * t
-        x = X(p_hit) + bx2 + V * (f - p_hit) * (1 - 0.15 * t)
+        x = X(p_hit) + bx2 + (X(f) - X(p_hit)) * (1 - 0.15 * t)
         z = 0.11 + 0.9 * math.sin(math.pi * min(1, t * 0.8)) * (1 - t) + (z_fz - 0.11) * t
         mkey(f, x, land_y - 0.25 * t, z, pitch=math.radians(78) * t ** 0.8)
     mkey(bd[1] if bd else frames, man.location.x, man.location.y, man.location.z, pitch=math.radians(78))   # FREEZE till the end
@@ -4410,7 +4423,8 @@ def _cs_animate(segs, frames):
     bkey(drop + 4, X(drop + 4) + bx2, (lane + land_y) / 2, bed_z * 0.6, 0, math.radians(-30))
     bkey(t_road, X(t_road) + bx2, land_y, 0.0, 0, 0)
     bkey(t_road + 2, X(t_road + 2) + bx2, land_y, 0.012, 0, 0); bkey(t_road + 4, X(t_road + 4) + bx2, land_y, 0.0, 0, 0)
-    for f in range(t_road + 6, p_hit + 1, 3):
+    for f in sorted(set(list(range(t_road + 6, p_hit + 1, 3)) + [t_off, t_land, p_hit])):
+        if f < t_road + 6: continue
         w = max(0.0, (f - wb[0]) / max(1, p_hit - wb[0])); roll = math.radians(11) * w ** 1.3 * math.sin(f * 1.05)
         yaw = math.radians(5) * w ** 1.3 * math.sin(f * 1.05 + 1.2)
         bkey(f, X(f) + bx2, land_y, 0.0, roll, 0, yaw)
@@ -4420,7 +4434,7 @@ def _cs_animate(segs, frames):
     for fc in fcurves(board):
         for kp in fc.keyframe_points: kp.interpolation = "LINEAR" if kp.co.x >= t_road + 6 else "BEZIER"
     for piv in H_["bwheels"]:                                            # skate wheels roll with the board, lock at the pebble
-        for f, d in ((t_road, 0.0), (p_hit, X(p_hit) - X(t_road)), (frames, X(p_hit) - X(t_road) + 0.1)):
+        for f, d in ((t_road, 0.0), (t_off, X(t_off) - X(t_road)), (t_land, X(t_land) - X(t_road)), (p_hit, X(p_hit) - X(t_road)), (frames, X(p_hit) - X(t_road) + 0.1)):
             piv.rotation_euler = (0, d / 0.026, 0); piv.keyframe_insert("rotation_euler", index=1, frame=f)
         for fc in fcurves(piv):
             for kp in fc.keyframe_points: kp.interpolation = "LINEAR"
@@ -4452,9 +4466,10 @@ def _cs_animate(segs, frames):
                 except Exception as e: print("car skate mocap", e)
             return False
         clip(["relaxed", "stand"], 1, crouch - 2, "relief", parts=("spine", "head", "legs", "arms"))
-        clip(["jump forward", "jump"], crouch - 1, t_land + 6, "jump", parts=("spine", "head", "legs", "arms"))
+        clip(["jump forward", "jump"], crouch - 1, t_land + 6, "jump", parts=("spine", "head", "legs", "arms"),
+             speed=(t_off - crouch + AIR + 7) / max(1, t_land + 7 - crouch))
         clip(["balance", "balancing", "wobble"], t_land + 7, p_hit, "relief", parts=("spine", "head", "arms", "legs"), speed=0.8)
-        clip(["fall", "falling", "flail"], p_hit + 1, fz[0], "fall", parts=("spine", "head", "arms", "legs"), speed=0.6)
+        clip(["fall", "falling", "flail"], p_hit + 1, fz[0], "fall", parts=("spine", "head", "arms", "legs"), speed=max(0.2, r_fly * 1.2))
         body = next((cc for cc in arm.children_recursive if cc.type == "MESH" and cc.data.shape_keys and "eyeWideLeft" in cc.data.shape_keys.key_blocks), None)
         if body:
             kbs = body.data.shape_keys.key_blocks
