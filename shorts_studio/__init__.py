@@ -7732,10 +7732,14 @@ def cam_move(cam, move, f0, f1):
     d = base.length; up = Vector((0, 0, 1))
     h = Vector((base.x, base.y, 0)); h = h.normalized() if h.length > 1e-4 else Vector((0, -1, 0))
     el = math.asin(max(-0.99, min(0.99, base.z / d)))
+    keep_place = move in ("static", "zoom_in", "zoom_out", "crash_zoom", "rack_focus", "handheld", "dutch_tilt", "whip_pan",
+                          "pan_left", "pan_right", "tilt_up", "tilt_down", "top_down_spin")
+    if not keep_place: el = max(math.radians(-8), min(el, math.radians(30)))   # moves start from a normal eye-line, not from overhead
     right = (-h).cross(up).normalized()
     L0 = cd.lens
     def at(dist, az=0.0, elev=None, side=0.0, lift=0.0):
         e_ = el if elev is None else elev
+        e_ = max(math.radians(-30), min(e_, math.radians(80)))               # never flips over the top
         hh = Matrix.Rotation(az, 3, "Z") @ h
         return hh * dist * math.cos(e_) + up * (dist * math.sin(e_) + lift) + right * side
     N = 12; keys = []; lens = None; roll = None; pan = None; tilt = None; focus = None
@@ -7760,7 +7764,7 @@ def cam_move(cam, move, f0, f1):
         elif move == "drone_orbit": p = at(d * 2.4, az=math.radians(140) * u, elev=math.radians(48))
         elif move == "drone_descend": p = at(d * (3.0 - 2.0 * e), elev=math.radians(70 - 55 * e))
         elif move == "top_down_spin":
-            a_ = math.radians(90) * u; p = Vector((0.02 * d * math.cos(a_), 0.02 * d * math.sin(a_), d * 1.6))
+            a_ = math.radians(90) * u; p = Vector((0.03 * d * math.cos(a_), 0.03 * d * math.sin(a_), max(d, 2.0) * 1.4))
         elif move == "fpv_dive": p = at(d * (3.2 - 2.4 * (u ** 1.6)), elev=math.radians(55 - 40 * u), az=math.radians(-25 * u))
         elif move == "follow": p = at(d, az=math.radians(180) - 0.0) if k == 0 else keys[0][1]
         elif move == "lead": p = at(d * 0.95)
@@ -7777,7 +7781,7 @@ def cam_move(cam, move, f0, f1):
     # lens
     def lens_keys(pairs):
         for fc in [fc for fc in fcurves(cd) if fc.data_path == "lens"]:
-            for kp in list(fc.keyframe_points):
+            for kp in reversed(list(fc.keyframe_points)):
                 if f0 - 1 <= kp.co.x <= f1 + 1: fc.keyframe_points.remove(kp)
         for f, v in pairs: cd.lens = v; cd.keyframe_insert("lens", frame=int(f))
         cd.lens = pairs[0][1]
