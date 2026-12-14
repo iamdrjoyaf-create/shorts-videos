@@ -1331,7 +1331,7 @@ def plan_from_script(text, p):
         dur = _num(tags.get("t"), None) or max(1.2, len(clean.split()) / 2.8)
         fx = [x.strip().lower() for x in tags["fx"].split(",")] if "fx" in tags else detect_fx(clean)
         fx = [x for x in fx if x in FX_LIST]
-        cam = tags.get("cam")
+        cam = tags.get("cam"); move = cam if cam in CAM_MOVES else None
         if cam not in CAM_PRESETS:
             if i == 0: cam = tpl["hook"]
             elif i == len(sents) - 1 and len(sents) > 2: cam = tpl["end"]
@@ -1344,7 +1344,7 @@ def plan_from_script(text, p):
             t += dur; continue                       # keep the rest of a hook sentence on the same (human) shot
         shots.append({"start": round(t, 2), "end": round(t + dur, 2), "camera": cam,
                       "subject": hero["search"] if hero else "", "action": clean, "narration": clean, "fx": fx,
-                      "newtake": str(tags.get("take", "")).lower() in ("new", "cut", "naya")})
+                      "newtake": str(tags.get("take", "")).lower() in ("new", "cut", "naya"), "move": move})
         t += dur; prev = cam
     if tpl.get("xray_mid") and len(shots) >= 4 and not any("xray" in sh["fx"] for sh in shots):
         mid = shots[len(shots) // 2]; mid["fx"].append("xray"); mid["camera"] = "macro_orbit"
@@ -7634,6 +7634,199 @@ def zack_look(s, mood):
                 except Exception: pass
     s["ss_zack_look"] = ZACK["look"]
 
+# ---------------- CAMERA MOVE LIBRARY (v2.30) ----------------
+# Every move works on ANY shot camera (kit cameras too): it keeps the camera's subject and distance, and re-animates
+# position / lens / roll / pan / focus around it. Script tag: {cam:drone_reveal}  (or let the app pick by the sentence).
+CAM_MOVES = {
+    "static":        "locked off, no move",
+    "dolly_in":      "camera physically pushes in towards the subject",
+    "dolly_out":     "camera physically pulls back",
+    "zoom_in":       "lens zooms in, camera stays",
+    "zoom_out":      "lens zooms out, camera stays",
+    "crash_zoom":    "very fast punch-in zoom in the first frames, then hold",
+    "dolly_zoom":    "vertigo: camera pulls back while zooming in (subject same size, world stretches)",
+    "crane_up":      "camera rises and looks down",
+    "crane_down":    "camera descends to eye level",
+    "truck_left":    "camera slides sideways to the left",
+    "truck_right":   "camera slides sideways to the right",
+    "pan_left":      "camera turns left on the spot",
+    "pan_right":     "camera turns right on the spot",
+    "tilt_up":       "camera tilts up from the ground to the subject",
+    "tilt_down":     "camera tilts down onto the subject",
+    "arc_left":      "camera circles 70 degrees to the left",
+    "arc_right":     "camera circles 70 degrees to the right",
+    "orbit":         "full orbit around the subject",
+    "spiral":        "half orbit while rising and moving in",
+    "drone_reveal":  "starts close and low, rises high and far: reveals the whole place",
+    "drone_flyover": "flies over the subject from front to behind",
+    "drone_orbit":   "high orbit looking down",
+    "drone_descend": "drops from the sky down to the subject",
+    "top_down_spin": "bird's-eye straight down, slowly spinning",
+    "fpv_dive":      "FPV drone dives fast at the subject with a banking roll",
+    "dutch_tilt":    "tilted horizon (tension)",
+    "whip_pan":      "fast whip at the end of the shot (into the next cut)",
+    "rack_focus":    "focus moves from foreground to subject",
+    "handheld":      "documentary handheld shake",
+    "follow":        "tracks the subject from behind at a fixed distance",
+    "lead":          "moves ahead of the subject, facing it",
+}
+MOVE_AUTO = [  # (words in the sentence, move) - used when a line has no {cam:} tag and is not a hook shot
+    (("city", "world", "earth", "whole", "everywhere", "entire", "country", "ocean", "mountain"), "drone_reveal"),
+    (("tall", "height", "high", "floors", "storey", "story", "meters tall", "sky"), "crane_up"),
+    (("huge", "giant", "massive", "big", "size", "wide"), "dolly_out"),
+    (("inside", "tiny", "cell", "micro", "small", "close", "closer", "look"), "dolly_in"),
+    (("suddenly", "boom", "but", "instantly", "explode", "crash", "hit"), "crash_zoom"),
+    (("dizzy", "realize", "realise", "horror", "shock", "terrif"), "dolly_zoom"),
+    (("around", "every side", "surround"), "orbit"),
+    (("fall", "drop", "dive", "plunge"), "fpv_dive"),
+    (("run", "chase", "rush", "speed", "fast"), "follow"),
+]
+MOVE_CYCLE = ["dolly_in", "arc_left", "crane_up", "truck_right", "zoom_in", "arc_right", "dolly_out", "spiral"]
+
+def auto_move(text, i, n):
+    t = " " + (text or "").lower() + " "
+    if i == 0: return "crash_zoom"
+    if i == n - 1: return "dolly_out"
+    for words, mv in MOVE_AUTO:
+        if any(" " + w in t for w in words): return mv
+    return MOVE_CYCLE[i % len(MOVE_CYCLE)]
+
+def _ease(t): return t * t * (3 - 2 * t)
+
+def _cam_target(cam):
+    cl = next((c for c in cam.constraints if c.type == "COPY_LOCATION" and c.target and not c.name.startswith("CameraShakify")), None)
+    tr = next((c for c in cam.constraints if c.type in ("TRACK_TO", "DAMPED_TRACK") and c.target), None)
+    return cl, (tr.target if tr else (cl.target if cl else None))
+
+def _view_rig(cam, name):
+    """An empty whose rotation is added AFTER the camera's Track-To (local space): gives roll / pan / tilt on any camera."""
+    e = D.objects.get(name) or D.objects.new(name, None)
+    if e.name not in coll("SS_CAMERAS").objects: coll("SS_CAMERAS").objects.link(e)
+    e.animation_data_clear(); e.rotation_mode = "XYZ"; e.rotation_euler = (0, 0, 0)
+    c = next((k for k in cam.constraints if k.name == "SS_view_rig"), None)
+    if c is None:
+        c = cam.constraints.new("COPY_ROTATION"); c.name = "SS_view_rig"
+        idx = next((i for i, k in enumerate(cam.constraints) if k.name.startswith("CameraShakify")), None)
+        if idx is not None: cam.constraints.move(len(cam.constraints) - 1, idx)
+    c.target = e; c.mix_mode = "AFTER"; c.owner_space = "LOCAL"; c.target_space = "WORLD"
+    return e
+
+def cam_move(cam, move, f0, f1):
+    """Re-animate one shot camera with a named move, keeping its subject and framing distance."""
+    from mathutils import Vector, Matrix
+    if move not in CAM_MOVES or cam is None: return False
+    s = bpy.context.scene; cd = cam.data
+    cl, tgt = _cam_target(cam)
+    if tgt is None: return False
+    s.frame_set(f0)
+    anchor = cl.target if cl else tgt
+    base = cam.matrix_world.translation - anchor.matrix_world.translation
+    if base.length < 1e-3: base = Vector((0.0, -2.0, 0.4))
+    world_keyed = cl is None
+    if world_keyed:                                                      # world-keyed camera (POV etc): make it follow its target
+        cl = cam.constraints.new("COPY_LOCATION"); cl.target = tgt; cl.use_offset = True
+        cam.constraints.move(len(cam.constraints) - 1, 0)
+    for fc in [fc for fc in fcurves(cam) if fc.data_path == "location"]:
+        for kp in reversed(list(fc.keyframe_points)):
+            if world_keyed or f0 - 1 <= kp.co.x <= f1 + 1: fc.keyframe_points.remove(kp)
+    d = base.length; up = Vector((0, 0, 1))
+    h = Vector((base.x, base.y, 0)); h = h.normalized() if h.length > 1e-4 else Vector((0, -1, 0))
+    el = math.asin(max(-0.99, min(0.99, base.z / d)))
+    right = (-h).cross(up).normalized()
+    L0 = cd.lens
+    def at(dist, az=0.0, elev=None, side=0.0, lift=0.0):
+        e_ = el if elev is None else elev
+        hh = Matrix.Rotation(az, 3, "Z") @ h
+        return hh * dist * math.cos(e_) + up * (dist * math.sin(e_) + lift) + right * side
+    N = 12; keys = []; lens = None; roll = None; pan = None; tilt = None; focus = None
+    for k in range(N + 1):
+        u = k / N; e = _ease(u); f = int(round(f0 + (f1 - f0) * u))
+        if move == "static": p = base
+        elif move == "dolly_in": p = at(d * (1.2 - 0.55 * e))
+        elif move == "dolly_out": p = at(d * (0.75 + 0.95 * e), lift=0.25 * d * e)
+        elif move in ("zoom_in", "zoom_out", "crash_zoom", "rack_focus", "handheld", "dutch_tilt", "whip_pan", "pan_left", "pan_right", "tilt_up", "tilt_down"):
+            p = at(d * (1.0 if move not in ("pan_left", "pan_right") else 1.05))
+        elif move == "dolly_zoom": p = at(d * (0.6 + 0.9 * e))
+        elif move == "crane_up": p = at(d * (1.0 + 0.35 * e), elev=el + math.radians(55) * e)
+        elif move == "crane_down": p = at(d * (1.35 - 0.35 * e), elev=el + math.radians(55) * (1 - e))
+        elif move == "truck_left": p = at(d, side=-0.9 * d * (e - 0.5))
+        elif move == "truck_right": p = at(d, side=0.9 * d * (e - 0.5))
+        elif move == "arc_left": p = at(d, az=math.radians(-35 + 70 * e))
+        elif move == "arc_right": p = at(d, az=math.radians(35 - 70 * e))
+        elif move == "orbit": p = at(d, az=math.radians(300) * u)
+        elif move == "spiral": p = at(d * (1.25 - 0.45 * e), az=math.radians(180) * e, elev=el + math.radians(35) * e)
+        elif move == "drone_reveal": p = at(d * (0.7 + 2.6 * e), elev=math.radians(5 + 50 * e))
+        elif move == "drone_flyover": p = at(d * 1.6 * (1 - 2 * u) if abs(1 - 2 * u) > 0.08 else d * 0.13, elev=math.radians(62))
+        elif move == "drone_orbit": p = at(d * 2.4, az=math.radians(140) * u, elev=math.radians(48))
+        elif move == "drone_descend": p = at(d * (3.0 - 2.0 * e), elev=math.radians(70 - 55 * e))
+        elif move == "top_down_spin":
+            a_ = math.radians(90) * u; p = Vector((0.02 * d * math.cos(a_), 0.02 * d * math.sin(a_), d * 1.6))
+        elif move == "fpv_dive": p = at(d * (3.2 - 2.4 * (u ** 1.6)), elev=math.radians(55 - 40 * u), az=math.radians(-25 * u))
+        elif move == "follow": p = at(d, az=math.radians(180) - 0.0) if k == 0 else keys[0][1]
+        elif move == "lead": p = at(d * 0.95)
+        else: p = base
+        keys.append((f, p))
+    if move == "follow": keys = [(f, at(d * 1.1, az=math.pi)) for f, _ in keys]
+    cam.location = keys[0][1]
+    for f, p in keys:
+        cam.location = p; cam.keyframe_insert("location", frame=f)
+    for fc in fcurves(cam):
+        if fc.data_path == "location":
+            for kp in fc.keyframe_points:
+                if f0 <= kp.co.x <= f1: kp.interpolation = "LINEAR" if move in ("orbit", "drone_orbit", "top_down_spin") else "BEZIER"
+    # lens
+    def lens_keys(pairs):
+        for fc in [fc for fc in fcurves(cd) if fc.data_path == "lens"]:
+            for kp in list(fc.keyframe_points):
+                if f0 - 1 <= kp.co.x <= f1 + 1: fc.keyframe_points.remove(kp)
+        for f, v in pairs: cd.lens = v; cd.keyframe_insert("lens", frame=int(f))
+        cd.lens = pairs[0][1]
+    span = max(2, f1 - f0)
+    if move == "zoom_in": lens_keys([(f0, L0), (f1, L0 * 1.8)])
+    elif move == "zoom_out": lens_keys([(f0, L0 * 1.8), (f1, L0)])
+    elif move == "crash_zoom": lens_keys([(f0, L0 * 0.85), (f0 + min(7, span // 3), L0 * 2.4), (f1, L0 * 2.55)])
+    elif move == "dolly_zoom": lens_keys([(f0 + int(span * u), L0 * (0.6 + 0.9 * _ease(u)) / 1.0) for u in (0, 0.25, 0.5, 0.75, 1)])
+    elif move in CAM_MOVES: lens_keys([(f0, L0), (f1, L0)])
+    # roll / pan / tilt through the view rig (after Track-To)
+    rig_moves = {"dutch_tilt": ((0, 0, 0.26), (0, 0, 0.3)), "pan_left": ((0, 0.0, 0), (0, 0.38, 0)), "pan_right": ((0, 0.0, 0), (0, -0.38, 0)),
+                 "tilt_up": ((-0.55, 0, 0), (0, 0, 0)), "tilt_down": ((0.4, 0, 0), (0, 0, 0)), "fpv_dive": ((0, 0, -0.5), (0, 0, 0.35)),
+                 "top_down_spin": ((0, 0, 0), (0, 0, 1.2))}
+    if move in rig_moves or move == "whip_pan":
+        e = _view_rig(cam, "SS_RIG_" + cam.name)
+        if move == "whip_pan":
+            for f, r in ((f0, (0, 0, 0)), (max(f0 + 1, f1 - 6), (0, 0, 0)), (f1, (0, -1.4, 0))):
+                e.rotation_euler = r; e.keyframe_insert("rotation_euler", frame=f)
+        else:
+            a_, b_ = rig_moves[move]
+            for f, r in ((f0, a_), (f1, b_)):
+                e.rotation_euler = r; e.keyframe_insert("rotation_euler", frame=f)
+        if move == "fpv_dive":
+            e.rotation_euler = (0, 0, 0.1); e.keyframe_insert("rotation_euler", frame=int(f0 + span * 0.5))
+    if move == "rack_focus":
+        cd.dof.use_dof = True; cd.dof.focus_object = None; cd.dof.aperture_fstop = 1.8
+        for f, v in ((f0, d * 0.35), (f0 + int(span * 0.35), d * 0.35), (f0 + int(span * 0.7), d)):
+            cd.dof.focus_distance = v; cd.dof.keyframe_insert("focus_distance", frame=f)
+    if move == "handheld": shakify_camera(cam, ["shake"], 1.4)
+    if move in ("fpv_dive", "drone_flyover", "whip_pan", "crash_zoom"): cam["ss_fast_move"] = True
+    cam["ss_move"] = move
+    return True
+
+def apply_moves(s, plan, sf, cams):
+    """Explicit {cam:move} on any shot; automatic moves on the other non-hook shots (kit shots keep their tuned cameras)."""
+    shots = plan.get("shots", []); n = len(cams); used = []
+    for i, cam in enumerate(cams):
+        if cam is None or i >= len(shots): continue
+        sh = shots[i]; mv = sh.get("move")
+        hooky = any(x in HOOK_FX for x in sh.get("fx", [])) or cam.get("ss_lt") or cam.get("ss_lt_focus")
+        if not mv and not hooky and plan.get("auto_moves", True): mv = auto_move(sh.get("narration", ""), i, n)
+        if mv and mv in CAM_MOVES:
+            f0, f1, _ = sf[i]
+            try:
+                if cam_move(cam, mv, f0, f1): used.append("%d:%s" % (i + 1, mv))
+            except Exception as e: print("cam move", mv, e); traceback.print_exc()
+    s["ss_moves"] = ", ".join(used)
+    return used
+
 def zack_pass(s, plan, sf, cams, grp, lt_inner):
     mood = s.get("ss_mood", "day")
     try:
@@ -7641,6 +7834,8 @@ def zack_pass(s, plan, sf, cams, grp, lt_inner):
     except Exception as e: print("addon pack", e)
     try: zack_look(s, mood)
     except Exception as e: print("zack look", e)
+    try: apply_moves(s, plan, sf, cams)
+    except Exception as e: print("camera moves", e); traceback.print_exc()
     try: zack_camera_energy(s, cams, sf, grp, lt_inner)
     except Exception as e: print("zack camera", e); traceback.print_exc()
     try: _active_cam_proxy(s, rebuild=True)
@@ -9003,7 +9198,7 @@ Use rain/lightning only if the topic is about storms or electricity."""
 
 def script_prompt(topic, research):
     sysmsg = APP_CAN + "\n" + (SCRIPT_SYSTEM.replace("TEMPLATES", ", ".join(TEMPLATES)).replace("ENVS", ", ".join(ENVS))
-              .replace("FXLIST", " ".join(FX_LIST)).replace("CAMS", " ".join(CAM_PRESETS)))
+              .replace("FXLIST", " ".join(FX_LIST)).replace("CAMS", " ".join(list(CAM_PRESETS) + list(CAM_MOVES))))
     user = "TOPIC: %s\n\nRESEARCH (only use these facts):\n%s\n\nWrite the script now." % (topic, research)
     return sysmsg, user
 
@@ -9993,7 +10188,7 @@ def story_prompt(topic, research, kit):
         kl = "no ready kit fits, so tell it with ONE hero model and camera moves; do not need humans acting."
         hl = ""
     sysmsg = APP_CAN + "\n" + (STORY_SYSTEM.replace("KITLINE", kl).replace("HOOKLINES", hl).replace("TEMPLATES", ", ".join(TEMPLATES))
-              .replace("ENVS", ", ".join(ENVS)).replace("FXLIST", " ".join(FX_LIST)).replace("CAMS", " ".join(CAM_PRESETS)))
+              .replace("ENVS", ", ".join(ENVS)).replace("FXLIST", " ".join(FX_LIST)).replace("CAMS", " ".join(list(CAM_PRESETS) + list(CAM_MOVES))))
     user = "TITLE: %s\n\nRESEARCH (real-world details to keep it believable):\n%s\n\nWrite the script now." % (topic, research or "(none)")
     return sysmsg, user
 
