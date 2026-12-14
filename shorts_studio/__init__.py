@@ -7760,7 +7760,8 @@ def cam_move(cam, move, f0, f1):
         elif move == "orbit": p = at(d, az=math.radians(300) * u)
         elif move == "spiral": p = at(d * (1.25 - 0.45 * e), az=math.radians(180) * e, elev=el + math.radians(35) * e)
         elif move == "drone_reveal": p = at(d * (0.7 + 2.6 * e), elev=math.radians(5 + 50 * e))
-        elif move == "drone_flyover": p = at(d * 1.6 * (1 - 2 * u) if abs(1 - 2 * u) > 0.08 else d * 0.13, elev=math.radians(62))
+        elif move == "drone_flyover":                                   # passes high over the subject, front -> behind
+            x_ = d * 1.7 * (1 - 2 * e); p = h * x_ + right * (0.25 * d) + up * (d * 1.3)
         elif move == "drone_orbit": p = at(d * 2.4, az=math.radians(140) * u, elev=math.radians(48))
         elif move == "drone_descend": p = at(d * (3.0 - 2.0 * e), elev=math.radians(70 - 55 * e))
         elif move == "top_down_spin":
@@ -7786,9 +7787,11 @@ def cam_move(cam, move, f0, f1):
         for f, v in pairs: cd.lens = v; cd.keyframe_insert("lens", frame=int(f))
         cd.lens = pairs[0][1]
     span = max(2, f1 - f0)
-    if move == "zoom_in": lens_keys([(f0, L0), (f1, L0 * 1.8)])
+    if move == "zoom_in": lens_keys([(f0, L0), (f1, min(L0 * 1.8, 150.0))])
     elif move == "zoom_out": lens_keys([(f0, L0 * 1.8), (f1, L0)])
-    elif move == "crash_zoom": lens_keys([(f0, L0 * 0.85), (f0 + min(7, span // 3), L0 * 2.4), (f1, L0 * 2.55)])
+    elif move == "crash_zoom":
+        Lz = min(L0 * (2.3 if L0 < 60 else 1.6), 135.0)
+        lens_keys([(f0, L0 * 0.9), (f0 + min(7, span // 3), Lz), (f1, Lz * 1.05)])
     elif move == "dolly_zoom": lens_keys([(f0 + int(span * u), L0 * (0.6 + 0.9 * _ease(u)) / 1.0) for u in (0, 0.25, 0.5, 0.75, 1)])
     elif move in CAM_MOVES: lens_keys([(f0, L0), (f1, L0)])
     # roll / pan / tilt through the view rig (after Track-To)
