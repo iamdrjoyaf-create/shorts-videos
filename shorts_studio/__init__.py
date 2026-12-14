@@ -4205,7 +4205,7 @@ def roof_camera(i, fx, f0, f1, alt=False):
            "rfast":  ("man", 18, (1.15, -1.05, 0.95), (0.95, -0.9, 0.8)),           # beside his head, looking down him at the street rushing up
            "rfreeze": ("man", 24, None, None),
            "rgiant": ("man", 22, (5.5, -9.0, -1.2), (4.2, -7.0, -1.6))}
-    if alt and x_ == "rgiant": tab["rgiant"] = ("man", 18, (1.7, -3.0, -1.6), (1.35, -2.5, -1.4))   # low, under him as he touches down
+    if alt and x_ == "rgiant": tab["rgiant"] = ("man", 18, (1.7, -3.0, -0.9), (1.35, -2.5, -0.7))   # low, under him as he touches down
     tn, lens, a, b = tab.get(x_, tab["rstand"])
     if tn not in T: tn = "man"
     if alt and a is not None and x_ != "rgiant": a, b = b, tuple(v * 1.1 for v in b)
@@ -7604,6 +7604,16 @@ def zack_camera_energy(s, cams, sf, grp, lt_inner=()):
                     c_.shift_x = v; c_.keyframe_insert("shift_x", frame=f)
                 c_.shift_x = 0.0
             cam["ss_whip"] = True
+        # never below the ground (a low angle that follows a falling subject can dig into the street)
+        gz = (HOOK.get("O").z if HOOK.get("O") is not None else 0.0) + 0.12
+        lows = []
+        for f in range(f0, f1 + 1, 3):
+            s.frame_set(f)
+            if cam.matrix_world.translation.z < gz: lows.append(f)
+        if lows and not any(k.name == "SS_ground_guard" for k in cam.constraints):
+            lc = cam.constraints.new("LIMIT_LOCATION"); lc.name = "SS_ground_guard"; lc.use_min_z = True; lc.min_z = gz
+            lc.owner_space = "WORLD"
+            cam["ss_ground_guard"] = len(lows)
         cam["ss_zack"] = True; done += 1
     return done
 
