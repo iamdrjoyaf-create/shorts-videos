@@ -7961,6 +7961,50 @@ def real_surface(m, maps, tile, col):
     m["ss_real"] = maps.get("diff", "")
     return True
 
+
+FACADES_DAY = ("Facade018A", "Facade020A", "Facade019A")     # brick + concrete blocks with real windows (13 m tile)
+FACADES_NIGHT = ("Facade013", "Facade017", "Facade012")      # offices at night, lit windows (Emission map)
+
+def real_facade(m, night=False, tile=12.0):
+    """Whole-building upgrade: real photographed facades, a different one per building (Object Info random)."""
+    sets = []
+    for aid in (FACADES_NIGHT if night else FACADES_DAY):
+        try:
+            mp = acg_maps(aid, "1K"); d = os.path.dirname(mp["diff"])
+            em = (glob.glob(os.path.join(d, "*_Emission.jpg")) or [None])[0]
+            if em: mp["emit"] = em
+            if "diff" in mp: sets.append(mp)
+        except Exception as e: print("facade", aid, e)
+    if not sets: return False
+    nt = m.node_tree; nt.nodes.clear(); lk = nt.links.new
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); b = nt.nodes.new("ShaderNodeBsdfPrincipled"); lk(b.outputs[0], out.inputs["Surface"])
+    geo = nt.nodes.new("ShaderNodeNewGeometry"); sc = nt.nodes.new("ShaderNodeVectorMath"); sc.operation = "SCALE"
+    sc.inputs["Scale"].default_value = 1.0 / tile; lk(geo.outputs["Position"], sc.inputs[0])
+    oi = nt.nodes.new("ShaderNodeObjectInfo")
+    def tex(path, cs):
+        t = nt.nodes.new("ShaderNodeTexImage"); t.image = D.images.load(path, check_existing=True)
+        try: t.image.colorspace_settings.name = cs
+        except Exception: pass
+        t.projection = "BOX"; t.projection_blend = 0.05; lk(sc.outputs[0], t.inputs["Vector"]); return t
+    def pick(key, cs, sock, typ="RGBA"):
+        outs = [tex(st[key], cs).outputs["Color"] if key in st else None for st in sets]
+        if not any(outs): return None
+        cur = next(o for o in outs if o)
+        for k, o in enumerate(outs[1:], 1):
+            if o is None: continue
+            gt = nt.nodes.new("ShaderNodeMath"); gt.operation = "GREATER_THAN"; gt.inputs[1].default_value = k / len(sets)
+            lk(oi.outputs["Random"], gt.inputs[0])
+            mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; lk(gt.outputs[0], mx.inputs["Factor"])
+            lk(cur, mx.inputs[6]); lk(o, mx.inputs[7]); cur = mx.outputs[2]
+        lk(cur, sock); return cur
+    pick("diff", "sRGB", b.inputs["Base Color"])
+    pick("rough", "Non-Color", b.inputs["Roughness"])
+    nm = nt.nodes.new("ShaderNodeNormalMap"); nm.inputs["Strength"].default_value = 0.7
+    if pick("nor", "Non-Color", nm.inputs["Color"]): lk(nm.outputs[0], b.inputs["Normal"])
+    if night and pick("emit", "sRGB", b.inputs["Emission Color"]): b.inputs["Emission Strength"].default_value = 6.0
+    m["ss_real"] = sets[0]["diff"]
+    return True
+
 def real_materials(s=None):
     """Every flat kit surface in the scene (SS_* asphalt, concrete, grass, wood, walls...) -> real scanned material."""
     done, used = [], {}
@@ -7969,6 +8013,12 @@ def real_materials(s=None):
         if not nm.startswith("ss_") or m.get("ss_real") or not m.use_nodes or m.users == 0: continue
         if any(k in nm for k in REAL_SKIP): continue
         if any(n.type == "TEX_IMAGE" for n in m.node_tree.nodes): continue        # already has real maps (Poly Haven ground etc.)
+        if "facade" in nm and any(n.type == "TEX_BRICK" for n in m.node_tree.nodes):   # window-pattern buildings -> real facades
+            night = not m.name.startswith("SS_RJ")
+            try:
+                if real_facade(m, night): done.append("%s <- ambientCG %s" % (m.name, "/".join(FACADES_NIGHT if night else FACADES_DAY)))
+            except Exception as e: print("real facade", m.name, e)
+            continue
         rule = next((r for r in REAL_MATS if any(w in nm[3:] for w in r[0])), None)
         if rule is None: continue
         b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
