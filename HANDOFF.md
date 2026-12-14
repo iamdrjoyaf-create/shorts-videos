@@ -184,3 +184,14 @@ Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi ban
   deck pe pair. Labels: `zack_label(plate=True)`, `zack_measure(col=, plate=)`.
 - Facts: inertia; wobble ~30-40 km/h (street boards); 60 km/h -> v^2/2g = 14.2 m (~5 manzil); record 151.83 km/h (Poncelet, 22 Sep 2026).
 - Video bani, 10/10 shot viewport (world on) me dekhe, SS_EDIT pe save, render nahi.
+
+## 16. 2.29.0 (14 Dec 2026) - free add-ons + real assets
+- Camera Shakify (extensions.blender.org, GPL-3, Ian Hubert/Nathan Vegdahl): `ADDON_PACK`, `ensure_addon_pack()` (enable from disk or
+  install, then SAVE prefs - read_homefile reloads prefs and turned it off), `shakify_camera(cam, fx)`; `SHAKE_FOR_FX` picks
+  THE_CLOSEUP / HANDYCAM_RUN / OUT_CAR_WINDOW / INVESTIGATION. Our lens-shift noise drops to 25% where Shakify is on. POV skipped.
+  Render needs the add-on ON (drivers read camera_shakes).
+- BlenderKit free models without login: `search_blenderkit` (realistic first, plants/low-poly pushed down), `fetch_blenderkit`
+  (.blend via downloads API + scene_uuid) -> same import_model path as Poly Haven. start_find order: props PH > BK > SF;
+  hero/inside BK first when there is no Sketchfab token.
+- Camera ground guard in zack_camera_energy: Limit Location min z if a camera dips under the ground in its shot.
+- Button: "Free add-ons install karo" (ss.addon_pack).

@@ -37,6 +37,11 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 Iske liye ek free AI chahiye: Gemini API key (Preferences > Shorts Studio), ya laptop pe Ollama.
 
 
+## Naya in 2.29 - free add-ons + asli assets
+- **Camera Shakify** (free, GPL): har shot pe asli camera se record kiya hua hilna, apne-aap install/on.
+- **BlenderKit free models** bina login: Poly Haven + Sketchfab ke saath teesra source (realistic pehle).
+- Camera kabhi zameen ke neeche nahi jaata (ground guard).
+
 ## Naya in 2.28 - car_skate kit
 - "What if you jump out of a moving car onto a skateboard?" - Sketchfab pickup truck, skateboard, bullet time, pebble macro, 14 m comparison.
 - Mixamo library (2.27): `_mixamo/characters` + `_mixamo/moves`, har kit apne-aap use karta hai.
