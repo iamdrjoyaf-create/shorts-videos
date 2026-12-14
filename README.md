@@ -37,6 +37,10 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 Iske liye ek free AI chahiye: Gemini API key (Preferences > Shorts Studio), ya laptop pe Ollama.
 
 
+## Naya in 2.30 - 31 camera moves
+Script ki kisi bhi line me `{cam:naam}`: `static`, `dolly_in`, `dolly_out`, `zoom_in`, `zoom_out`, `crash_zoom`, `dolly_zoom`, `crane_up`, `crane_down`, `truck_left`, `truck_right`, `pan_left`, `pan_right`, `tilt_up`, `tilt_down`, `arc_left`, `arc_right`, `orbit`, `spiral`, `drone_reveal`, `drone_flyover`, `drone_orbit`, `drone_descend`, `top_down_spin`, `fpv_dive`, `dutch_tilt`, `whip_pan`, `rack_focus`, `handheld`, `follow`, `lead`.
+Tag na ho to app sentence dekh ke khud move chunta hai (pehla shot crash zoom, "city/world" pe drone reveal, "tall" pe crane up...).
+
 ## Naya in 2.29 - free add-ons + asli assets
 - **Camera Shakify** (free, GPL): har shot pe asli camera se record kiya hua hilna, apne-aap install/on.
 - **BlenderKit free models** bina login: Poly Haven + Sketchfab ke saath teesra source (realistic pehle).

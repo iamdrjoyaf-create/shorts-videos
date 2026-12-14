@@ -195,3 +195,12 @@ Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi ban
   hero/inside BK first when there is no Sketchfab token.
 - Camera ground guard in zack_camera_energy: Limit Location min z if a camera dips under the ground in its shot.
 - Button: "Free add-ons install karo" (ss.addon_pack).
+
+## 17. 2.30.0 (14 Dec 2026) - camera move library
+- `CAM_MOVES` (31): static, dolly_in, dolly_out, zoom_in, zoom_out, crash_zoom, dolly_zoom, crane_up, crane_down, truck_left, truck_right, pan_left, pan_right, tilt_up, tilt_down, arc_left, arc_right, orbit, spiral, drone_reveal, drone_flyover, drone_orbit, drone_descend, top_down_spin, fpv_dive, dutch_tilt, whip_pan, rack_focus, handheld, follow, lead.
+- Script: `{cam:drone_reveal}` on any line (kit shots too). No tag + not a hook shot -> `auto_move` (first = crash_zoom, last =
+  dolly_out, words -> MOVE_AUTO, else MOVE_CYCLE). `apply_moves` runs in zack_pass before zack_camera_energy.
+- `cam_move(cam, move, f0, f1)`: keeps the camera's subject + distance, starts from eye-line (elev clamp -8..30, never > 80),
+  re-keys location/lens; roll/pan/tilt via `_view_rig` (COPY_ROTATION after Track-To, local); zoom moves aim at the head bone
+  (`_face_aim`). Whip-in frames at a cut start look empty in stills - that is the whip.
+- Test project: SsTestCameraMoves (every move once, 32 shots, measured + looked at).
