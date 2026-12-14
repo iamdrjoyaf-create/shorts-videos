@@ -349,7 +349,11 @@ def search_blenderkit(query, n=4, max_faces=800000, people=False):
         if words and not any(w in nm or w in " ".join(tags).lower() for w in words[:1]): continue
         sc -= sum(4 for j in junk if j in nm and j not in query.lower())
         if 0 < faces < 1500: sc -= 3                                  # too crude for close-ups
-        ranked.append((sc, float(m.get("ratingsAverage") or 0), m, faces))
+        ra = m.get("ratingsAverage") or 0
+        if isinstance(ra, dict): ra = ra.get("quality") or 0
+        try: ra = float(ra)
+        except Exception: ra = 0.0
+        ranked.append((sc, ra, m, faces))
     ranked.sort(key=lambda x: (-x[0], -x[1]))
     out = []
     for sc, _, m, faces in ranked:
