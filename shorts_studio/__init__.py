@@ -7963,6 +7963,7 @@ def real_surface(m, maps, tile, col):
 
 
 FACADES_DAY = ("Facade018A", "Facade020A", "Facade019A")     # brick + concrete blocks with real windows (13 m tile)
+REAL_NIGHT_FACADES = False                                    # flip on once the night city is QC'd
 FACADES_NIGHT = ("Facade013", "Facade017", "Facade012")      # offices at night, lit windows (Emission map)
 
 def real_facade(m, night=False, tile=12.0):
@@ -8015,6 +8016,7 @@ def real_materials(s=None):
         if any(n.type == "TEX_IMAGE" for n in m.node_tree.nodes): continue        # already has real maps (Poly Haven ground etc.)
         if "facade" in nm and any(n.type == "TEX_BRICK" for n in m.node_tree.nodes):   # window-pattern buildings -> real facades
             night = not m.name.startswith("SS_RJ")
+            if night and not REAL_NIGHT_FACADES: continue     # lit-window night facades: not yet verified in the viewport
             try:
                 if real_facade(m, night): done.append("%s <- ambientCG %s" % (m.name, "/".join(FACADES_NIGHT if night else FACADES_DAY)))
             except Exception as e: print("real facade", m.name, e)

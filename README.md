@@ -37,6 +37,10 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 Iske liye ek free AI chahiye: Gemini API key (Preferences > Shorts Studio), ya laptop pe Ollama.
 
 
+## Naya in 2.32 - asli buildings
+Neele rectangle wali nakli khidkiyon ki jagah ab asli photo wali buildings (ambientCG, CC0): brick aur concrete, asli khidkiyan,
+har building alag. Pehli baar file kholne pe viewport thoda der le sakta hai (GPU shaders bana raha hota hai).
+
 ## Naya in 2.31 - asli scanned materials
 Har build ke end me app saari flat surfaces (sadak, footpath, concrete chhat, ghaas, mitti, patthar, lakdi, deewar, kapda) ko
 ambientCG / Poly Haven ke free CC0 photo-scanned materials se badal deta hai: asli daraar, dana, ghaas, wood grain, normal + roughness.

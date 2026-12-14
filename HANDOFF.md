@@ -213,3 +213,12 @@ Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi ban
 - Brick/window pattern materials (roof facade) keep the pattern; the real surface goes into the Mortar (wall) part only.
 - Skipped: materials that already have image textures, skin/glow/fx/glass/line etc., unknown node recipes. Cache: ~/ShortsStudio/library/acg_<id>.
 - Tested: roof-umbrella rebuilt by the app, 5 surfaces upgraded (Asphalt033, Concrete049, Ground111, Plaster001, PH hexagonal paving), viewport QC ok.
+
+## 19. 2.32.0 (14 Dec 2026) - real building facades
+- Window-pattern facade materials (TEX_BRICK in a material named *facade*) are replaced whole by real photographed facades from
+  ambientCG: day = Facade018A / 020A / 019A (brick + concrete with real windows), 12 m world tile, box projection,
+  a different facade per building via Object Info > Random.
+- Night (city_night SS_Facade -> Facade013/017/012 with Emission) is coded but OFF (`REAL_NIGHT_FACADES = False`) until QC'd.
+- Laptop iGPU (AMD Radeon): first draw after opening a file compiles many texture shaders and can take >2 min;
+  switch the viewport to Material Preview first, wait, then take offscreen snapshots.
+- Tested: roof-umbrella built by the app, 10 shots viewed - brick buildings, window size right against the man.
