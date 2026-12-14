@@ -4,7 +4,7 @@
 # -> cinematic 9:16 scene from tested building blocks -> AI custom code with auto-fix.
 # Never renders. You render yourself (Ctrl+F12).
 
-import bpy, os, json, re, math, random, threading, traceback, time, wave, zipfile, io, webbrowser, glob, hashlib
+import bpy, os, json, re, math, random, threading, traceback, time, wave, zipfile, io, webbrowser, glob, hashlib, uuid
 import urllib.request, urllib.parse, urllib.error
 from bpy.props import (StringProperty, EnumProperty, IntProperty, FloatProperty,
                        BoolProperty, CollectionProperty, PointerProperty)
@@ -330,6 +330,50 @@ def fetch_sketchfab(c, folder, cfg):
     hits = glob.glob(os.path.join(d, "**", "*.glb"), recursive=True) + glob.glob(os.path.join(d, "**", "*.gltf"), recursive=True)
     return {"gltf": hits[0] if hits else None}
 
+BK_API = "https://www.blenderkit.com/api/v1/"
+def search_blenderkit(query, n=4, max_faces=800000, people=False):
+    """BlenderKit free models (no login needed for free assets). Realistic ones first: low-poly/toy/stylised pushed down."""
+    stop = {"realistic", "model", "the", "and", "with", "high", "low", "poly", "detailed", "photoreal", "scan", "old", "new"}
+    words = [w for w in re.findall(r"[a-z]+", query.lower()) if len(w) > 2 and w not in stop]
+    q = " ".join(words or [query]) + " asset_type:model is_free:true"
+    r = http_json(BK_API + "search/?" + urllib.parse.urlencode({"query": q, "dict_parameters": 1, "page_size": 24}),
+                  headers={"User-Agent": "ShortsStudio"})
+    junk = ["low poly", "lowpoly", "stylized", "stylised", "toy", "cartoon", "chibi", "toon", "kit", "lego", "voxel"]
+    ranked = []
+    for m in r.get("results", []):
+        if not m.get("isFree") or m.get("isPrivate"): continue
+        nm = (m.get("name") or "").lower(); tags = [str(x) for x in (m.get("tags") or [])]
+        faces = int(((m.get("dictParameters") or {}).get("faceCount")) or 0)
+        if faces and faces > max_faces: continue
+        sc = score(words, nm, tags) if words else 1
+        if words and not any(w in nm or w in " ".join(tags).lower() for w in words[:1]): continue
+        sc -= sum(4 for j in junk if j in nm and j not in query.lower())
+        if 0 < faces < 1500: sc -= 3                                  # too crude for close-ups
+        ranked.append((sc, float(m.get("ratingsAverage") or 0), m, faces))
+    ranked.sort(key=lambda x: (-x[0], -x[1]))
+    out = []
+    for sc, _, m, faces in ranked:
+        if sc <= 0: continue
+        lic = {"cc_zero": "CC0", "royalty_free": "BlenderKit Royalty Free"}.get(m.get("license") or "", m.get("license") or "")
+        out.append({"source": "blenderkit", "uid": m["assetBaseId"], "name": m.get("displayName") or m.get("name", ""),
+                    "score": sc, "faces": faces, "license": lic, "author": (m.get("author") or {}).get("fullName", "BlenderKit"),
+                    "thumb": m.get("thumbnailSmallUrl") or "", "kind": "model",
+                    "url": "https://www.blenderkit.com/asset-gallery-detail/%s/" % m.get("id", "")})
+        if len(out) >= n: break
+    return out
+
+def fetch_blenderkit(c, folder, cfg=None):
+    """Free BlenderKit asset -> its .blend in the project assets folder (same import path as Poly Haven)."""
+    r = http_json(BK_API + "search/?" + urllib.parse.urlencode({"query": "asset_base_id:%s" % c["uid"]}), headers={"User-Agent": "ShortsStudio"})
+    m = (r.get("results") or [None])[0]
+    if not m: raise RuntimeError("BlenderKit asset nahi mila")
+    f = next((x for x in m.get("files", []) if x.get("fileType") == "blend"), None)
+    if not f: raise RuntimeError("BlenderKit asset me .blend nahi")
+    link = http_json(f["downloadUrl"] + "?" + urllib.parse.urlencode({"scene_uuid": str(uuid.uuid4())}), headers={"User-Agent": "ShortsStudio"})
+    d = os.path.join(folder, "blenderkit_" + slug(c["name"])); os.makedirs(d, exist_ok=True)
+    path = download(link["filePath"], os.path.join(d, slug(c["name"]) + ".blend"))
+    return {"blend": path}
+
 def add_credit(c):
     if c["license"] == "CC0": return
     t = text_block("SS_CREDITS"); cur = t.as_string()
@@ -372,16 +416,19 @@ def start_find(plan, then=None):
                     cands = search_polyhaven(q, kind, 4)
                 else:
                     ph = search_polyhaven(q, "model", 2)
-                    sf = []
+                    sf = []; bk = []
                     try: sf = search_sketchfab(q, 5)
                     except Exception as e: print("sketchfab search failed", e)
-                    cands = (sf + ph) if (role in ("hero", "inside") and has_tok) else (ph + sf)
-                    if role == "actor": cands = sf                 # Poly Haven has no people
+                    try: bk = search_blenderkit(q, 4)
+                    except Exception as e: print("blenderkit search failed", e)
+                    if role in ("hero", "inside"): cands = (sf + bk + ph) if has_tok else (bk + ph + sf)
+                    else: cands = ph + bk + sf
+                    if role == "actor": cands = sf + bk             # Poly Haven has no people
             except Exception as e:
                 print("search failed", q, e)
             pick = None
             for i, c in enumerate(cands):
-                if pick is None and (c["source"] == "polyhaven" or has_tok): pick = i
+                if pick is None and (c["source"] in ("polyhaven", "blenderkit") or has_tok): pick = i
             for i, c in enumerate(cands):
                 tp = ""
                 if c["thumb"]:
@@ -414,7 +461,9 @@ def start_download(then=None):
         out = []
         for c in picks:
             try:
-                got = fetch_polyhaven(c, os.path.join(folder, c["uid"]), cfg) if c["source"] == "polyhaven" else fetch_sketchfab(c, folder, cfg)
+                if c["source"] == "polyhaven": got = fetch_polyhaven(c, os.path.join(folder, c["uid"]), cfg)
+                elif c["source"] == "blenderkit": got = fetch_blenderkit(c, folder, cfg)
+                else: got = fetch_sketchfab(c, folder, cfg)
                 out.append((c, got, None))
             except Exception as e:
                 out.append((c, None, str(e)))
@@ -452,6 +501,63 @@ class SS_OT_download_assets(bpy.types.Operator):
     def execute(self, ctx):
         if not any(c.use for c in S().candidates): self.report({"ERROR"}, "Kuch tick nahi hai"); return {"CANCELLED"}
         start_download(); return {"FINISHED"}
+
+# ---------------- FREE ADD-ON PACK (v2.29) ----------------
+# Installed from extensions.blender.org (official, free, GPL) and used automatically by the build:
+ADDON_PACK = [("camera_shakify", "Camera Shakify", "asli camera se record kiya hua hilna (Ian Hubert / Nathan Vegdahl, GPL-3)")]
+SHAKE_FOR_FX = {   # Camera Shakify's captured shakes, picked by what the shot is doing
+    "THE_CLOSEUP": ("face", "hand", "eye", "rfall", "cair", "rstand", "macro", "zoomin", "touch", "ouch", "pain"),
+    "HANDYCAM_RUN": ("shake", "punch", "rfast", "cthrow", "cwobble", "rjump", "cjump", "burst", "lightning", "drive", "debris", "fire"),
+    "OUT_CAR_WINDOW": ("cride", "cspeed"),
+}
+
+def addon_pack_missing():
+    import addon_utils
+    have = {m.__name__.split(".")[-1] for m in addon_utils.modules() if addon_utils.check(m.__name__)[1]}
+    return [a for a in ADDON_PACK if a[0] not in have]
+
+def ensure_addon_pack():
+    """Install + enable the free add-ons from the official Blender extensions site. Returns the ones still missing."""
+    miss = addon_pack_missing()
+    if not miss: return []
+    if not bpy.app.online_access: print("Blender online access band hai: Preferences > System > Allow Online Access"); return miss
+    reps = list(bpy.context.preferences.extensions.repos)
+    idx = next((i for i, r in enumerate(reps) if (r.remote_url or "").startswith("https://extensions.blender.org")), None)
+    if idx is None: return miss
+    try: bpy.ops.extensions.repo_sync(repo_index=idx)
+    except Exception as e: print("repo sync", e)
+    for pid, nm, _ in miss:
+        try: bpy.ops.extensions.package_install(repo_index=idx, pkg_id=pid, enable_on_install=True)
+        except Exception as e: print("install failed", pid, e)
+    return addon_pack_missing()
+
+def shakify_ready():
+    return hasattr(bpy.types.Object, "camera_shakes")
+
+def shakify_camera(cam, fx, strength=1.0):
+    """Layer a real captured handheld shake onto a camera (works on top of our Track-To constraints)."""
+    if not shakify_ready() or cam.get("ss_shakify"): return False
+    kind = next((k for k, keys in SHAKE_FOR_FX.items() if any(x in keys for x in fx)), "INVESTIGATION")
+    try:
+        with bpy.context.temp_override(active_object=cam, object=cam, selected_objects=[cam], selected_editable_objects=[cam]):
+            bpy.ops.object.camera_shake_add()
+        sh = cam.camera_shakes[len(cam.camera_shakes) - 1]
+        sh.shake_type = kind
+        sh.influence = {"THE_CLOSEUP": 0.7, "HANDYCAM_RUN": 0.55, "OUT_CAR_WINDOW": 0.6}.get(kind, 0.5) * strength
+        sh.offset = hash(cam.name) % 400                                  # every camera shakes differently
+        cam["ss_shakify"] = kind
+        return True
+    except Exception as e:
+        print("shakify", cam.name, e); return False
+
+class SS_OT_addon_pack(bpy.types.Operator):
+    bl_idname = "ss.addon_pack"; bl_label = "Free add-ons install karo"
+    bl_description = "Camera Shakify (asli camera shake) extensions.blender.org se install karta hai. BlenderKit free assets bina login search hote hain"
+    def execute(self, ctx):
+        miss = ensure_addon_pack()
+        if miss: self.report({"WARNING"}, "Install nahi hua: %s (Preferences > System > Allow Online Access on karo)" % ", ".join(m[1] for m in miss))
+        else: self.report({"INFO"}, "Free add-ons ready: " + ", ".join(a[1] for a in ADDON_PACK))
+        return {"FINISHED"}
 
 class SS_OT_mixamo_pack(bpy.types.Operator):
     bl_idname = "ss.mixamo_pack"; bl_label = "Mixamo library check"
@@ -7462,11 +7568,14 @@ def zack_camera_energy(s, cams, sf, grp, lt_inner=()):
             L = cd.lens; k = ZACK["push"] if n > 20 else 1.0
             cd.lens = L; cd.keyframe_insert("lens", frame=f0); cd.lens = L * k; cd.keyframe_insert("lens", frame=f1)
             cd.lens = L
+        shook = False
+        if not cam.get("ss_pov") and not cam.get("ss_lt_focus"):
+            shook = shakify_camera(cam, fx, 1.0)
         for idx, path in enumerate(("shift_x", "shift_y")):
             cd.keyframe_insert(path, frame=f0)
             fc = next((c for c in fcurves(cd) if c.data_path == path), None)
             if fc:
-                md = fc.modifiers.new("NOISE"); md.strength = ZACK["handheld"] * (1.6 if any(x in fx for x in ("shake", "rfall", "rfast", "rflip")) else 1.0)
+                md = fc.modifiers.new("NOISE"); md.strength = ZACK["handheld"] * (1.6 if any(x in fx for x in ("shake", "rfall", "rfast", "rflip")) else 1.0) * (0.25 if shook else 1.0)
                 md.scale = 9 + idx * 4; md.phase = 13.0 * i + 7 * idx
                 md.use_restricted_range = True; md.frame_start = f0; md.frame_end = f1 + 1; md.blend_in = 1; md.blend_out = 1
         if i > 0 and i not in lt_inner and i % 2 == 0 and n > 24 and (sf[i - 1][1] - sf[i - 1][0]) > 24:
@@ -7501,6 +7610,9 @@ def zack_look(s, mood):
 
 def zack_pass(s, plan, sf, cams, grp, lt_inner):
     mood = s.get("ss_mood", "day")
+    try:
+        if addon_pack_missing(): ensure_addon_pack()                      # free add-ons on first build
+    except Exception as e: print("addon pack", e)
     try: zack_look(s, mood)
     except Exception as e: print("zack look", e)
     try: zack_camera_energy(s, cams, sf, grp, lt_inner)
@@ -10113,6 +10225,7 @@ class SS_PT_main(bpy.types.Panel):
         r = col.row(align=True); r.prop(p, "mixamo_query", text="")
         op = r.operator("ss.mixamo", text="", icon="URL"); op.query = p.mixamo_query
         col.operator("ss.mixamo_pack", text="Mixamo library check", icon="ARMATURE_DATA")
+        col.operator("ss.addon_pack", text="Free add-ons install karo", icon="PLUGIN")
         r.operator("ss.import_latest_fbx", text="", icon="ARMATURE_DATA")
         col.operator("ss.build", icon="SCENE")
         r = col.row(align=True); r.operator("ss.check", icon="CHECKMARK")
@@ -10156,7 +10269,7 @@ class SS_Prefs(bpy.types.AddonPreferences):
         L.prop(self, "sketchfab_token"); L.prop(self, "project_root"); L.prop(self, "mixamo_dir"); L.prop(self, "tex_res")
 
 CLASSES = (SS_Candidate, SS_Props, SS_Prefs, SS_OT_plan, SS_OT_new_script, SS_OT_read_script, SS_OT_find_assets,
-           SS_OT_download_assets, SS_OT_mixamo, SS_OT_mixamo_pack, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
+           SS_OT_download_assets, SS_OT_mixamo, SS_OT_mixamo_pack, SS_OT_addon_pack, SS_OT_import_latest_fbx, SS_OT_build, SS_OT_check, SS_OT_deep_check, SS_OT_auto, SS_OT_topic_auto,
            SS_OT_ai_code, SS_OT_run_code, SS_OT_voiceover_text, SS_OT_shot_edit, SS_OT_shot_say, SS_OT_screenplay, SS_OT_motion_shot, SS_OT_mixamo_apply, SS_OT_open_text, SS_OT_test_ai, SS_PT_edit, SS_PT_main)
 
 @bpy.app.handlers.persistent
