@@ -7930,8 +7930,13 @@ def real_surface(m, maps, tile, col):
     nt = m.node_tree; lk = nt.links.new
     b = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
     if b is None: return False
-    for sock in ("Base Color", "Roughness", "Normal"):
-        for l in [l for l in nt.links if l.to_socket == b.inputs[sock]]: nt.links.remove(l)
+    br = next((l.from_node for l in nt.links if l.to_socket == b.inputs["Base Color"] and l.from_node.type == "TEX_BRICK"), None)
+    if br is not None:                       # window/brick pattern: keep it, real surface goes into the wall (mortar) part only
+        col = tuple(br.inputs["Mortar"].default_value[:3])
+        for l in [l for l in nt.links if l.to_socket == b.inputs["Normal"]]: nt.links.remove(l)
+    else:
+        for sock in ("Base Color", "Roughness", "Normal"):
+            for l in [l for l in nt.links if l.to_socket == b.inputs[sock]]: nt.links.remove(l)
     geo = nt.nodes.new("ShaderNodeNewGeometry"); sc = nt.nodes.new("ShaderNodeVectorMath"); sc.operation = "SCALE"
     sc.inputs["Scale"].default_value = 1.0 / tile; lk(geo.outputs["Position"], sc.inputs[0])
     def tex(path, cs):
@@ -7943,11 +7948,13 @@ def real_surface(m, maps, tile, col):
     tint = tuple(max(0.25, min(4.0, c / max(1e-3, mv))) for c, mv in zip(col, mean))
     mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.blend_type = "MULTIPLY"; mx.inputs["Factor"].default_value = 1.0
     lk(td.outputs["Color"], mx.inputs[6]); mx.inputs[7].default_value = (*tint, 1.0)
-    if "ao" in maps:
+    if br is not None:
+        lk(mx.outputs[2], br.inputs["Mortar"])
+    elif "ao" in maps:
         ta = tex(maps["ao"], "Non-Color"); m2 = nt.nodes.new("ShaderNodeMix"); m2.data_type = "RGBA"; m2.blend_type = "MULTIPLY"
         m2.inputs["Factor"].default_value = 0.6; lk(mx.outputs[2], m2.inputs[6]); lk(ta.outputs["Color"], m2.inputs[7]); lk(m2.outputs[2], b.inputs["Base Color"])
     else: lk(mx.outputs[2], b.inputs["Base Color"])
-    if "rough" in maps: lk(tex(maps["rough"], "Non-Color").outputs["Color"], b.inputs["Roughness"])
+    if "rough" in maps and br is None: lk(tex(maps["rough"], "Non-Color").outputs["Color"], b.inputs["Roughness"])
     if "nor" in maps:
         nm = nt.nodes.new("ShaderNodeNormalMap"); nm.inputs["Strength"].default_value = 0.8
         lk(tex(maps["nor"], "Non-Color").outputs["Color"], nm.inputs["Color"]); lk(nm.outputs[0], b.inputs["Normal"])
@@ -7965,7 +7972,9 @@ def real_materials(s=None):
         rule = next((r for r in REAL_MATS if any(w in nm[3:] for w in r[0])), None)
         if rule is None: continue
         b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-        if b is None or b.inputs["Base Color"].is_linked and not any(n.type in ("TEX_NOISE", "TEX_BRICK") for n in m.node_tree.nodes): continue
+        if b is None: continue
+        src_n = next((l.from_node for l in m.node_tree.links if l.to_socket == b.inputs["Base Color"]), None)
+        if src_n is not None and src_n.type not in ("MIX", "MIX_RGB", "VALTORGB", "TEX_BRICK"): continue   # unknown recipe: leave it
         col = tuple(b.inputs["Base Color"].default_value[:3])
         mx = next((n for n in m.node_tree.nodes if n.type == "MIX" and n.data_type == "RGBA"), None)
         if b.inputs["Base Color"].is_linked and mx is not None: col = tuple(mx.inputs[6].default_value[:3])
