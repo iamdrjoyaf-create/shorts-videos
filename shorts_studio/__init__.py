@@ -338,7 +338,7 @@ def search_blenderkit(query, n=4, max_faces=800000, people=False):
     q = " ".join(words or [query]) + " asset_type:model is_free:true"
     r = http_json(BK_API + "search/?" + urllib.parse.urlencode({"query": q, "dict_parameters": 1, "page_size": 24}),
                   headers={"User-Agent": "ShortsStudio"})
-    junk = ["low poly", "lowpoly", "stylized", "stylised", "toy", "cartoon", "chibi", "toon", "kit", "lego", "voxel"]
+    junk = ["low poly", "lowpoly", "stylized", "stylised", "toy", "cartoon", "chibi", "toon", "lego", "voxel", "plant", "tree", "flower", "schefflera"]
     ranked = []
     for m in r.get("results", []):
         if not m.get("isFree") or m.get("isPrivate"): continue
@@ -521,18 +521,30 @@ def addon_pack_missing():
     return [a for a in ADDON_PACK if a[0] not in have]
 
 def ensure_addon_pack():
-    """Install + enable the free add-ons from the official Blender extensions site. Returns the ones still missing."""
+    """Enable (or install from the official Blender extensions site) the free add-ons, and SAVE the preferences so they
+    stay on - a new scene reloads the preferences, and a shake whose add-on is off disappears in the render."""
+    import addon_utils
+    changed = False
+    on_disk = {m.__name__.split(".")[-1]: m.__name__ for m in addon_utils.modules()}
+    for pid, nm, _ in addon_pack_missing():
+        if pid in on_disk:
+            try: addon_utils.enable(on_disk[pid], default_set=True); changed = True
+            except Exception as e: print("enable failed", pid, e)
     miss = addon_pack_missing()
-    if not miss: return []
-    if not bpy.app.online_access: print("Blender online access band hai: Preferences > System > Allow Online Access"); return miss
-    reps = list(bpy.context.preferences.extensions.repos)
-    idx = next((i for i, r in enumerate(reps) if (r.remote_url or "").startswith("https://extensions.blender.org")), None)
-    if idx is None: return miss
-    try: bpy.ops.extensions.repo_sync(repo_index=idx)
-    except Exception as e: print("repo sync", e)
-    for pid, nm, _ in miss:
-        try: bpy.ops.extensions.package_install(repo_index=idx, pkg_id=pid, enable_on_install=True)
-        except Exception as e: print("install failed", pid, e)
+    if miss and bpy.app.online_access:
+        reps = list(bpy.context.preferences.extensions.repos)
+        idx = next((i for i, r in enumerate(reps) if (r.remote_url or "").startswith("https://extensions.blender.org")), None)
+        if idx is not None:
+            try: bpy.ops.extensions.repo_sync(repo_index=idx)
+            except Exception as e: print("repo sync", e)
+            for pid, nm, _ in miss:
+                try: bpy.ops.extensions.package_install(repo_index=idx, pkg_id=pid, enable_on_install=True); changed = True
+                except Exception as e: print("install failed", pid, e)
+    elif miss:
+        print("Blender online access band hai: Preferences > System > Allow Online Access")
+    if changed:
+        try: bpy.ops.wm.save_userpref()
+        except Exception as e: print("save prefs", e)
     return addon_pack_missing()
 
 def shakify_ready():
