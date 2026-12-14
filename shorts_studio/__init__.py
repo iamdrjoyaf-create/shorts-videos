@@ -7859,6 +7859,129 @@ def apply_moves(s, plan, sf, cams):
     s["ss_moves"] = ", ".join(used)
     return used
 
+# ======================= REAL MATERIALS (v2.31): flat kit colours -> real scanned CC0 surfaces =======================
+# ambientCG (2000+ CC0 photo-scanned PBR sets, no login, no key) is the source; Poly Haven textures are the fallback.
+# Each kit material keeps the colour it was designed with (texture is re-tinted to that average colour),
+# but gets real grain: cracks, pores, grass blades, wood grain, normal + roughness maps, mapped in world metres.
+REAL_MATS = [   # (name words, ambientCG category, Poly Haven query, tile size m)
+    (("asphalt", "road"), "Asphalt", "asphalt", 3.0),
+    (("side", "walk", "curb", "kerb", "pave", "path"), "PavingStones", "paving", 1.6),
+    (("concrete", "top", "roof", "cement"), "Concrete", "concrete", 2.5),
+    (("grass", "lawn", "pitch"), "Grass", "grass", 2.0),
+    (("dirt", "mud", "soil", "ground", "sand"), "Ground", "dirt", 2.0),
+    (("rock", "stone", "cliff"), "Rock", "rock", 2.5),
+    (("plank", "deck"), "Planks", "planks", 1.5),
+    (("floor",), "WoodFloor", "wood floor", 2.0),
+    (("wood",), "Wood", "wood", 1.0),
+    (("brick",), "Bricks", "brick", 2.0),
+    (("wall", "plaster", "facade"), "Plaster", "plaster", 2.5),
+    (("blanket", "sheet", "cloth", "bag"), "Fabric", "fabric", 0.8),
+]
+REAL_SKIP = ("skin", "glow", "emit", "fx_", "label", "art", "lamp", "glass", "water", "fog", "haze", "dust", "xray", "fire", "conf", "line")
+_ACG_IDX = {}
+
+def _lib_dir(tag):
+    d = os.path.join(os.path.expanduser("~"), "ShortsStudio", "library", tag); os.makedirs(d, exist_ok=True); return d
+
+def acg_pick(cat):
+    """Most popular ambientCG material of a category, e.g. 'Asphalt' -> 'Asphalt026'."""
+    if cat in _ACG_IDX: return _ACG_IDX[cat]
+    q = urllib.parse.urlencode({"type": "Material", "q": cat, "sort": "Popular", "limit": 40})
+    hits = [a["assetId"] for a in http_json("https://ambientcg.com/api/v2/full_json?" + q, timeout=40).get("foundAssets", [])
+            if re.fullmatch(cat + r"\d+[A-Z]?", a["assetId"])]
+    _ACG_IDX[cat] = hits[0] if hits else None
+    return _ACG_IDX[cat]
+
+def acg_maps(aid, res="1K"):
+    d = _lib_dir("acg_" + aid)
+    if not glob.glob(os.path.join(d, "*_Color.*")):
+        raw = http("https://ambientcg.com/get?file=%s_%s-JPG.zip" % (aid, res), timeout=600)
+        zipfile.ZipFile(io.BytesIO(raw)).extractall(d)
+    pick = lambda k: (glob.glob(os.path.join(d, "*_%s.jpg" % k)) + glob.glob(os.path.join(d, "*_%s.png" % k)) or [None])[0]
+    m = {"diff": pick("Color"), "rough": pick("Roughness"), "nor": pick("NormalGL"), "ao": pick("AmbientOcclusion")}
+    return {k: v for k, v in m.items() if v}
+
+def real_maps(cat, phq):
+    """{'diff','rough','nor'} file paths for a surface kind; ambientCG first, Poly Haven second."""
+    try:
+        aid = acg_pick(cat)
+        if aid:
+            m = acg_maps(aid)
+            if "diff" in m: return m, "ambientCG " + aid
+    except Exception as e: print("ambientCG", cat, e)
+    try:
+        hit = search_polyhaven(phq, "texture", 1)
+        if hit:
+            m = fetch_polyhaven(hit[0], _lib_dir("ph_" + hit[0]["uid"]), {"tex_res": "1k"})
+            if "diff" in m: return m, "Poly Haven " + hit[0]["uid"]
+    except Exception as e: print("polyhaven tex", cat, e)
+    return None, None
+
+def _img_mean(img):
+    import numpy as np
+    w, h = img.size
+    if not w: return (0.5, 0.5, 0.5)
+    px = np.empty(w * h * img.channels, dtype=np.float32); img.pixels.foreach_get(px)
+    px = px.reshape(-1, img.channels)[::7, :3]
+    return tuple(float(v) for v in px.mean(0))
+
+def real_surface(m, maps, tile, col):
+    """Rewire one Principled material: real colour/roughness/normal maps, box-projected in world metres, tinted to `col`."""
+    nt = m.node_tree; lk = nt.links.new
+    b = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if b is None: return False
+    for sock in ("Base Color", "Roughness", "Normal"):
+        for l in [l for l in nt.links if l.to_socket == b.inputs[sock]]: nt.links.remove(l)
+    geo = nt.nodes.new("ShaderNodeNewGeometry"); sc = nt.nodes.new("ShaderNodeVectorMath"); sc.operation = "SCALE"
+    sc.inputs["Scale"].default_value = 1.0 / tile; lk(geo.outputs["Position"], sc.inputs[0])
+    def tex(path, cs):
+        t = nt.nodes.new("ShaderNodeTexImage"); t.image = D.images.load(path, check_existing=True)
+        try: t.image.colorspace_settings.name = cs
+        except Exception: pass
+        t.projection = "BOX"; t.projection_blend = 0.3; lk(sc.outputs[0], t.inputs["Vector"]); return t
+    td = tex(maps["diff"], "sRGB"); mean = _img_mean(td.image)
+    tint = tuple(max(0.25, min(4.0, c / max(1e-3, mv))) for c, mv in zip(col, mean))
+    mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.blend_type = "MULTIPLY"; mx.inputs["Factor"].default_value = 1.0
+    lk(td.outputs["Color"], mx.inputs[6]); mx.inputs[7].default_value = (*tint, 1.0)
+    if "ao" in maps:
+        ta = tex(maps["ao"], "Non-Color"); m2 = nt.nodes.new("ShaderNodeMix"); m2.data_type = "RGBA"; m2.blend_type = "MULTIPLY"
+        m2.inputs["Factor"].default_value = 0.6; lk(mx.outputs[2], m2.inputs[6]); lk(ta.outputs["Color"], m2.inputs[7]); lk(m2.outputs[2], b.inputs["Base Color"])
+    else: lk(mx.outputs[2], b.inputs["Base Color"])
+    if "rough" in maps: lk(tex(maps["rough"], "Non-Color").outputs["Color"], b.inputs["Roughness"])
+    if "nor" in maps:
+        nm = nt.nodes.new("ShaderNodeNormalMap"); nm.inputs["Strength"].default_value = 0.8
+        lk(tex(maps["nor"], "Non-Color").outputs["Color"], nm.inputs["Color"]); lk(nm.outputs[0], b.inputs["Normal"])
+    m["ss_real"] = maps.get("diff", "")
+    return True
+
+def real_materials(s=None):
+    """Every flat kit surface in the scene (SS_* asphalt, concrete, grass, wood, walls...) -> real scanned material."""
+    done, used = [], {}
+    for m in list(D.materials):
+        nm = m.name.lower()
+        if not nm.startswith("ss_") or m.get("ss_real") or not m.use_nodes or m.users == 0: continue
+        if any(k in nm for k in REAL_SKIP): continue
+        if any(n.type == "TEX_IMAGE" for n in m.node_tree.nodes): continue        # already has real maps (Poly Haven ground etc.)
+        rule = next((r for r in REAL_MATS if any(w in nm[3:] for w in r[0])), None)
+        if rule is None: continue
+        b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if b is None or b.inputs["Base Color"].is_linked and not any(n.type in ("TEX_NOISE", "TEX_BRICK") for n in m.node_tree.nodes): continue
+        col = tuple(b.inputs["Base Color"].default_value[:3])
+        mx = next((n for n in m.node_tree.nodes if n.type == "MIX" and n.data_type == "RGBA"), None)
+        if b.inputs["Base Color"].is_linked and mx is not None: col = tuple(mx.inputs[6].default_value[:3])
+        if b.inputs["Base Color"].is_linked and mx is None:
+            rp = next((n for n in m.node_tree.nodes if n.type == "VALTORGB"), None)
+            if rp: col = tuple(sum(e.color[i] for e in rp.color_ramp.elements) / len(rp.color_ramp.elements) for i in range(3))
+        if rule[1] not in used: used[rule[1]] = real_maps(rule[1], rule[2])
+        maps, src = used[rule[1]]
+        if not maps: continue
+        try:
+            if real_surface(m, maps, rule[3], col): done.append("%s <- %s" % (m.name, src))
+        except Exception as e: print("real material", m.name, e)
+    if s is not None: s["ss_real_mats"] = len(done)
+    print("REAL MATERIALS:", len(done)); [print("  ", d) for d in done]
+    return done
+
 def zack_pass(s, plan, sf, cams, grp, lt_inner):
     mood = s.get("ss_mood", "day")
     try:
@@ -9054,6 +9177,8 @@ def build_scene(plan):
     except Exception as e: print("mood failed", e); traceback.print_exc()
     try: zack_pass(s, plan, sf, cams, grp, lt_inner)
     except Exception as e: print("zack pass failed", e); traceback.print_exc()
+    try: real_materials(s)
+    except Exception as e: print("real materials failed", e); traceback.print_exc()
     for f in HOOK.get("flash", []):
         try: flash_cut(s, f, 3.0)
         except Exception as e: print("flash failed", e)
