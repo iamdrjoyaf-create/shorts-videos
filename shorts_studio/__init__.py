@@ -7711,6 +7711,25 @@ def _view_rig(cam, name):
     c.target = e; c.mix_mode = "AFTER"; c.owner_space = "LOCAL"; c.target_space = "WORLD"
     return e
 
+def _face_aim(cam, tgt):
+    """Zoom moves land on the FACE: an aim point on the head bone of the human nearest the camera's subject."""
+    from mathutils import Vector, Matrix
+    if tgt.name.startswith("SS_FOCUS_HOOK_face") or "face" in tgt.name.lower(): return tgt
+    best = None; T = tgt.matrix_world.translation
+    for a in D.objects:
+        if a.type != "ARMATURE" or a.name.startswith("SS_CROWD"): continue
+        hb = next((b for b in a.pose.bones if b.name.lower() in ("head", "mixamorig:head", "head.x")), None)
+        if hb is None: continue
+        hp = a.matrix_world @ hb.head
+        dd = (Vector((hp.x, hp.y, 0)) - Vector((T.x, T.y, 0))).length
+        if dd < 1.2 and (best is None or dd < best[0]): best = (dd, a, hb)
+    if best is None: return tgt
+    e = D.objects.get("SS_AIM_" + cam.name) or D.objects.new("SS_AIM_" + cam.name, None)
+    if e.name not in coll("SS_CAMERAS").objects: coll("SS_CAMERAS").objects.link(e)
+    e.parent = best[1]; e.parent_type = "BONE"; e.parent_bone = best[2].name
+    e.matrix_world = Matrix.Translation(best[1].matrix_world @ (best[2].head * 0.5 + best[2].tail * 0.5))
+    return e
+
 def cam_move(cam, move, f0, f1):
     """Re-animate one shot camera with a named move, keeping its subject and framing distance."""
     from mathutils import Vector, Matrix
@@ -7787,6 +7806,12 @@ def cam_move(cam, move, f0, f1):
         for f, v in pairs: cd.lens = v; cd.keyframe_insert("lens", frame=int(f))
         cd.lens = pairs[0][1]
     span = max(2, f1 - f0)
+    if move in ("zoom_in", "crash_zoom", "dolly_zoom"):
+        aim = _face_aim(cam, tgt)
+        if aim is not tgt:
+            for k in cam.constraints:
+                if k.type in ("TRACK_TO", "DAMPED_TRACK"): k.target = aim
+            cd.dof.focus_object = aim
     if move == "zoom_in": lens_keys([(f0, L0), (f1, min(L0 * 1.8, 150.0))])
     elif move == "zoom_out": lens_keys([(f0, L0 * 1.8), (f1, L0)])
     elif move == "crash_zoom":
