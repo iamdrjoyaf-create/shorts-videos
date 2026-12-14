@@ -204,3 +204,12 @@ Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi ban
   re-keys location/lens; roll/pan/tilt via `_view_rig` (COPY_ROTATION after Track-To, local); zoom moves aim at the head bone
   (`_face_aim`). Whip-in frames at a cut start look empty in stills - that is the whip.
 - Test project: SsTestCameraMoves (every move once, 32 shots, measured + looked at).
+
+## 18. 2.31.0 (14 Dec 2026) - real scanned materials
+- `real_materials(s)` runs after `zack_pass` in every build. Flat SS_* kit materials (asphalt, sidewalk/path, concrete/roof,
+  grass, dirt/mud, rock, planks, floor, wood, brick, wall/plaster/facade, cloth) get real CC0 photo-scanned PBR maps
+  (colour, roughness, normal GL, AO) from ambientCG (no key, `acg_pick` = most popular of the category), Poly Haven texture as fallback.
+- Maps are box-projected in world metres (`REAL_MATS` tile size), and tinted so the average colour stays the kit's designed colour.
+- Brick/window pattern materials (roof facade) keep the pattern; the real surface goes into the Mortar (wall) part only.
+- Skipped: materials that already have image textures, skin/glow/fx/glass/line etc., unknown node recipes. Cache: ~/ShortsStudio/library/acg_<id>.
+- Tested: roof-umbrella rebuilt by the app, 5 surfaces upgraded (Asphalt033, Concrete049, Ground111, Plaster001, PH hexagonal paving), viewport QC ok.
