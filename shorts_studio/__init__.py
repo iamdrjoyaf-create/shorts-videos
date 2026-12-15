@@ -3373,7 +3373,7 @@ def _quake_animate(segs, frames, arm):
             _noise_on(he, "location", 2, 0.06, 3, s0 + 22, (cv or (s1, s1))[0], xs * 10)
         if cv and sp:                                                            # torso folds forward over the knees
             for k_, b in enumerate(sp[:3]):
-                lean = math.radians((22, 16, 10)[k_]) * HOOK.get("q_lean_sign", 1)
+                lean = math.radians((22, 16, 10)[k_]) * HOOK.get("q_lean_sign", -1)
                 for f, v in ((cv[0], 0.0), (cv[0] + 12, lean), (s1, lean)) + (((rise[0], lean), (rise[1], 0.0)) if rise else ()):
                     b.rotation_euler.x = v; b.keyframe_insert("rotation_euler", index=0, frame=f)
         body = next((c for c in arm.children_recursive if c.type == "MESH" and c.data.shape_keys and "eyeWideLeft" in c.data.shape_keys.key_blocks), None)
