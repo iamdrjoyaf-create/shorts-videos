@@ -1,0 +1,24 @@
+TOPIC: What if an earthquake hits while you're walking down the street?
+TEMPLATE: how_it_works
+ENV: sunny_street
+HOOK: quake
+ACTOR: mpfb man shoes | 1.76
+MOOD: day
+STYLE: cuts
+TITLE: He Had 10 Seconds When the Street Started Shaking
+# Fictional story. Safety facts (USGS / Ready.gov): outdoors, stay outdoors and move away from buildings,
+# walls and power lines; most injuries come from falling glass, bricks and debris near buildings. Drop, cover, hold on.
+
+It's a normal morning, and he's late for work. {fx:qcalm}
+Then he feels a low rumble under his feet. {fx:qcalm}
+Deep below the street, two giant plates of rock are stuck together. {fx:qstuck}
+They have been pushing against each other for hundreds of years. {fx:qstress}
+And right now, they snap. {fx:qslip}
+The energy races up through the rock. {fx:qwaves}
+It reaches the surface right under him. {fx:qsurface}
+The whole street starts to shake. {fx:qshake}
+His first instinct is to run into a building. That's the mistake. {fx:qshake}
+Most injuries come from glass and bricks falling off walls. {fx:qshake}
+So he gets low, right where he is, and covers his head. {fx:qfall}
+He holds on until the shaking stops. {fx:qend}
+Ten seconds that felt like forever. {fx:qend}
