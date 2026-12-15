@@ -19,6 +19,6 @@ It reaches the surface right under him. {fx:qsurface}
 The whole street starts to shake. {fx:qshake}
 His first instinct is to run into a building. That's the mistake. {fx:qshake} {cam:handheld}
 Most injuries come from glass and bricks falling off walls. {fx:qshake} {cam:crane_up}
-So he gets low, right where he is, and covers his head. {fx:qfall}
-He holds on until the shaking stops. {fx:qcalm} {cam:dolly_out}
+So he gets low, right where he is, and covers his head. {fx:qcover}
+He holds on until the shaking stops. {fx:qcover} {cam:dolly_out}
 Ten seconds that felt like forever. {fx:qcalm} {cam:drone_reveal}

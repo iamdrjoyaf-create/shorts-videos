@@ -3088,7 +3088,7 @@ def hair_camera(i, fx, f0, f1, alt=False):
     return cam
 
 # ---------------- QUAKE KIT: town street + man, Earth with plates, fault blocks (stuck -> stress -> slip), seismic waves ----------------
-QUAKE_FX = ("qcalm", "qplates", "qplates2", "qstuck", "qstress", "qslip", "qwaves", "qsurface", "qshake", "qfall", "qend")
+QUAKE_FX = ("qcalm", "qplates", "qplates2", "qstuck", "qstress", "qslip", "qwaves", "qsurface", "qshake", "qfall", "qcover", "qend")
 FX_LIST += [x for x in QUAKE_FX if x not in FX_LIST]
 HOOK_FX = tuple(HOOK_FX) + tuple(x for x in QUAKE_FX if x not in HOOK_FX)
 
@@ -3327,8 +3327,8 @@ def _quake_animate(segs, frames, arm):
     from mathutils import Vector
     P = HOOK["parts"]
     def seg(name): return next(((a, b) for x, a, b in segs if x == name), None)
-    sh = seg("qshake"); fa = seg("qfall"); en = seg("qend")
-    s0 = sh[0] if sh else frames - 60; s1 = (fa or sh or (0, frames))[1]
+    sh = seg("qshake"); fa = seg("qfall"); en = seg("qend"); cv = seg("qcover")
+    s0 = sh[0] if sh else frames - 60; s1 = (cv or fa or sh or (0, frames))[1]
     rnd = random.Random(3)
     for k, hs in enumerate(P["houses"]):                                          # buildings rock, lamps whip
         hs.rotation_mode = "XYZ"
@@ -3354,13 +3354,28 @@ def _quake_animate(segs, frames, arm):
             _noise_on(arm, 'pose.bones["%s"].rotation_euler' % b.name, 2, math.radians(4.0), 4, s0, s1)
             _noise_on(arm, 'pose.bones["%s"].rotation_euler' % b.name, 1, math.radians(3.0), 5, s0, s1)
         z0 = ar.location.z
-        for f, dz in ((1, 0), (s0 + 10, 0), (s0 + 22, -0.14), ((fa or sh or (0, frames))[0] + 5, -0.2), (s1, -0.18)):
+        rise = (s1 + 8, s1 + 45) if cv and s1 + 45 < frames else None          # shaking over -> he slowly stands up
+        zk = [(1, 0), (s0 + 10, 0), (s0 + 22, -0.14)]
+        if cv: zk += [(cv[0], -0.18), (cv[0] + 12, -0.62), (s1, -0.6)] + ([(rise[0], -0.6), (rise[1], 0.0)] if rise else [])
+        else: zk += [((fa or sh or (0, frames))[0] + 5, -0.2), (s1, -0.18)]
+        for f, dz in zk:
             ar.location.z = z0 + dz; ar.keyframe_insert("location", index=2, frame=f)
         _noise_on(ar, "location", 0, 0.04, 3, s0 + 10, s1); _noise_on(ar, "location", 1, 0.03, 3.5, s0 + 10, s1)
         for s_, (he, hp, xs) in HOOK.get("hands", {}).items():
-            for f, off in ((1, Vector((0, 0, 0))), (s0 + 8, Vector((0, 0, 0))), (s0 + 22, Vector((xs * 0.32, -0.12, 0.38))), (s1, Vector((xs * 0.34, -0.1, 0.34)))):
+            hk = [(1, Vector((0, 0, 0))), (s0 + 8, Vector((0, 0, 0))), (s0 + 22, Vector((xs * 0.32, -0.12, 0.38)))]
+            if cv:                                                                # DROP, COVER: both hands over the back of the head
+                hh = HOOK["T"]["man"].location + Vector((xs * 0.11, -0.30, -0.46)) - hp
+                hk += [(cv[0], Vector((xs * 0.34, -0.1, 0.34))), (cv[0] + 12, hh), (s1, hh)]
+                if rise: hk += [(rise[0], hh), (rise[1], Vector((0, 0, 0)))]
+            else: hk += [(s1, Vector((xs * 0.34, -0.1, 0.34)))]
+            for f, off in hk:
                 he.location = hp + off; he.keyframe_insert("location", frame=f)
-            _noise_on(he, "location", 2, 0.06, 3, s0 + 22, s1, xs * 10)
+            _noise_on(he, "location", 2, 0.06, 3, s0 + 22, (cv or (s1, s1))[0], xs * 10)
+        if cv and sp:                                                            # torso folds forward over the knees
+            for k_, b in enumerate(sp[:3]):
+                lean = math.radians((22, 16, 10)[k_]) * HOOK.get("q_lean_sign", 1)
+                for f, v in ((cv[0], 0.0), (cv[0] + 12, lean), (s1, lean)) + (((rise[0], lean), (rise[1], 0.0)) if rise else ()):
+                    b.rotation_euler.x = v; b.keyframe_insert("rotation_euler", index=0, frame=f)
         body = next((c for c in arm.children_recursive if c.type == "MESH" and c.data.shape_keys and "eyeWideLeft" in c.data.shape_keys.key_blocks), None)
         if body:
             kbs = body.data.shape_keys.key_blocks
@@ -3429,15 +3444,15 @@ def quake_camera(i, fx, f0, f1, alt=False):
            "qplates2": ("globe", 50, (2.0, -13.0, 1.2), (1.2, -11.5, 1.8)), "qstuck": ("fault", 26, (10.0, -5.0, 3.6), (9.0, -4.4, 3.1)),
            "qstress": ("seam", 30, (6.5, -2.6, 1.4), (5.4, -2.1, 1.1)), "qslip": ("seam", 32, (4.8, -1.9, 1.0), (4.6, -1.8, 0.95)),
            "qwaves": ("focus", 26, (7.0, -3.5, 1.8), (8.0, -4.0, 2.4)), "qsurface": ("fault", 24, (11.0, -6.0, 3.0), (12.0, -6.5, 4.5)),
-           "qshake": ("street", 28, (-7.5, -2.2, -0.6), (-6.5, -2.0, -0.7)), "qfall": ("man", 30, (1.6, -3.4, 0.2), (1.3, -2.9, 0.1)),
+           "qshake": ("street", 28, (-7.5, -2.2, -0.6), (-6.5, -2.0, -0.7)), "qfall": ("man", 30, (1.6, -3.4, 0.2), (1.3, -2.9, 0.1)), "qcover": ("man", 28, (2.2, -3.6, -0.1), (1.8, -3.1, -0.25)),
            "qend": ("globe", 32, (4.0, -15.0, 2.0), (6.0, -19.0, 3.0))}
     tn, lens, a, b = tab.get(x_, tab["qcalm"])
     if alt: a, b = b, tuple(v * 1.15 for v in b)
     cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
-    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ in ("qcalm", "qfall") else 8.0
+    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ in ("qcalm", "qfall", "qcover") else 8.0
     for f, v in ((f0, a), (f1, b)):
         cam.location = v; cam.keyframe_insert("location", frame=f)
-    if x_ in ("qshake", "qfall", "qslip"):                                         # the camera operator gets shaken too
+    if x_ in ("qshake", "qfall", "qcover", "qslip"):                                         # the camera operator gets shaken too
         for idx in range(3): _noise_on(cam, "location", idx, 0.06 if x_ != "qslip" else 0.12, 2.0, f0, f1, idx * 9.0 + i)
     return cam
 
@@ -7866,7 +7881,8 @@ def apply_moves(s, plan, sf, cams):
 REAL_MATS = [   # (name words, ambientCG category, Poly Haven query, tile size m)
     (("asphalt", "road"), "Asphalt", "asphalt", 3.0),
     (("side", "walk", "curb", "kerb", "pave", "path"), "PavingStones", "paving", 1.6),
-    (("concrete", "top", "roof", "cement"), "Concrete", "concrete", 2.5),
+    (("roof",), "RoofingTiles", "roof tiles", 3.0),
+    (("concrete", "top", "cement"), "Concrete", "concrete", 2.5),
     (("grass", "lawn", "pitch"), "Grass", "grass", 2.0),
     (("dirt", "mud", "soil", "ground", "sand"), "Ground", "dirt", 2.0),
     (("rock", "stone", "cliff"), "Rock", "rock", 2.5),
@@ -7874,7 +7890,7 @@ REAL_MATS = [   # (name words, ambientCG category, Poly Haven query, tile size m
     (("floor",), "WoodFloor", "wood floor", 2.0),
     (("wood",), "Wood", "wood", 1.0),
     (("brick",), "Bricks", "brick", 2.0),
-    (("wall", "plaster", "facade"), "Plaster", "plaster", 2.5),
+    (("wall", "plaster", "facade"), "PaintedPlaster", "plaster", 2.5),
     (("blanket", "sheet", "cloth", "bag"), "Fabric", "fabric", 0.8),
 ]
 REAL_SKIP = ("skin", "glow", "emit", "fx_", "label", "art", "lamp", "glass", "water", "fog", "haze", "dust", "xray", "fire", "conf", "line")
