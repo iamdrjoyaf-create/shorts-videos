@@ -3323,6 +3323,19 @@ def _noise_on(o, path, idx, strength, scale, f0, f1, phase=0.0):
     md = fc.modifiers.new("NOISE"); md.strength = strength; md.scale = scale; md.phase = phase
     md.use_restricted_range = True; md.frame_start = f0; md.frame_end = f1; md.blend_in = 6; md.blend_out = 6
 
+def lean_bones(arm, names, degs, keys, sign=1, axis=0):
+    """Bend bones on top of whatever animates them (mocap, IK, quaternion or euler): a COPY_ROTATION from an empty
+    holding the angle, mixed AFTER in local space; `keys` = [(frame, 0..1 influence)]."""
+    from mathutils import Euler
+    for n, d in zip(names, degs):
+        pb = arm.pose.bones.get(n)
+        if pb is None: continue
+        e = D.objects.new("SS_Lean_" + n, None); coll("SS_HOOK").objects.link(e); e.empty_display_size = 0.01
+        r = [0.0, 0.0, 0.0]; r[axis] = math.radians(d) * sign; e.rotation_euler = Euler(r)
+        c = pb.constraints.new("COPY_ROTATION"); c.name = "SS_lean"; c.target = e
+        c.target_space = "LOCAL"; c.owner_space = "LOCAL"; c.mix_mode = "AFTER"
+        for f, v in keys: c.influence = v; c.keyframe_insert("influence", frame=int(f))
+
 def _quake_animate(segs, frames, arm):
     from mathutils import Vector
     P = HOOK["parts"]
@@ -3372,10 +3385,8 @@ def _quake_animate(segs, frames, arm):
                 he.location = hp + off; he.keyframe_insert("location", frame=f)
             _noise_on(he, "location", 2, 0.06, 3, s0 + 22, (cv or (s1, s1))[0], xs * 10)
         if cv and sp:                                                            # torso folds forward over the knees
-            for k_, b in enumerate(sp[:3]):
-                lean = math.radians((22, 16, 10)[k_]) * HOOK.get("q_lean_sign", -1)
-                for f, v in ((cv[0], 0.0), (cv[0] + 12, lean), (s1, lean)) + (((rise[0], lean), (rise[1], 0.0)) if rise else ()):
-                    b.rotation_euler.x = v; b.keyframe_insert("rotation_euler", index=0, frame=f)
+            keys = ((cv[0], 0.0), (cv[0] + 12, 1.0), (s1, 1.0)) + (((rise[0], 1.0), (rise[1], 0.0)) if rise else ())
+            lean_bones(arm, [b.name for b in sp[:3]], (22, 16, 10), keys, HOOK.get("q_lean_sign", 1))
         body = next((c for c in arm.children_recursive if c.type == "MESH" and c.data.shape_keys and "eyeWideLeft" in c.data.shape_keys.key_blocks), None)
         if body:
             kbs = body.data.shape_keys.key_blocks
