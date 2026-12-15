@@ -3364,7 +3364,7 @@ def _quake_animate(segs, frames, arm):
         for s_, (he, hp, xs) in HOOK.get("hands", {}).items():
             hk = [(1, Vector((0, 0, 0))), (s0 + 8, Vector((0, 0, 0))), (s0 + 22, Vector((xs * 0.32, -0.12, 0.38)))]
             if cv:                                                                # DROP, COVER: both hands over the back of the head
-                hh = HOOK["T"]["man"].location + Vector((xs * 0.11, -0.30, -0.46)) - hp
+                hh = HOOK["T"]["man"].location + Vector((xs * 0.16, -0.14, -0.30)) - hp
                 hk += [(cv[0], Vector((xs * 0.34, -0.1, 0.34))), (cv[0] + 12, hh), (s1, hh)]
                 if rise: hk += [(rise[0], hh), (rise[1], Vector((0, 0, 0)))]
             else: hk += [(s1, Vector((xs * 0.34, -0.1, 0.34)))]
