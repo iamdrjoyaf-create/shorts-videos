@@ -9314,6 +9314,8 @@ def build_scene(plan):
         except Exception as e: print("blanket refit failed", e)
     try: n_sp = apply_screenplay(s, plan); print("shot-list applied:", n_sp)
     except Exception as e: print("shot-list failed", e); traceback.print_exc()
+    try: face_life(s)
+    except Exception as e: print("face life failed", e); traceback.print_exc()
     if HOOK.get("lion"):                          # mocap may have moved his arms/legs: check the gap to the lion once more
         try: keep_apart(HOOK["lion"], _man_points, frames)
         except Exception as e: print("clearance 2 failed", e)
@@ -10572,6 +10574,50 @@ def _shot_has_face_keys(f0, f1):
             m_ = re.match(r'key_blocks\["(.+)"\]\.value', fc.data_path)
             if m_ and m_.group(1) in names and any(f0 <= kp.co.x <= f1 for kp in fc.keyframe_points): return True
     return False
+
+def face_life(s):
+    """Keep every face alive for the whole film, on top of whatever the kit / screenplay acted:
+    blinks every 2-4.5 s (not while the eyes are already shut), saccade eye darts with holds,
+    and small brow / cheek / mouth micro-motion. Never overwrites existing gaze or expression keys."""
+    import random
+    fps = s.render.fps; f_end = s.frame_end; n = 0
+    for arm, body, clothes in _actor_parts():
+        sk = body.data.shape_keys
+        if not sk or "eyeBlinkLeft" not in sk.key_blocks: continue
+        rnd = random.Random(len(body.name) * 31 + f_end)
+        # 1) blinks
+        f = int(rnd.uniform(0.6, 1.6) * fps)
+        while f < f_end - 8:
+            if max(_skey_val(body, k, f) for k in ("eyeBlinkLeft", "eyeBlinkRight")) < 0.45:
+                for k in ("eyeBlinkLeft", "eyeBlinkRight"):
+                    v0 = _skey_val(body, k, f - 1); v1 = _skey_val(body, k, f + 6)
+                    _set_key(body, k, f - 1, v0); _set_key(body, k, f + 2, 1.0); _set_key(body, k, f + 6, v1)
+                n += 1
+            f += int(rnd.uniform(2.0, 4.5) * fps)
+        # 2) eye darts (only where the kit did not animate the gaze)
+        look = ["eyeLook%s%s" % (d, sd) for d in ("Out", "In", "Up", "Down") for sd in ("Left", "Right")]
+        if all(k in sk.key_blocks for k in look) and not any(_skey_fc(body, k) for k in look):
+            f = 1
+            while f < f_end:
+                h = rnd.uniform(-0.35, 0.35); v = rnd.uniform(-0.2, 0.25)
+                vals = {"eyeLookOutLeft": max(0, h), "eyeLookInRight": max(0, h), "eyeLookInLeft": max(0, -h), "eyeLookOutRight": max(0, -h),
+                        "eyeLookUpLeft": max(0, v), "eyeLookUpRight": max(0, v), "eyeLookDownLeft": max(0, -v), "eyeLookDownRight": max(0, -v)}
+                for k, val in vals.items():
+                    prev = _skey_val(body, k, f)
+                    _set_key(body, k, f, prev); _set_key(body, k, f + 2, val)      # 2-frame saccade, then hold
+                f += int(rnd.uniform(0.5, 1.4) * fps)
+            n += 1
+        # 3) micro-motion: brows, cheeks, mouth breathe a little all the time (added on top of acting keys)
+        for k, st in (("browInnerUp", 0.10), ("browDownLeft", 0.06), ("browDownRight", 0.06), ("cheekSquintLeft", 0.05),
+                      ("cheekSquintRight", 0.05), ("mouthPressLeft", 0.06), ("mouthPressRight", 0.06), ("jawOpen", 0.03)):
+            if k not in sk.key_blocks: continue
+            c = _skey_fc(body, k)
+            if c is None: _set_key(body, k, 1, _skey_val(body, k, 1)); c = _skey_fc(body, k)
+            if any(md.type == "NOISE" and md.name == "SS_life" for md in c.modifiers): continue
+            md = c.modifiers.new("NOISE"); md.name = "SS_life"; md.strength = st; md.scale = rnd.uniform(14, 26); md.phase = rnd.uniform(0, 100)
+            n += 1
+    print("face life:", n)
+    return n
 
 def apply_screenplay(s, plan):
     """Put the director's choices on the built scene (before the final checks run): faces where the kit did not act,
