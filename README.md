@@ -37,6 +37,10 @@ Script ya topic se Zack D Films style 3D YouTube Short banata hai: scene, charac
 Iske liye ek free AI chahiye: Gemini API key (Preferences > Shorts Studio), ya laptop pe Ollama.
 
 
+## Naya in 2.33 - mud kit aur zinda chehre
+`HOOK: mud_escape`: aadmi deep mud me dhansta hai, zameen ke andar pair jakde dikhte hain, peeche jhuk ke tairta hai aur nikal aata hai.
+Example: scripts/escape_mud_script.txt. Saath me har video me palkein, aankhein aur chehra poore time halka hilta rehta hai.
+
 ## Naya in 2.32 - asli buildings
 Neele rectangle wali nakli khidkiyon ki jagah ab asli photo wali buildings (ambientCG, CC0): brick aur concrete, asli khidkiyan,
 har building alag. Pehli baar file kholne pe viewport thoda der le sakta hai (GPU shaders bana raha hota hai).

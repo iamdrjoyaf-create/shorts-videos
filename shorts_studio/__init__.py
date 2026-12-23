@@ -4777,7 +4777,7 @@ def _wet_mud(name, col=(0.062, 0.043, 0.025), glow=False):
         _sock(b, ["Emission Strength"], 0.0); O_ = HOOK_AT; ds = N.new("ShaderNodeVectorMath"); ds.operation = "DISTANCE"; ds.inputs[1].default_value = (O_[0], O_[1] - 0.05, O_[2] - 0.62)
         L(g.outputs["Position"], ds.inputs[0]); gm = N.new("ShaderNodeMapRange"); gm.interpolation_type = "SMOOTHERSTEP"
         gm.inputs["From Min"].default_value = 0.2; gm.inputs["From Max"].default_value = 0.62; gm.inputs["To Min"].default_value = 1; gm.inputs["To Max"].default_value = 0; L(ds.outputs["Value"], gm.inputs["Value"])
-        cg = N.new("ShaderNodeMix"); cg.data_type = "RGBA"; cg.inputs[6].default_value = (0, 0, 0, 1); cg.inputs[7].default_value = (1.0, 0.07, 0.015, 1); L(gm.outputs[0], cg.inputs[0])
+        cg = N.new("ShaderNodeMix"); cg.data_type = "RGBA"; cg.inputs[6].default_value = (0, 0, 0, 1); cg.inputs[7].default_value = (0.6, 0.17, 0.02, 1); mr.inputs["To Min"].default_value = 0.38; mr.inputs["To Max"].default_value = 0.8; L(gm.outputs[0], cg.inputs[0])
         ek = next(q for q in b.inputs if q.name in ("Emission Color", "Emission")); L(cg.outputs[2], ek)
     m["ss_real"] = "kit"                                                    # keep the wet look, no dry scanned texture on top
     return m

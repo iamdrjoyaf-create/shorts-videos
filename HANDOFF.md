@@ -222,3 +222,10 @@ Sach: haath ka bahut detailed kaam aur bheed ki acting Zack jitni achhi nahi ban
 - Laptop iGPU (AMD Radeon): first draw after opening a file compiles many texture shaders and can take >2 min;
   switch the viewport to Material Preview first, wait, then take offscreen snapshots.
 - Tested: roof-umbrella built by the app, 10 shots viewed - brick buildings, window size right against the man.
+
+## 20. 2.33.0 (23 Dec 2026) - mud_escape kit
+- HOOK: mud_escape, fx mstep mpull msink mgrip mpullfoot mface mlean mfloat mwiggle mwater mleg mslide mfree (repeat an fx on the next line = second angle).
+- Pool + scanned leaf floor (PH forest_leaves_03), ferns/nettles/fallen trunk (PH, `ph_plants`), use ENV: forest_floor. Man rides an empty at his hips
+  (SS_M_Man), feet/hands are world-space IK. Cut-away: clay wall behind his real legs under the surface; cams carry `ss_under` so the ground guard and auto_check leave them alone.
+- `_mud_zack_post`: exposure 1.15, muddy trousers (must run after all material passes). `face_life` and quake `qcover` ship in this release too.
+- Microsoft Store Blender: its AppData is virtual - outside programs (curl) cannot write there; download to a normal folder, then unzip from inside Blender.
