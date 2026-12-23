@@ -4284,6 +4284,7 @@ def _roof_zack_post(s, plan, sf, cams, grp):
                 vals[f0] = 0.6 * vals[f0]                                # needle swings up as the shot starts
                 fx_gauge(cam, f0, f1, vals, 100, "km/h", corner=(-1, 1), ticks=[0, 25, 50, 75, 100])
 ZACK_POST.append(_roof_zack_post)
+ZACK_POST.append(lambda *a: _mud_zack_post(*a))
 
 # ---------------- CAR SKATE KIT (v2.28): a man jumps off a moving pickup onto a skateboard ----------------
 # Facts used by the example script: you keep the car's speed when you leave it (inertia); street boards start to wobble
@@ -4759,7 +4760,7 @@ def ph_plants(uid, C):
     except Exception as e:
         print("plants", uid, e); return []
 
-def _wet_mud(name, col=(0.075, 0.048, 0.028), glow=False):
+def _wet_mud(name, col=(0.085, 0.064, 0.048), glow=False):
     """Dark, glossy, lumpy mud: puddle-smooth patches between rough clods."""
     m = principled_mat(name, col, rough=0.3); nt = m.node_tree; N = nt.nodes; L = nt.links.new
     b = next(n for n in N if n.type == "BSDF_PRINCIPLED"); g = N.new("ShaderNodeNewGeometry")
@@ -4803,7 +4804,7 @@ def _muddy_clothes(meshes, z_line, key_f):
             am = N.new("ShaderNodeMath"); am.operation = "MULTIPLY"; L(mr.outputs[0], am.inputs[0]); am.name = "SS_MudAmount"
             for f, v in ((key_f, 0.0), (key_f + 1, 0.96)):
                 am.inputs[1].default_value = v; am.inputs[1].keyframe_insert("default_value", frame=f)
-            for sock, val in (("Base Color", (0.07, 0.045, 0.026, 1)), ("Roughness", 0.28)):
+            for sock, val in (("Base Color", (0.085, 0.062, 0.045, 1)), ("Roughness", 0.28)):
                 s_ = b.inputs[sock]; mx = N.new("ShaderNodeMix"); mx.data_type = "RGBA" if sock == "Base Color" else "FLOAT"
                 ia, ib, io = (6, 7, 2) if sock == "Base Color" else (2, 3, 0)
                 mx.inputs[ia].default_value = s_.default_value if sock == "Roughness" else tuple(s_.default_value); mx.inputs[ib].default_value = val
@@ -4826,7 +4827,12 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
         k = max(0.0, min(1.0, (pool(x, y) - 0.96) / 0.16)); k = k * k * (3 - 2 * k)
         far = max(0.0, math.hypot(x, y) - 12) * 0.02
         return -0.07 + k * (0.17 + 0.05 * noise.noise(Vector((x * 0.6, y * 0.6, 0)))) + far * (1 + 0.6 * noise.noise(Vector((x * 0.13, y * 0.13, 4))))
-    grass_m = _hook_mat("SS_M_GrassGround", (0.09, 0.12, 0.035), 0.95, 0.3)
+    grass_m = _hook_mat("SS_M_LeafFloor", (0.17, 0.125, 0.075), 0.95, 0.3)
+    try:                                                                  # scanned forest floor with fallen leaves (Poly Haven, CC0)
+        d_ = _lib_dir("ph_forest_leaves_03"); mj = os.path.join(d_, "maps.json")
+        maps = json.load(open(mj)) if os.path.exists(mj) else fetch_polyhaven({"kind": "texture", "uid": "forest_leaves_03"}, d_, {"tex_res": "1k"})
+        json.dump(maps, open(mj, "w")); real_surface(grass_m, maps, 2.2, (0.17, 0.125, 0.075))
+    except Exception as e: print("leaf floor", e)
     gr = _grid("SS_M_Ground", C, -32, 32, -32, 32, 190, 190, ground, grass_m); gr.location = O
     mud_m = _wet_mud("SS_M_WetMud"); gr.data.materials.append(mud_m)
     for f_ in gr.data.polygons:                                           # the bed of the pool (seen from below in the cut-away) and its rim are mud
@@ -4853,7 +4859,7 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
     k = 0
     while k < 900:
         r = 3 + 11 * rnd.random() ** 0.8; a = rnd.uniform(0, 6.28); x, y = r * math.cos(a), r * math.sin(a) - 0.6
-        if pool(x, y) < 1.05: continue
+        if pool(x, y) < 1.05 or (abs(x) < 0.9 and 2.4 < y < 4.6): continue        # keep his exit clear
         put(rnd.choice(short), x, y, rnd.uniform(0.7, 1.3)); k += 1
     for k in range(150):                                                  # reeds in clumps on the edge, leaving the exit (+Y) and the camera side open
         a = rnd.choice((0.15, 0.5, 2.6, 3.05, 3.6, 5.9)) + rnd.gauss(0, 0.11); r = rnd.uniform(1.0, 1.25)
@@ -4872,10 +4878,10 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
         d_ = [max(v.co[i] for v in me.vertices) - min(v.co[i] for v in me.vertices) for i in range(3)]; s_ = 4.2 / max(d_)
         o.scale = (s_, s_, s_); o.rotation_euler.z = math.radians(18); o.location = O + Vector((-2.6, 5.4, ground(-2.6, 5.4) - 0.03))
     # ================= under the surface: a cut-away chamber around his legs =================
-    deep = _wet_mud("SS_M_DeepMud", (0.1, 0.06, 0.033))
+    deep = _wet_mud("SS_M_DeepMud", (0.11, 0.08, 0.058))
     for nm, loc, dims in (("Back", (0, 1.15, -1.1), (6, 0.1, 2.0)), ("Floor", (0, -1.5, -2.05), (6, 5.6, 0.1)), ("L", (-3, -1.5, -1.1), (0.1, 5.6, 2.0)), ("R", (3, -1.5, -1.1), (0.1, 5.6, 2.0)), ("Front", (0, -4.2, -1.1), (6, 0.1, 2.0))):
         _box("SS_M_Under" + nm, C, O + Vector(loc), dims, deep)
-    pack_m = _wet_mud("SS_M_PackedMud", (0.17, 0.1, 0.052), glow=True)
+    pack_m = _wet_mud("SS_M_PackedMud", (0.2, 0.145, 0.1), glow=True)
     bm = bmesh.new()                                                       # packed clay wall wrapped around the back of the legs, open to the camera
     for j in range(1100):
         if j < 520:
@@ -4892,11 +4898,12 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
     if not me_.materials: me_.materials.append(pack_m)
     for v in me_.vertices: v.co.z = min(v.co.z, -0.05)                      # never pokes out of the surface
     for f_ in me_.polygons: f_.use_smooth = True
-    _set_light(C, "SS_M_UKey", O + Vector((-1.5, -2.6, -0.25)), O + Vector((0, 0, -0.65)), 60, 0.8, (1.0, 0.86, 0.7))
-    _set_light(C, "SS_M_URim", O + Vector((1.9, 0.5, -0.3)), O + Vector((0, 0, -0.6)), 45, 0.5, (0.5, 0.75, 1.0))
+    _set_light(C, "SS_M_UKey", O + Vector((-1.4, -2.6, -0.5)), O + Vector((0, 0, -0.6)), 130, 1.0, (1.0, 0.86, 0.7))
+    _set_light(C, "SS_M_UTop", O + Vector((0.6, -2.4, -1.7)), O + Vector((0, 0, 0)), 40, 1.0, (0.75, 0.85, 1.0))
+    _set_light(C, "SS_M_URim", O + Vector((1.5, -0.6, -0.3)), O + Vector((0, 0, -0.6)), 45, 0.5, (0.5, 0.75, 1.0))
     arr_m = principled_mat("SS_M_Force", (1.0, 0.1, 0.04), rough=0.4, emit=(1.0, 0.12, 0.03), emit_strength=6)
     arrow = _arrow_mesh("SS_M_Arrow", C, arr_m); arrow.scale = (0, 0, 0)
-    _set_light(C, "SS_M_Fill", O + Vector((-3, -5, 3)), O + Vector((0, 0, 0.8)), 160, 3, (1.0, 0.95, 0.88))
+    _set_light(C, "SS_M_Fill", O + Vector((-2.5, -5, 2.6)), O + Vector((0, 0, 0.8)), 420, 3, (1.0, 0.95, 0.88))
     # ================= the man (faces -Y, his controller sits at the hips) =================
     arm = None; E = {}; man = D.objects.new("SS_M_Man", None); C.objects.link(man); man.rotation_mode = "XYZ"; hip = H * 0.53; meshes = []
     man.location = O + Vector((0, 0, hip))
@@ -4949,8 +4956,7 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
     HOOK["segs"] = segs
     if E:
         ms_ = next((s_ for s_ in segs if s_[0] == "mstep"), segs[0])
-        try: _muddy_clothes(meshes, O.z + 0.80, ms_[1] + (ms_[2] - ms_[1]) * 0.6)
-        except Exception as e: print("muddy clothes", e); traceback.print_exc()
+        HOOK["mud_from"] = (O.z + 0.80, ms_[1] + (ms_[2] - ms_[1]) * 0.6)
         _mud_animate(segs, frames, bm_)
 
 def _mud_animate(segs, frames, bm_):
@@ -5076,7 +5082,7 @@ def mud_camera(i, fx, f0, f1, alt=False):
            "mlean": ("man", 22, (2.0, -1.0, 0.45), (1.7, -0.6, 0.4)), "mfloat": ("man", 24, (0.3, -0.75, 2.9), (0.08, -0.45, 2.2)),
            "mwiggle": ("feet", 32, (0.75, -1.4, 0.05), (0.5, -1.1, -0.02)), "mwater": ("feet", 26, (-0.8, -1.6, 0.22), (-0.5, -1.25, 0.1)),
            "mleg": ("legs", 22, (1.0, -1.65, 0.5), (0.75, -1.4, 0.38)), "mslide": ("man", 20, (1.5, -1.6, 0.9), (1.25, -1.9, 1.15)),
-           "mfree": ("man", 24, (0.45, -1.9, 0.1), (0.9, -2.9, 0.45))}
+           "mfree": ("man", 26, (0.35, -1.55, 0.22), (0.7, -2.3, 0.3))}
     tn, lens, a, b = tab[x_]
     if alt: a, b = tuple((-v if k == 0 else v * 0.8) for k, v in enumerate(b)), tuple((-v if k == 0 else v * 0.9) for k, v in enumerate(a))
     cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
@@ -5088,6 +5094,16 @@ def mud_camera(i, fx, f0, f1, alt=False):
     if x_ in MUD_UNDER: cam["ss_under"] = True                               # the ground guard must leave this camera under the surface
     cam["ss_mud"] = x_
     return cam
+
+def _mud_zack_post(s, plan, sf, cams, grp):
+    """After every other material pass: his trousers and shoes carry the mud. A shaded forest needs a brighter exposure."""
+    if HOOK.get("type") != "mud_escape" or not HOOK.get("arm"): return
+    s.view_settings.exposure = 1.15; s.frame_set(1)
+    z, f = HOOK["mud_from"]
+    for o in [c for c in HOOK["arm"].children_recursive if c.type == "MESH"]:
+        if any("SS_MudAmount" in sl.material.node_tree.nodes for sl in o.material_slots if sl.material and sl.material.use_nodes): continue
+        try: _muddy_clothes([o], z, f)
+        except Exception as e: print("muddy clothes", o.name, e)
 
 # ---------------- TOUCH HOOK: actor standing at an old wooden fence, slides his hand, gets stabbed, pulls back ----------------
 def block_hook_touch(hook, actor_root, actor_h, sf, frames):
@@ -6926,7 +6942,7 @@ def auto_check(fix=True, passes=3):
             for fr in (m.frame + 2, (m.frame + f_end) // 2, max(m.frame, f_end - 1)):
                 s.frame_set(fr)
                 cp = cam.matrix_world.translation
-                if cp.z < gz + 0.2 * thin:
+                if cp.z < gz + 0.2 * thin and not cam.get("ss_under"):      # cut-away kits really film under the surface
                     issues.append((m.name, "f%d camera zameen ke neeche" % fr, cam, "low")); break
                 ctgt = next((cn.target for cn in cam.constraints if cn.type == "COPY_LOCATION" and cn.target), None)
                 if ctgt is not None and ctgt.name.startswith(("SS_FOCUS", "SS_GHOST")): continue

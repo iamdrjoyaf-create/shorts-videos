@@ -13,13 +13,15 @@ TITLE: Never Do This If You Get Stuck In Mud
 One wrong step, and the ground swallows his legs. {fx:mstep}
 He panics and pulls as hard as he can. {fx:mpull}
 But that only traps him deeper. {fx:msink}
-Under the surface, the mud has packed tight around his feet. {fx:mgrip}
-Yanking one foot out fast can take the force of lifting a car. {fx:mpullfoot}
-So he does the opposite of what his brain is screaming. {fx:mface}
+Look under the surface. {fx:mgrip}
+The mud has packed tight around his feet. {fx:mgrip}
+Yank one foot out fast, {fx:mpullfoot}
+and it takes the force of lifting a car. {fx:mpullfoot}
+So he does the opposite of what his brain screams. {fx:mface}
 He leans back, and spreads his weight. {fx:mlean}
 His body is lighter than the mud, so he floats. {fx:mfloat}
 Then he wiggles one leg in tiny circles. {fx:mwiggle}
 Water slips back in, and the grip lets go. {fx:mwater}
-One leg. Then the other. {fx:mleg}
+One leg, then the other, comes loose. {fx:mleg}
 He slides backward to solid ground. {fx:mslide}
 And he's free. {fx:mfree}
