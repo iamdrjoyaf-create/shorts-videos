@@ -4760,7 +4760,7 @@ def ph_plants(uid, C):
     except Exception as e:
         print("plants", uid, e); return []
 
-def _wet_mud(name, col=(0.085, 0.064, 0.048), glow=False):
+def _wet_mud(name, col=(0.062, 0.043, 0.025), glow=False):
     """Dark, glossy, lumpy mud: puddle-smooth patches between rough clods."""
     m = principled_mat(name, col, rough=0.3); nt = m.node_tree; N = nt.nodes; L = nt.links.new
     b = next(n for n in N if n.type == "BSDF_PRINCIPLED"); g = N.new("ShaderNodeNewGeometry")
@@ -4770,7 +4770,7 @@ def _wet_mud(name, col=(0.085, 0.064, 0.048), glow=False):
     e[0].position = 0.36; e[0].color = (*[c * 0.55 for c in col], 1); e[1].position = 0.66; e[1].color = (*[c * 1.7 for c in col], 1)
     L(cr.outputs["Color"], b.inputs["Base Color"])
     mr = N.new("ShaderNodeMapRange"); mr.inputs["From Min"].default_value = 0.38; mr.inputs["From Max"].default_value = 0.62
-    mr.inputs["To Min"].default_value = 0.12; mr.inputs["To Max"].default_value = 0.6; L(n1.outputs["Fac"], mr.inputs["Value"]); L(mr.outputs[0], b.inputs["Roughness"])
+    mr.inputs["To Min"].default_value = 0.06; mr.inputs["To Max"].default_value = 0.42; L(n1.outputs["Fac"], mr.inputs["Value"]); L(mr.outputs[0], b.inputs["Roughness"])
     bp = N.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.35; bp.inputs["Distance"].default_value = 0.03
     L(n2.outputs["Fac"], bp.inputs["Height"]); L(bp.outputs[0], b.inputs["Normal"])
     if glow:                                                                # red pressure glow, only right around the trapped feet
@@ -4804,7 +4804,7 @@ def _muddy_clothes(meshes, z_line, key_f):
             am = N.new("ShaderNodeMath"); am.operation = "MULTIPLY"; L(mr.outputs[0], am.inputs[0]); am.name = "SS_MudAmount"
             for f, v in ((key_f, 0.0), (key_f + 1, 0.96)):
                 am.inputs[1].default_value = v; am.inputs[1].keyframe_insert("default_value", frame=f)
-            for sock, val in (("Base Color", (0.085, 0.062, 0.045, 1)), ("Roughness", 0.28)):
+            for sock, val in (("Base Color", (0.085, 0.062, 0.045, 1)), ("Roughness", 0.5)):
                 s_ = b.inputs[sock]; mx = N.new("ShaderNodeMix"); mx.data_type = "RGBA" if sock == "Base Color" else "FLOAT"
                 ia, ib, io = (6, 7, 2) if sock == "Base Color" else (2, 3, 0)
                 mx.inputs[ia].default_value = s_.default_value if sock == "Roughness" else tuple(s_.default_value); mx.inputs[ib].default_value = val
@@ -4881,7 +4881,7 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
     deep = _wet_mud("SS_M_DeepMud", (0.11, 0.08, 0.058))
     for nm, loc, dims in (("Back", (0, 1.15, -1.1), (6, 0.1, 2.0)), ("Floor", (0, -1.5, -2.05), (6, 5.6, 0.1)), ("L", (-3, -1.5, -1.1), (0.1, 5.6, 2.0)), ("R", (3, -1.5, -1.1), (0.1, 5.6, 2.0)), ("Front", (0, -4.2, -1.1), (6, 0.1, 2.0))):
         _box("SS_M_Under" + nm, C, O + Vector(loc), dims, deep)
-    pack_m = _wet_mud("SS_M_PackedMud", (0.2, 0.145, 0.1), glow=True)
+    pack_m = _wet_mud("SS_M_PackedMud", (0.12, 0.078, 0.046), glow=True)
     bm = bmesh.new()                                                       # packed clay wall wrapped around the back of the legs, open to the camera
     for j in range(1100):
         if j < 520:
@@ -4898,8 +4898,8 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
     if not me_.materials: me_.materials.append(pack_m)
     for v in me_.vertices: v.co.z = min(v.co.z, -0.05)                      # never pokes out of the surface
     for f_ in me_.polygons: f_.use_smooth = True
-    _set_light(C, "SS_M_UKey", O + Vector((-1.4, -2.6, -0.5)), O + Vector((0, 0, -0.6)), 130, 1.0, (1.0, 0.86, 0.7))
-    _set_light(C, "SS_M_UTop", O + Vector((0.6, -2.4, -1.7)), O + Vector((0, 0, 0)), 40, 1.0, (0.75, 0.85, 1.0))
+    _set_light(C, "SS_M_UKey", O + Vector((-1.4, -2.6, -0.5)), O + Vector((0, 0, -0.6)), 62, 1.0, (1.0, 0.86, 0.7))
+    _set_light(C, "SS_M_UTop", O + Vector((0.6, -2.4, -1.7)), O + Vector((0, 0, 0)), 16, 1.0, (0.75, 0.85, 1.0))
     _set_light(C, "SS_M_URim", O + Vector((1.5, -0.6, -0.3)), O + Vector((0, 0, -0.6)), 45, 0.5, (0.5, 0.75, 1.0))
     arr_m = principled_mat("SS_M_Force", (1.0, 0.1, 0.04), rough=0.4, emit=(1.0, 0.12, 0.03), emit_strength=6)
     arrow = _arrow_mesh("SS_M_Arrow", C, arr_m); arrow.scale = (0, 0, 0)
@@ -5003,7 +5003,7 @@ def _mud_animate(segs, frames, bm_):
     if pf:                                                                   # one foot strains upwards and gets nowhere
         for f in range(pf[0], pf[1], 5): foot("l", f, 0.0, AH - z + (0.045 if (f // 5) % 2 else 0.02))
         foot("l", pf[1], 0.0, AH - z)
-        ar = HOOK["arrow"]; ar.location = O + Vector((0.34, -0.3, AH - z - 0.05))
+        ar = HOOK["arrow"]; ar.location = O + Vector((0.29, -0.26, AH - z - 0.02))
         for f, s_ in ((pf[0], 0.0), (pf[0] + 8, 1.5), (pf[0] + 16, 1.25), (pf[1] - 4, 1.7), (pf[1], 0.0)):
             ar.scale = (s_, s_, s_); ar.keyframe_insert("scale", frame=f)
     if lean:
@@ -5041,8 +5041,8 @@ def _mud_animate(segs, frames, bm_):
     # packed mud: squeezes (red) while he pulls, lets go when he wiggles
     pk = HOOK["pack"]; es = next(s for s in next(n for n in HOOK["pack_m"].node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs if s.name == "Emission Strength")
     gk = [(1, 0.0, 1.0)]; g = S("mgrip")
-    if g: gk += [(g[0], 0.0, 1.22), (g[0] + (g[1] - g[0]) // 2, 0.5, 1.0), (g[1], 0.35, 1.0)]
-    if pf: gk += [(pf[0], 0.35, 1.0), (pf[0] + 14, 1.3, 0.93), (pf[1], 1.3, 0.93)]
+    if g: gk += [(g[0], 0.0, 1.22), (g[0] + (g[1] - g[0]) // 2, 0.35, 1.0), (g[1], 0.25, 1.0)]
+    if pf: gk += [(pf[0], 0.35, 1.0), (pf[0] + 14, 0.75, 0.93), (pf[1], 0.75, 0.93)]
     if w or wt:
         a, b = (w or wt)[0], (wt or w)[1]; gk += [(a, 0.5, 1.0), ((w or wt)[1], 0.2, 1.06), (b, 0.0, 1.3)]
     for f, v, s_ in gk:
@@ -5062,7 +5062,7 @@ def _mud_animate(segs, frames, bm_):
     if kb:
         kbs = kb.data.shape_keys.key_blocks
         FEAR = dict(eyeWide=0.9, browInnerUp=0.9, jawOpen=0.42, mouthStretch=0.5); PAIN = dict(eyeSquint=0.85, browDown=0.95, mouthStretch=0.75, jawOpen=0.2, noseSneer=0.6)
-        THINK = dict(browDown=0.35, mouthPress=0.6, eyeSquint=0.25); CALM = dict(mouthPress=0.15); EFFORT = dict(browDown=0.6, eyeSquint=0.5, mouthPress=0.7); HAPPY = dict(mouthSmile=0.75, cheekSquint=0.5, browInnerUp=0.35, jawOpen=0.12)
+        THINK = dict(browDown=0.35, mouthPress=0.6, eyeSquint=0.25); CALM = dict(mouthPress=0.15); EFFORT = dict(browDown=0.6, eyeSquint=0.5, mouthPress=0.7); HAPPY = dict(mouthSmile=1.0, cheekSquint=0.7, browInnerUp=0.4, jawOpen=0.16)
         names = sorted({k for d in (FEAR, PAIN, THINK, CALM, EFFORT, HAPPY) for k in d})
         def face(f, d):
             for base_ in names:
@@ -5072,17 +5072,17 @@ def _mud_animate(segs, frames, bm_):
             g_ = S(name)
             if g_: face(g_[0] + 1, d); face(g_[0] + (g_[1] - g_[0]) * 0.55, d2 or d); face(g_[1], d2 or d)
         face(st[0], {}); face(st[0] + (st[1] - st[0]) * 0.33, {}); face(st[0] + (st[1] - st[0]) * 0.42, FEAR); face(st[1], FEAR)
-        beat("mpull", PAIN, FEAR); beat("msink", FEAR, PAIN); beat("mface", FEAR, THINK); beat("mlean", THINK, CALM); beat("mfloat", CALM); beat("mleg", EFFORT, CALM); beat("mslide", EFFORT); beat("mfree", CALM, HAPPY)
+        beat("mpull", PAIN, FEAR); beat("msink", FEAR, PAIN); beat("mface", FEAR, THINK); beat("mlean", THINK, CALM); beat("mfloat", CALM); beat("mleg", EFFORT, CALM); beat("mslide", EFFORT); beat("mfree", HAPPY)
 
 def mud_camera(i, fx, f0, f1, alt=False):
     T = HOOK["T"]; x_ = next((x for x in fx if x in MUD_FX), "mstep")
     tab = {"mstep": ("man", 24, (1.0, -3.3, 0.2), (0.6, -2.1, -0.1)), "mpull": ("face", 26, (0.75, -1.35, -0.32), (0.5, -1.05, -0.25)),
            "msink": ("man", 20, (1.2, -1.45, -0.36), (0.95, -1.15, -0.34)), "mgrip": ("feet", 24, (0.6, -1.9, 0.2), (0.3, -1.3, 0.06)),
-           "mpullfoot": ("feet", 30, (-0.6, -1.6, 0.12), (-0.4, -1.25, 0.02)), "mface": ("face", 42, (0.28, -1.35, 0.03), (0.16, -0.95, 0.0)),
+           "mpullfoot": ("feet", 25, (-0.6, -1.6, 0.12), (-0.4, -1.25, 0.02)), "mface": ("face", 42, (0.28, -1.35, 0.03), (0.16, -0.95, 0.0)),
            "mlean": ("man", 22, (2.0, -1.0, 0.45), (1.7, -0.6, 0.4)), "mfloat": ("man", 24, (0.3, -0.75, 2.9), (0.08, -0.45, 2.2)),
            "mwiggle": ("feet", 32, (0.75, -1.4, 0.05), (0.5, -1.1, -0.02)), "mwater": ("feet", 26, (-0.8, -1.6, 0.22), (-0.5, -1.25, 0.1)),
            "mleg": ("legs", 22, (1.0, -1.65, 0.5), (0.75, -1.4, 0.38)), "mslide": ("man", 20, (1.5, -1.6, 0.9), (1.25, -1.9, 1.15)),
-           "mfree": ("man", 26, (0.35, -1.55, 0.22), (0.7, -2.3, 0.3))}
+           "mfree": ("face", 30, (0.25, -1.0, 0.02), (0.6, -2.1, -0.1))}
     tn, lens, a, b = tab[x_]
     if alt: a, b = tuple((-v if k == 0 else v * 0.8) for k, v in enumerate(b)), tuple((-v if k == 0 else v * 0.9) for k, v in enumerate(a))
     cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
