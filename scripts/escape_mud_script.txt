@@ -1,0 +1,23 @@
+TOPIC: How to escape deep mud
+TEMPLATE: how_it_works
+ENV: swamp
+ACTOR: mpfb man shoes | 1.76
+MOOD: day
+STYLE: cuts
+TITLE: Never Do This If You Get Stuck In Mud
+# Facts: pulling a trapped foot straight out quickly takes about the force of lifting a medium-sized car (Bonn, Univ. of Amsterdam);
+# a person floats in quicksand; lean back, small leg wiggles let water back in, crawl/backstroke to firm ground.
+# Real danger is the incoming tide. Coastguard: lean back, spread weight, keep others away, call for help.
+
+One wrong step, and the ground swallows his legs. {cam:crash_zoom}
+He panics and pulls as hard as he can. {cam:handheld}
+But that only traps him deeper. {cam:crane_down}
+Under the surface, the mud has packed tight around his feet. {cam:dolly_in}
+Yanking one foot out fast can take the force of lifting a car. {cam:truck_right}
+So he does the opposite of what his brain is screaming. {cam:zoom_in}
+He leans back, and spreads his weight. {cam:drone_descend}
+His body is lighter than the mud, so he floats. {cam:top_down_spin}
+Then he wiggles one leg in tiny circles. {cam:dolly_in}
+Water slips back in, and the grip lets go. {cam:arc_left}
+One leg. Then the other. {cam:truck_left}
+He slides backward to solid ground, and he's free. {cam:drone_reveal}
