@@ -4830,7 +4830,7 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
     gr = _grid("SS_M_Ground", C, -32, 32, -32, 32, 190, 190, ground, grass_m); gr.location = O
     mud_m = _wet_mud("SS_M_WetMud"); gr.data.materials.append(mud_m)
     for f_ in gr.data.polygons:                                           # the bed of the pool (seen from below in the cut-away) and its rim are mud
-        if pool(f_.center.x, f_.center.y) < 1.06: f_.material_index = 1
+        if pool(f_.center.x, f_.center.y) < 0.97: f_.material_index = 1
     ms = _grid("SS_M_MudSurface", C, -5.6, 5.6, -5.2, 3.4, 150, 120,
                lambda x, y: 0.022 * noise.noise(Vector((x * 1.3, y * 1.3, 1))) + 0.012 * noise.noise(Vector((x * 5, y * 5, 2)))
                + 0.035 * math.exp(-((math.hypot(x, y) - 0.36) / 0.1) ** 2), mud_m); ms.location = O
@@ -4890,6 +4890,7 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
     bpy.context.view_layer.update(); me_ = D.meshes.new_from_object(pack.evaluated_get(bpy.context.evaluated_depsgraph_get()))
     pack.modifiers.clear(); pack.data = me_
     if not me_.materials: me_.materials.append(pack_m)
+    for v in me_.vertices: v.co.z = min(v.co.z, -0.05)                      # never pokes out of the surface
     for f_ in me_.polygons: f_.use_smooth = True
     _set_light(C, "SS_M_UKey", O + Vector((-1.5, -2.6, -0.25)), O + Vector((0, 0, -0.65)), 60, 0.8, (1.0, 0.86, 0.7))
     _set_light(C, "SS_M_URim", O + Vector((1.9, 0.5, -0.3)), O + Vector((0, 0, -0.6)), 45, 0.5, (0.5, 0.75, 1.0))
@@ -4996,7 +4997,7 @@ def _mud_animate(segs, frames, bm_):
     if pf:                                                                   # one foot strains upwards and gets nowhere
         for f in range(pf[0], pf[1], 5): foot("l", f, 0.0, AH - z + (0.045 if (f // 5) % 2 else 0.02))
         foot("l", pf[1], 0.0, AH - z)
-        ar = HOOK["arrow"]; ar.location = O + Vector((0.34, -0.12, AH - z - 0.05))
+        ar = HOOK["arrow"]; ar.location = O + Vector((0.34, -0.3, AH - z - 0.05))
         for f, s_ in ((pf[0], 0.0), (pf[0] + 8, 1.5), (pf[0] + 16, 1.25), (pf[1] - 4, 1.7), (pf[1], 0.0)):
             ar.scale = (s_, s_, s_); ar.keyframe_insert("scale", frame=f)
     if lean:
