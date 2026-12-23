@@ -4742,6 +4742,23 @@ MUD_UNDER = ("mgrip", "mpullfoot", "mwiggle", "mwater")          # shots under t
 FX_LIST += [x for x in MUD_FX if x not in FX_LIST]
 HOOK_FX = tuple(HOOK_FX) + tuple(x for x in MUD_FX if x not in HOOK_FX)
 
+def ph_plants(uid, C):
+    """Meshes of a Poly Haven model (CC0), downloaded once into ~/ShortsStudio/library; [] when offline."""
+    try:
+        d = _lib_dir("ph_" + uid); bl = glob.glob(os.path.join(d, "*.blend"))
+        if not bl or not os.path.exists(os.path.join(d, "done")):
+            bl = [fetch_polyhaven({"kind": "model", "uid": uid}, d, {"tex_res": "1k"})["blend"]]; open(os.path.join(d, "done"), "w").close()
+        with D.libraries.load(bl[0]) as (a, b): b.objects = [n for n in a.objects if not re.search(r"lod[1-9]", n.lower())]
+        out = []
+        for o in b.objects:
+            if o and o.type == "MESH" and len(o.data.vertices) > 20:
+                me = o.data; me.transform(o.matrix_basis.to_3x3().to_4x4()); lo = min(v.co.z for v in me.vertices)
+                cx = sum(v.co.x for v in me.vertices) / len(me.vertices); cy = sum(v.co.y for v in me.vertices) / len(me.vertices)
+                me.transform(__import__("mathutils").Matrix.Translation((-cx, -cy, -lo))); out.append(me)
+        return out
+    except Exception as e:
+        print("plants", uid, e); return []
+
 def _wet_mud(name, col=(0.075, 0.048, 0.028), glow=False):
     """Dark, glossy, lumpy mud: puddle-smooth patches between rough clods."""
     m = principled_mat(name, col, rough=0.3); nt = m.node_tree; N = nt.nodes; L = nt.links.new
@@ -4755,7 +4772,12 @@ def _wet_mud(name, col=(0.075, 0.048, 0.028), glow=False):
     mr.inputs["To Min"].default_value = 0.12; mr.inputs["To Max"].default_value = 0.6; L(n1.outputs["Fac"], mr.inputs["Value"]); L(mr.outputs[0], b.inputs["Roughness"])
     bp = N.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.35; bp.inputs["Distance"].default_value = 0.03
     L(n2.outputs["Fac"], bp.inputs["Height"]); L(bp.outputs[0], b.inputs["Normal"])
-    if glow: _sock(b, ["Emission Color", "Emission"], (1.0, 0.12, 0.03, 1)); _sock(b, ["Emission Strength"], 0.0)
+    if glow:                                                                # red pressure glow, only right around the trapped feet
+        _sock(b, ["Emission Strength"], 0.0); O_ = HOOK_AT; ds = N.new("ShaderNodeVectorMath"); ds.operation = "DISTANCE"; ds.inputs[1].default_value = (O_[0], O_[1] - 0.05, O_[2] - 0.62)
+        L(g.outputs["Position"], ds.inputs[0]); gm = N.new("ShaderNodeMapRange"); gm.interpolation_type = "SMOOTHERSTEP"
+        gm.inputs["From Min"].default_value = 0.2; gm.inputs["From Max"].default_value = 0.62; gm.inputs["To Min"].default_value = 1; gm.inputs["To Max"].default_value = 0; L(ds.outputs["Value"], gm.inputs["Value"])
+        cg = N.new("ShaderNodeMix"); cg.data_type = "RGBA"; cg.inputs[6].default_value = (0, 0, 0, 1); cg.inputs[7].default_value = (1.0, 0.07, 0.015, 1); L(gm.outputs[0], cg.inputs[0])
+        ek = next(q for q in b.inputs if q.name in ("Emission Color", "Emission")); L(cg.outputs[2], ek)
     m["ss_real"] = "kit"                                                    # keep the wet look, no dry scanned texture on top
     return m
 
@@ -4802,11 +4824,13 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
         return math.hypot(x / 4.6, (y + 0.95) / 3.5) / wob
     def ground(x, y):
         k = max(0.0, min(1.0, (pool(x, y) - 0.96) / 0.16)); k = k * k * (3 - 2 * k)
-        far = max(0.0, math.hypot(x, y) - 9) * 0.045
+        far = max(0.0, math.hypot(x, y) - 12) * 0.02
         return -0.07 + k * (0.17 + 0.05 * noise.noise(Vector((x * 0.6, y * 0.6, 0)))) + far * (1 + 0.6 * noise.noise(Vector((x * 0.13, y * 0.13, 4))))
     grass_m = _hook_mat("SS_M_GrassGround", (0.09, 0.12, 0.035), 0.95, 0.3)
     gr = _grid("SS_M_Ground", C, -32, 32, -32, 32, 190, 190, ground, grass_m); gr.location = O
-    mud_m = _wet_mud("SS_M_WetMud")
+    mud_m = _wet_mud("SS_M_WetMud"); gr.data.materials.append(mud_m)
+    for f_ in gr.data.polygons:                                           # the bed of the pool (seen from below in the cut-away) and its rim are mud
+        if pool(f_.center.x, f_.center.y) < 1.06: f_.material_index = 1
     ms = _grid("SS_M_MudSurface", C, -5.6, 5.6, -5.2, 3.4, 150, 120,
                lambda x, y: 0.022 * noise.noise(Vector((x * 1.3, y * 1.3, 1))) + 0.012 * noise.noise(Vector((x * 5, y * 5, 2)))
                + 0.035 * math.exp(-((math.hypot(x, y) - 0.36) / 0.1) ** 2), mud_m); ms.location = O
@@ -4836,22 +4860,37 @@ def block_hook_mud(hook, actor_root, actor_h, sf, frames):
         x, y = 4.6 * r * math.cos(a), 3.5 * r * math.sin(a) - 0.95
         if abs(x) < 2.4: continue
         put(rnd.choice(reed), x, y, rnd.uniform(0.7, 1.15))
-    trees = _tree_meshes(C)
-    for k in range(44):
-        a = rnd.uniform(0, 6.28); r = rnd.uniform(12, 27); x, y = r * math.cos(a), r * math.sin(a); src = trees[k % 3]
-        o = D.objects.new("SS_M_Tree", src.data); C.objects.link(o); o.location = O + Vector((x, y, ground(x, y) - 0.1)); s_ = rnd.uniform(1.1, 2.0); o.scale = (s_, s_, s_); o.rotation_euler.z = rnd.uniform(0, 6.28)
+    # real scanned plants (Poly Haven, CC0): ferns + nettles in the clearing, a fallen dead tree behind the pool
+    ferns = ph_plants("fern_02", C) + ph_plants("nettle_plant", C); logs = ph_plants("dead_tree_trunk", C)
+    k = 0
+    while ferns and k < 170:
+        a = rnd.uniform(0, 6.28); r = 4 + 12 * rnd.random(); x, y = r * math.cos(a), r * math.sin(a) - 0.6
+        if pool(x, y) < 1.1 or (abs(x) < 1.0 and 2.2 < y < 5): continue
+        o = put(rnd.choice(ferns), x, y, rnd.uniform(0.9, 1.7)); o.name = "SS_M_Fern"; k += 1
+    if logs:
+        me = max(logs, key=lambda q: len(q.vertices)); o = D.objects.new("SS_M_Log", me); C.objects.link(o)
+        d_ = [max(v.co[i] for v in me.vertices) - min(v.co[i] for v in me.vertices) for i in range(3)]; s_ = 4.2 / max(d_)
+        o.scale = (s_, s_, s_); o.rotation_euler.z = math.radians(18); o.location = O + Vector((-2.6, 5.4, ground(-2.6, 5.4) - 0.03))
     # ================= under the surface: a cut-away chamber around his legs =================
     deep = _wet_mud("SS_M_DeepMud", (0.1, 0.06, 0.033))
     for nm, loc, dims in (("Back", (0, 1.15, -1.1), (6, 0.1, 2.0)), ("Floor", (0, -1.5, -2.05), (6, 5.6, 0.1)), ("L", (-3, -1.5, -1.1), (0.1, 5.6, 2.0)), ("R", (3, -1.5, -1.1), (0.1, 5.6, 2.0)), ("Front", (0, -4.2, -1.1), (6, 0.1, 2.0))):
         _box("SS_M_Under" + nm, C, O + Vector(loc), dims, deep)
     pack_m = _wet_mud("SS_M_PackedMud", (0.17, 0.1, 0.052), glow=True)
-    bm = bmesh.new()                                                       # packed clods: a half shell behind + beside the legs, open to the camera
-    for j in range(620):
-        a = rnd.uniform(-0.25, math.pi + 0.25); r = rnd.uniform(0.27, 0.6); z = rnd.uniform(-1.12, -0.12); s_ = rnd.uniform(0.03, 0.085)
-        c = Vector((r * math.cos(a) * 1.25, r * math.sin(a) * 0.9, z)); res = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=s_)
-        for v in res["verts"]: v.co = c + v.co * (1 + 0.45 * noise.noise(v.co * 22 + c * 9))
-    for f in bm.faces: f.smooth = True
+    bm = bmesh.new()                                                       # packed clay wall wrapped around the back of the legs, open to the camera
+    for j in range(1100):
+        if j < 520:
+            a = rnd.uniform(-0.3, math.pi + 0.3); r = rnd.uniform(0.25, 0.5); z = rnd.uniform(-1.15, -0.06); s_ = rnd.uniform(0.045, 0.1); c = Vector((r * math.cos(a) * 1.2, r * math.sin(a) * 0.85, z))
+        else: s_ = rnd.uniform(0.09, 0.2); c = Vector((rnd.uniform(-1.9, 1.9), 0, rnd.uniform(-1.95, 0.0))); c.y = 0.34 - 0.16 * abs(c.x) + rnd.uniform(0, 0.25) - 0.35 * max(0.0, -c.z - 1.1)
+        res = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=s_)
+        for v in res["verts"]: v.co = c + v.co * (1 + 0.6 * noise.noise(v.co * 14 + c * 9))
     pack = _bm_obj("SS_M_Pack", C, bm, [pack_m]); pack.location = O
+    rm = pack.modifiers.new("Fuse", "REMESH"); rm.mode = "VOXEL"; rm.voxel_size = 0.024; rm.use_smooth_shade = True
+    tx = D.textures.get("SS_M_Clay") or D.textures.new("SS_M_Clay", "CLOUDS"); tx.noise_scale = 0.09; tx.noise_depth = 4
+    dp = pack.modifiers.new("Grain", "DISPLACE"); dp.texture = tx; dp.strength = 0.055; dp.mid_level = 0.5; dp.texture_coords = "GLOBAL"
+    bpy.context.view_layer.update(); me_ = D.meshes.new_from_object(pack.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+    pack.modifiers.clear(); pack.data = me_
+    if not me_.materials: me_.materials.append(pack_m)
+    for f_ in me_.polygons: f_.use_smooth = True
     _set_light(C, "SS_M_UKey", O + Vector((-1.5, -2.6, -0.25)), O + Vector((0, 0, -0.65)), 60, 0.8, (1.0, 0.86, 0.7))
     _set_light(C, "SS_M_URim", O + Vector((1.9, 0.5, -0.3)), O + Vector((0, 0, -0.6)), 45, 0.5, (0.5, 0.75, 1.0))
     arr_m = principled_mat("SS_M_Force", (1.0, 0.1, 0.04), rough=0.4, emit=(1.0, 0.12, 0.03), emit_strength=6)
@@ -4930,7 +4969,7 @@ def _mud_animate(segs, frames, bm_):
         if d.length > R: d *= R / d.length
         key("hand" + s_, f, sh + d); lie = pel[int(f)][1] < math.radians(-40)
         key("handp" + s_, f, sh + (Vector((0.7 * xs, 0.3, -0.6)) if lie else Vector((0.45 * xs, 0.8, -0.35))))
-    HANG = (0.10, -0.03, -0.46); FLAIL = ((0.42, -0.2, 0.12), (0.36, -0.28, -0.2), (0.4, 0.05, 0.25), (0.3, -0.38, 0.0)); SPREAD = (0.44, 0.02, 0.06)
+    HANG = (0.10, -0.03, -0.46); FLAIL = ((0.30, -0.24, 0.16), (0.22, -0.30, -0.18), (0.26, -0.05, 0.34), (0.16, -0.34, 0.04)); SPREAD = (0.40, 0.12, 0.08)
     def foot(s_, f, y, z, x=0.12):
         xs = 1 if s_ == "l" else -1; key("foot" + s_, f, O + Vector((x * xs, y, z)))
     def knee(s_, f, y, z, x=0.2): key("footp" + s_, f, O + Vector((x * (1 if s_ == "l" else -1), y, z)))
@@ -4964,11 +5003,11 @@ def _mud_animate(segs, frames, bm_):
         a, b = lean; m = a + int((b - a) * 0.85)
         body(a, 0.0, up_leg); both(hand, a, (0.2, -0.1, -0.42)); both(foot, a, 0.0, AH - z); both(knee, a, -1.0, 0.45 - z)
         body((a + m) // 2, 0.06, up_leg * 0.6 + 0.02, BACK * 0.5); both(hand, (a + m) // 2, (0.42, 0.1, 0.05))
-        body(m, 0.16, 0.05, BACK); both(hand, m, SPREAD); both(foot, m, 0.0, AH - z); both(knee, m, -0.9, 0.5)
+        body(m, 0.16, -0.045, BACK); both(hand, m, SPREAD); both(foot, m, 0.0, AH - z); both(knee, m, -0.9, 0.5)
     base = (lean or (0, end_struggle))[1]; last = (free[0] - 1) if free else frames
     f = base
     while f < (slide[0] if slide else last):                                 # floating: a slow breath on the surface
-        k = ((f - base) // 25) % 2; body(f, 0.16, 0.05 + 0.012 * k, BACK); both(hand, f, (0.44, 0.02 + 0.05 * k, 0.06)); f += 25
+        k = ((f - base) // 25) % 2; body(f, 0.16, -0.045 + 0.012 * k, BACK); both(hand, f, (0.44, 0.02 + 0.05 * k, 0.06)); f += 25
     w = S("mwiggle"); wt = S("mwater")
     if w or wt:                                                              # tiny circles with one trapped foot
         a, b = (w or wt)[0], (wt or w)[1]
@@ -4982,7 +5021,7 @@ def _mud_animate(segs, frames, bm_):
     if slide:
         a, b = slide; N = max(2, (b - a) // 14); D_ = 2.15
         for k in range(N + 1):                                               # backstroke: pull, glide
-            f = a + (b - a) * k / N; t = k / N; y = 0.16 + D_ * t; body(f, y, 0.05 + 0.10 * max(0, t - 0.6) / 0.4, BACK, math.radians(3 if k % 2 else -3))
+            f = a + (b - a) * k / N; t = k / N; y = 0.16 + D_ * t; body(f, y, -0.045 + 0.20 * max(0, t - 0.6) / 0.4, BACK, math.radians(3 if k % 2 else -3))
             both(hand, f, (0.40, 0.22, 0.06) if k % 2 == 0 else (0.30, -0.32, 0.03))
             for s_ in "lr":
                 foot(s_, f, y - 0.82 + 0.05 * (1 if (k + (s_ == "r")) % 2 else 0), 0.09, 0.15); knee(s_, f, y - 0.5, 1.2)
@@ -5030,13 +5069,13 @@ def _mud_animate(segs, frames, bm_):
 
 def mud_camera(i, fx, f0, f1, alt=False):
     T = HOOK["T"]; x_ = next((x for x in fx if x in MUD_FX), "mstep")
-    tab = {"mstep": ("man", 24, (1.3, -4.0, 0.35), (0.9, -3.0, 0.0)), "mpull": ("face", 26, (0.7, -1.5, -0.3), (0.5, -1.2, -0.25)),
-           "msink": ("man", 20, (1.7, -1.9, -0.32), (1.4, -1.5, -0.3)), "mgrip": ("feet", 24, (0.8, -2.5, 0.22), (0.45, -1.7, 0.08)),
-           "mpullfoot": ("feet", 30, (-0.75, -1.9, 0.12), (-0.5, -1.45, 0.02)), "mface": ("face", 42, (0.28, -1.35, 0.03), (0.16, -0.95, 0.0)),
-           "mlean": ("man", 22, (3.3, -1.5, 0.75), (2.8, -0.9, 0.6)), "mfloat": ("man", 24, (0.35, -0.7, 4.2), (0.1, -0.35, 3.2)),
-           "mwiggle": ("feet", 32, (0.85, -1.6, 0.05), (0.55, -1.25, -0.02)), "mwater": ("feet", 26, (-0.95, -1.9, 0.25), (-0.6, -1.45, 0.1)),
-           "mleg": ("legs", 24, (1.5, -2.2, 0.7), (1.1, -1.9, 0.5)), "mslide": ("man", 22, (2.5, -2.4, 1.3), (2.1, -2.9, 1.7)),
-           "mfree": ("man", 24, (0.7, -2.7, 0.15), (1.3, -4.6, 0.9))}
+    tab = {"mstep": ("man", 24, (1.0, -3.3, 0.2), (0.6, -2.1, -0.1)), "mpull": ("face", 26, (0.75, -1.35, -0.32), (0.5, -1.05, -0.25)),
+           "msink": ("man", 20, (1.2, -1.45, -0.36), (0.95, -1.15, -0.34)), "mgrip": ("feet", 24, (0.6, -1.9, 0.2), (0.3, -1.3, 0.06)),
+           "mpullfoot": ("feet", 30, (-0.6, -1.6, 0.12), (-0.4, -1.25, 0.02)), "mface": ("face", 42, (0.28, -1.35, 0.03), (0.16, -0.95, 0.0)),
+           "mlean": ("man", 22, (2.0, -1.0, 0.45), (1.7, -0.6, 0.4)), "mfloat": ("man", 24, (0.3, -0.75, 2.9), (0.08, -0.45, 2.2)),
+           "mwiggle": ("feet", 32, (0.75, -1.4, 0.05), (0.5, -1.1, -0.02)), "mwater": ("feet", 26, (-0.8, -1.6, 0.22), (-0.5, -1.25, 0.1)),
+           "mleg": ("legs", 22, (1.0, -1.65, 0.5), (0.75, -1.4, 0.38)), "mslide": ("man", 20, (1.5, -1.6, 0.9), (1.25, -1.9, 1.15)),
+           "mfree": ("man", 24, (0.45, -1.9, 0.1), (0.9, -2.9, 0.45))}
     tn, lens, a, b = tab[x_]
     if alt: a, b = tuple((-v if k == 0 else v * 0.8) for k, v in enumerate(b)), tuple((-v if k == 0 else v * 0.9) for k, v in enumerate(a))
     cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
