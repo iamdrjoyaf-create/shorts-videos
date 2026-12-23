@@ -1857,6 +1857,7 @@ def block_hook(hook, actor_root, actor_h, sf, frames):
     if (hook or {}).get("type") == "lion_attack": return block_hook_lion(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "roof_jump": return block_hook_roof(hook, actor_root, actor_h, sf, frames)
     if (hook or {}).get("type") == "car_skate": return block_hook_carskate(hook, actor_root, actor_h, sf, frames)
+    if (hook or {}).get("type") == "mud_escape": return block_hook_mud(hook, actor_root, actor_h, sf, frames)
     O = Vector(HOOK_AT); H = actor_h or 1.8
     def fr(name):                                       # first shot with that hook fx -> (f0, f1)
         for f0, f1, fx in sf:
@@ -2198,6 +2199,11 @@ def hook_camera(i, fx, f0, f1):
         cur = next((x for x in fx if x in CS_FX), None)
         if cur is None: return cs_camera(i, prev[-1:] or ["cride"], f0, f1, alt=True)
         return cs_camera(i, fx, f0, f1, alt=bool(prev) and prev[-1] == cur)
+    if HOOK.get("type") == "mud_escape":
+        prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in MUD_FX]
+        cur = next((x for x in fx if x in MUD_FX), None)
+        if cur is None: return mud_camera(i, prev[-1:] or ["mstep"], f0, f1, alt=True)
+        return mud_camera(i, fx, f0, f1, alt=bool(prev) and prev[-1] == cur)
     if HOOK.get("type") == "roof_jump":
         if not any(x in RJ_FX for x in fx):
             prev = [x for f0_, f1_, fx_ in HOOK.get("sf", []) if f1_ < f0 for x in fx_ if x in RJ_FX]
@@ -4727,6 +4733,321 @@ def _cs_zack_post(s, plan, sf, cams, grp):
             if x_ != "cspeed": vals[f0] = 60.0
             fx_gauge(cam, f0, f1, vals, 100, "km/h", corner=(-1, 1), ticks=[0, 25, 50, 75, 100])
 ZACK_POST.append(_cs_zack_post)
+
+# ---------------- MUD KIT (v2.33): a man sinks into deep mud, struggles, leans back, floats, wiggles his legs free ----------------
+# Facts used by the example script: pulling a trapped foot straight out fast needs roughly the force to lift a medium car (Bonn, Univ. of
+# Amsterdam); a body floats in quicksand; leaning back + small leg wiggles let water back in (Coastguard / rescue advice).
+MUD_FX = ("mstep", "mpull", "msink", "mgrip", "mpullfoot", "mface", "mlean", "mfloat", "mwiggle", "mwater", "mleg", "mslide", "mfree")
+MUD_UNDER = ("mgrip", "mpullfoot", "mwiggle", "mwater")          # shots under the surface, looking at his trapped legs
+FX_LIST += [x for x in MUD_FX if x not in FX_LIST]
+HOOK_FX = tuple(HOOK_FX) + tuple(x for x in MUD_FX if x not in HOOK_FX)
+
+def _wet_mud(name, col=(0.075, 0.048, 0.028), glow=False):
+    """Dark, glossy, lumpy mud: puddle-smooth patches between rough clods."""
+    m = principled_mat(name, col, rough=0.3); nt = m.node_tree; N = nt.nodes; L = nt.links.new
+    b = next(n for n in N if n.type == "BSDF_PRINCIPLED"); g = N.new("ShaderNodeNewGeometry")
+    n1 = N.new("ShaderNodeTexNoise"); n1.inputs["Scale"].default_value = 1.6; n1.inputs["Detail"].default_value = 6; L(g.outputs["Position"], n1.inputs["Vector"])
+    n2 = N.new("ShaderNodeTexNoise"); n2.inputs["Scale"].default_value = 22; n2.inputs["Detail"].default_value = 5; L(g.outputs["Position"], n2.inputs["Vector"])
+    cr = N.new("ShaderNodeValToRGB"); L(n1.outputs["Fac"], cr.inputs["Fac"]); e = cr.color_ramp.elements
+    e[0].position = 0.36; e[0].color = (*[c * 0.55 for c in col], 1); e[1].position = 0.66; e[1].color = (*[c * 1.7 for c in col], 1)
+    L(cr.outputs["Color"], b.inputs["Base Color"])
+    mr = N.new("ShaderNodeMapRange"); mr.inputs["From Min"].default_value = 0.38; mr.inputs["From Max"].default_value = 0.62
+    mr.inputs["To Min"].default_value = 0.12; mr.inputs["To Max"].default_value = 0.6; L(n1.outputs["Fac"], mr.inputs["Value"]); L(mr.outputs[0], b.inputs["Roughness"])
+    bp = N.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.35; bp.inputs["Distance"].default_value = 0.03
+    L(n2.outputs["Fac"], bp.inputs["Height"]); L(bp.outputs[0], b.inputs["Normal"])
+    if glow: _sock(b, ["Emission Color", "Emission"], (1.0, 0.12, 0.03, 1)); _sock(b, ["Emission Strength"], 0.0)
+    m["ss_real"] = "kit"                                                    # keep the wet look, no dry scanned texture on top
+    return m
+
+def _muddy_clothes(meshes, z_line, key_f):
+    """Everything below z_line (rest pose, world) turns muddy at frame key_f and stays muddy."""
+    from mathutils import Vector
+    for o in meshes:
+        inv = o.matrix_world.inverted(); up = (inv.to_3x3() @ Vector((0, 0, 1))); ax = max(range(3), key=lambda i: abs(up[i])); sg = 1 if up[ax] > 0 else -1
+        lo = [min(c[i] for c in o.bound_box) for i in range(3)]; hi = [max(c[i] for c in o.bound_box) for i in range(3)]
+        t = ((inv @ Vector((o.matrix_world.translation.x, o.matrix_world.translation.y, z_line)))[ax] - lo[ax]) / max(1e-6, hi[ax] - lo[ax])
+        if (sg > 0 and t <= 0) or (sg < 0 and t >= 1): continue
+        for sl in o.material_slots:
+            if not sl.material or not sl.material.use_nodes: continue
+            m = sl.material.copy(); sl.material = m; nt = m.node_tree; N = nt.nodes; L = nt.links.new
+            b = next((n for n in N if n.type == "BSDF_PRINCIPLED"), None)
+            if b is None: continue
+            tc = N.new("ShaderNodeTexCoord"); sp = N.new("ShaderNodeSeparateXYZ"); L(tc.outputs["Generated"], sp.inputs[0])
+            nz = N.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 9; nz.inputs["Detail"].default_value = 6; L(tc.outputs["Generated"], nz.inputs["Vector"])
+            jit = N.new("ShaderNodeMath"); jit.operation = "MULTIPLY_ADD"; jit.inputs[1].default_value = 0.16; jit.inputs[2].default_value = -0.08; L(nz.outputs["Fac"], jit.inputs[0])
+            ad = N.new("ShaderNodeMath"); ad.operation = "ADD"; L(sp.outputs[ax], ad.inputs[0]); L(jit.outputs[0], ad.inputs[1])
+            mr = N.new("ShaderNodeMapRange"); mr.inputs["From Min"].default_value = t - 0.03 * sg; mr.inputs["From Max"].default_value = t + 0.03 * sg
+            mr.inputs["To Min"].default_value = 1.0; mr.inputs["To Max"].default_value = 0.0; L(ad.outputs[0], mr.inputs["Value"])
+            am = N.new("ShaderNodeMath"); am.operation = "MULTIPLY"; L(mr.outputs[0], am.inputs[0]); am.name = "SS_MudAmount"
+            for f, v in ((key_f, 0.0), (key_f + 1, 0.96)):
+                am.inputs[1].default_value = v; am.inputs[1].keyframe_insert("default_value", frame=f)
+            for sock, val in (("Base Color", (0.07, 0.045, 0.026, 1)), ("Roughness", 0.28)):
+                s_ = b.inputs[sock]; mx = N.new("ShaderNodeMix"); mx.data_type = "RGBA" if sock == "Base Color" else "FLOAT"
+                ia, ib, io = (6, 7, 2) if sock == "Base Color" else (2, 3, 0)
+                mx.inputs[ia].default_value = s_.default_value if sock == "Roughness" else tuple(s_.default_value); mx.inputs[ib].default_value = val
+                if s_.is_linked: L(s_.links[0].from_socket, mx.inputs[ia])
+                L(am.outputs[0], mx.inputs[0]); L(mx.outputs[io], s_)
+
+def block_hook_mud(hook, actor_root, actor_h, sf, frames):
+    from mathutils import Vector, Matrix, noise
+    import bmesh
+    C = coll("SS_HOOK"); O = Vector(HOOK_AT); H = actor_h or 1.76; T = {}; rnd = random.Random(33)
+    def tgt(name, loc, parent=None):
+        e = D.objects.new("SS_FOCUS_HOOK_" + name, None); coll("SS_CAMERAS").objects.link(e); e.location = loc
+        if parent is not None: e.parent = parent; e.matrix_parent_inverse = parent.matrix_world.inverted()
+        T[name] = e; return e
+    # ================= the marsh: a mud pool in a grass clearing =================
+    def pool(x, y):                                                       # < 1 inside the mud, > 1 on firm ground
+        a = math.atan2(y + 0.95, x); wob = 1 + 0.07 * math.sin(3 * a + 0.7) + 0.05 * math.sin(5 * a)
+        return math.hypot(x / 4.6, (y + 0.95) / 3.5) / wob
+    def ground(x, y):
+        k = max(0.0, min(1.0, (pool(x, y) - 0.96) / 0.16)); k = k * k * (3 - 2 * k)
+        far = max(0.0, math.hypot(x, y) - 9) * 0.045
+        return -0.07 + k * (0.17 + 0.05 * noise.noise(Vector((x * 0.6, y * 0.6, 0)))) + far * (1 + 0.6 * noise.noise(Vector((x * 0.13, y * 0.13, 4))))
+    grass_m = _hook_mat("SS_M_GrassGround", (0.09, 0.12, 0.035), 0.95, 0.3)
+    gr = _grid("SS_M_Ground", C, -32, 32, -32, 32, 190, 190, ground, grass_m); gr.location = O
+    mud_m = _wet_mud("SS_M_WetMud")
+    ms = _grid("SS_M_MudSurface", C, -5.6, 5.6, -5.2, 3.4, 150, 120,
+               lambda x, y: 0.022 * noise.noise(Vector((x * 1.3, y * 1.3, 1))) + 0.012 * noise.noise(Vector((x * 5, y * 5, 2)))
+               + 0.035 * math.exp(-((math.hypot(x, y) - 0.36) / 0.1) ** 2), mud_m); ms.location = O
+    # tufts + reeds + trees (linked copies)
+    def tuft(name, n, h, w, spread, col):
+        bm = bmesh.new()
+        for j in range(n):
+            a = rnd.uniform(0, 6.28); r = spread * rnd.random() ** 0.5; bx, by = r * math.cos(a), r * math.sin(a); d = rnd.uniform(0, 6.28); hh = h * rnd.uniform(0.6, 1.0); ln = hh * rnd.uniform(0.1, 0.4)
+            p = []
+            for k in range(4):
+                t = k / 3; c = Vector((bx + math.cos(d) * ln * t * t, by + math.sin(d) * ln * t * t, hh * t)); s_ = w * (1 - t) + 0.0006
+                p.append((bm.verts.new(c + Vector((-math.sin(d) * s_, math.cos(d) * s_, 0))), bm.verts.new(c - Vector((-math.sin(d) * s_, math.cos(d) * s_, 0)))))
+            for k in range(3): bm.faces.new((p[k][0], p[k][1], p[k + 1][1], p[k + 1][0]))
+        me = D.meshes.new(name); bm.to_mesh(me); bm.free(); me.materials.append(principled_mat(name + "_M", col, rough=0.65))
+        return me
+    short = [tuft("SS_M_Tuft%d" % k, 26, 0.24, 0.005, 0.2, c) for k, c in enumerate(((0.1, 0.19, 0.035), (0.15, 0.2, 0.05), (0.24, 0.21, 0.08)))]
+    reed = [tuft("SS_M_Reed%d" % k, 15, 1.25, 0.008, 0.16, c) for k, c in enumerate(((0.13, 0.2, 0.05), (0.3, 0.25, 0.1)))]
+    def put(me, x, y, s_):
+        o = D.objects.new(me.name, me); C.objects.link(o); o.location = O + Vector((x, y, ground(x, y) - 0.02)); o.rotation_euler.z = rnd.uniform(0, 6.28); o.scale = (s_, s_, s_ * rnd.uniform(0.8, 1.2)); return o
+    k = 0
+    while k < 900:
+        r = 3 + 11 * rnd.random() ** 0.8; a = rnd.uniform(0, 6.28); x, y = r * math.cos(a), r * math.sin(a) - 0.6
+        if pool(x, y) < 1.05: continue
+        put(rnd.choice(short), x, y, rnd.uniform(0.7, 1.3)); k += 1
+    for k in range(150):                                                  # reeds in clumps on the edge, leaving the exit (+Y) and the camera side open
+        a = rnd.choice((0.15, 0.5, 2.6, 3.05, 3.6, 5.9)) + rnd.gauss(0, 0.11); r = rnd.uniform(1.0, 1.25)
+        x, y = 4.6 * r * math.cos(a), 3.5 * r * math.sin(a) - 0.95
+        if abs(x) < 2.4: continue
+        put(rnd.choice(reed), x, y, rnd.uniform(0.7, 1.15))
+    trees = _tree_meshes(C)
+    for k in range(44):
+        a = rnd.uniform(0, 6.28); r = rnd.uniform(12, 27); x, y = r * math.cos(a), r * math.sin(a); src = trees[k % 3]
+        o = D.objects.new("SS_M_Tree", src.data); C.objects.link(o); o.location = O + Vector((x, y, ground(x, y) - 0.1)); s_ = rnd.uniform(1.1, 2.0); o.scale = (s_, s_, s_); o.rotation_euler.z = rnd.uniform(0, 6.28)
+    # ================= under the surface: a cut-away chamber around his legs =================
+    deep = _wet_mud("SS_M_DeepMud", (0.1, 0.06, 0.033))
+    for nm, loc, dims in (("Back", (0, 1.15, -1.1), (6, 0.1, 2.0)), ("Floor", (0, -1.5, -2.05), (6, 5.6, 0.1)), ("L", (-3, -1.5, -1.1), (0.1, 5.6, 2.0)), ("R", (3, -1.5, -1.1), (0.1, 5.6, 2.0)), ("Front", (0, -4.2, -1.1), (6, 0.1, 2.0))):
+        _box("SS_M_Under" + nm, C, O + Vector(loc), dims, deep)
+    pack_m = _wet_mud("SS_M_PackedMud", (0.17, 0.1, 0.052), glow=True)
+    bm = bmesh.new()                                                       # packed clods: a half shell behind + beside the legs, open to the camera
+    for j in range(620):
+        a = rnd.uniform(-0.25, math.pi + 0.25); r = rnd.uniform(0.27, 0.6); z = rnd.uniform(-1.12, -0.12); s_ = rnd.uniform(0.03, 0.085)
+        c = Vector((r * math.cos(a) * 1.25, r * math.sin(a) * 0.9, z)); res = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=s_)
+        for v in res["verts"]: v.co = c + v.co * (1 + 0.45 * noise.noise(v.co * 22 + c * 9))
+    for f in bm.faces: f.smooth = True
+    pack = _bm_obj("SS_M_Pack", C, bm, [pack_m]); pack.location = O
+    _set_light(C, "SS_M_UKey", O + Vector((-1.5, -2.6, -0.25)), O + Vector((0, 0, -0.65)), 60, 0.8, (1.0, 0.86, 0.7))
+    _set_light(C, "SS_M_URim", O + Vector((1.9, 0.5, -0.3)), O + Vector((0, 0, -0.6)), 45, 0.5, (0.5, 0.75, 1.0))
+    arr_m = principled_mat("SS_M_Force", (1.0, 0.1, 0.04), rough=0.4, emit=(1.0, 0.12, 0.03), emit_strength=6)
+    arrow = _arrow_mesh("SS_M_Arrow", C, arr_m); arrow.scale = (0, 0, 0)
+    _set_light(C, "SS_M_Fill", O + Vector((-3, -5, 3)), O + Vector((0, 0, 0.8)), 160, 3, (1.0, 0.95, 0.88))
+    # ================= the man (faces -Y, his controller sits at the hips) =================
+    arm = None; E = {}; man = D.objects.new("SS_M_Man", None); C.objects.link(man); man.rotation_mode = "XYZ"; hip = H * 0.53; meshes = []
+    man.location = O + Vector((0, 0, hip))
+    if actor_root:
+        kids = [actor_root] + list(actor_root.children_recursive)
+        for o in kids:
+            for c in list(o.users_collection): c.objects.unlink(o)
+            C.objects.link(o)
+        arm = next((o for o in kids if o.type == "ARMATURE"), None); meshes = [o for o in kids if o.type == "MESH"]
+        bpy.context.view_layer.update()
+        pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+        k_ = H / max(1e-6, max(p.z for p in pts) - min(p.z for p in pts)); actor_root.scale = tuple(v * k_ for v in actor_root.scale)
+        bpy.context.view_layer.update(); bm_ = _bone_map(arm) if arm else {}
+        if arm and all(x in bm_ for x in ("head", "upperarml", "upperarmr", "thighl", "thighr", "shinl", "shinr", "forearml", "forearmr")):
+            up = (_wpos(arm, bm_["head"]) - (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2).normalized()
+            left = _wpos(arm, bm_["upperarml"]) - _wpos(arm, bm_["upperarmr"]); left = (left - up * left.dot(up)).normalized()
+            Rm = Matrix((left, up, left.cross(up))).transposed().inverted()
+            actor_root.matrix_world = (Matrix(((1, 0, 0), (0, 0, -1), (0, 1, 0))) @ Rm).to_4x4() @ actor_root.matrix_world
+            bpy.context.view_layer.update()
+            pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+            pel = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2
+            actor_root.location += Vector((O.x - pel.x, O.y - pel.y, O.z - min(p.z for p in pts))); bpy.context.view_layer.update()
+            pel = (_wpos(arm, bm_["thighl"]) + _wpos(arm, bm_["thighr"])) / 2; hip = pel.z - O.z
+            man.location = pel; bpy.context.view_layer.update()
+            Mw = actor_root.matrix_world.copy(); actor_root.parent = man; actor_root.matrix_parent_inverse = man.matrix_world.inverted(); actor_root.matrix_world = Mw
+            bpy.context.view_layer.update()
+            inv = man.matrix_world.inverted()
+            HOOK.update(arm=arm, bm=bm_, sh={s_: inv @ _wpos(arm, bm_["upperarm" + s_]) for s_ in "lr"},
+                        reach=arm.pose.bones[bm_["upperarml"]].length * arm.matrix_world.to_scale()[0] + arm.pose.bones[bm_["forearml"]].length * arm.matrix_world.to_scale()[0],
+                        ank_h=_wpos(arm, bm_["shinl"], True).z - O.z)
+            def empty(nm):
+                e = D.objects.new(nm, None); C.objects.link(e); e.empty_display_size = 0.05; return e
+            for s_ in "lr":
+                for part, bone in (("foot", "shin"), ("hand", "forearm")):
+                    E[part + s_] = empty("SS_M_%s_%s" % (part, s_)); E[part + "p" + s_] = empty("SS_M_%sPole_%s" % (part, s_))
+                    c = arm.pose.bones[bm_[bone + s_]].constraints.new("IK"); c.target = E[part + s_]; c.pole_target = E[part + "p" + s_]; c.chain_count = 2; c.pole_angle = math.radians(-90)
+    tgt("man", man.location + Vector((0, 0, 0.32)), man); tgt("face", man.location + Vector((0, -0.05, H * 0.385)), man)
+    if arm and E:
+        for tn, bn, off in (("face", bm_["head"], Vector((0, -0.07, 0.06))),):
+            e = T[tn]; p = arm.matrix_world @ arm.pose.bones[bn].head + off
+            e.parent = arm; e.parent_type = "BONE"; e.parent_bone = bn; bpy.context.view_layer.update(); e.matrix_world = Matrix.Translation(p)
+    tgt("feet", O + Vector((0, 0, -0.55))); tgt("legs", O + Vector((0, -0.35, 0.05))); tgt("wide", O + Vector((0, 1.0, 0.6)))
+    HOOK.update(ready=True, T=T, O=O, H=H, flash=[], type="mud_escape", man=man, E=E, hip=hip, pack=pack, pack_m=pack_m, arrow=arrow)
+    segs = []
+    for f0, f1, fx in sf:
+        x_ = next((x for x in fx if x in MUD_FX), None)
+        if x_ is None and segs: segs[-1][2] = f1; continue
+        if segs and segs[-1][0] == x_: segs[-1][2] = f1; continue
+        segs.append([x_ or "mstep", f0, f1])
+    HOOK["segs"] = segs
+    if E:
+        ms_ = next((s_ for s_ in segs if s_[0] == "mstep"), segs[0])
+        try: _muddy_clothes(meshes, O.z + 0.80, ms_[1] + (ms_[2] - ms_[1]) * 0.6)
+        except Exception as e: print("muddy clothes", e); traceback.print_exc()
+        _mud_animate(segs, frames, bm_)
+
+def _mud_animate(segs, frames, bm_):
+    from mathutils import Vector, Matrix
+    O, E, man, arm, hip = HOOK["O"], HOOK["E"], HOOK["man"], HOOK["arm"], HOOK["hip"]; SH = HOOK["sh"]; AH = HOOK["ank_h"]; R = HOOK["reach"] * 0.97
+    def S(n): return next(((a, b) for x, a, b in segs if x == n), None)
+    rnd = random.Random(5); DEEP = 0.70; BACK = math.radians(-78)
+    pel = {}                                                                # frame -> (location, rot x, rot z)
+    def body(f, y, z, rx=0.0, rz=0.0):
+        f = int(f); man.location = O + Vector((0, y, z)); man.rotation_euler = (rx, 0, rz)
+        man.keyframe_insert("location", frame=f); man.keyframe_insert("rotation_euler", frame=f); pel[f] = (man.location.copy(), rx, rz)
+    def key(n, f, v): E[n].location = v; E[n].keyframe_insert("location", frame=int(f))
+    def world(f, off):                                                      # a point in the man's local space at a keyed frame
+        l, rx, rz = pel[int(f)]; return l + (Matrix.Rotation(rz, 3, "Z") @ Matrix.Rotation(rx, 3, "X")) @ Vector(off)
+    def hand(s_, f, off):                                                   # offset from his shoulder (world axes, +x = outwards), always inside his reach
+        xs = 1 if s_ == "l" else -1; sh = world(f, SH[s_]); d = Vector((off[0] * xs, off[1], off[2]))
+        if d.length > R: d *= R / d.length
+        key("hand" + s_, f, sh + d); lie = pel[int(f)][1] < math.radians(-40)
+        key("handp" + s_, f, sh + (Vector((0.7 * xs, 0.3, -0.6)) if lie else Vector((0.45 * xs, 0.8, -0.35))))
+    HANG = (0.10, -0.03, -0.46); FLAIL = ((0.42, -0.2, 0.12), (0.36, -0.28, -0.2), (0.4, 0.05, 0.25), (0.3, -0.38, 0.0)); SPREAD = (0.44, 0.02, 0.06)
+    def foot(s_, f, y, z, x=0.12):
+        xs = 1 if s_ == "l" else -1; key("foot" + s_, f, O + Vector((x * xs, y, z)))
+    def knee(s_, f, y, z, x=0.2): key("footp" + s_, f, O + Vector((x * (1 if s_ == "l" else -1), y, z)))
+    def both(fn, *a):
+        for s_ in "lr": fn(s_, *a)
+    st = S("mstep") or (1, 60)
+    lean = S("mlean"); free = S("mfree"); slide = S("mslide"); leg = S("mleg")
+    a, b = st; n = b - a; f1, f2 = a + int(n * 0.3), a + int(n * 0.62)        # calm -> drop -> stuck
+    for f, z in ((a, 0.0), (f1, 0.0), (f2, 0.44), (b, 0.48)):
+        body(f, 0, hip - z); both(foot, f, 0.0, AH - z); both(knee, f, -1.0, 0.45 - z); both(hand, f, HANG if f <= f1 else FLAIL[0 if f == f2 else 1])
+    z = 0.48; end_struggle = (lean or free or (frames, frames))[0]
+    for x, a, b in segs:                                                     # struggle: heaves up, sinks lower every time
+        if x in ("mpull", "msink"):
+            goal = 0.58 if x == "mpull" else DEEP; f = a; i = 0
+            while f < b - 4:
+                t = (f - a) / max(1, b - a); zz = z + (goal - z) * t; up = 0.07 if i % 2 else 0.0
+                body(f, 0.0, hip - zz + up, math.radians(9 if i % 2 else -4), math.radians(rnd.uniform(-9, 9)))
+                both(foot, f, 0.0, AH - zz); both(knee, f, -1.0, 0.45 - zz)
+                for s_ in "lr": hand(s_, f, FLAIL[(i + (s_ == "r") * 2) % 4])
+                f += 9 if x == "mpull" else 12; i += 1
+            z = goal; body(b, 0.0, hip - z, math.radians(3)); both(foot, b, 0.0, AH - z); both(knee, b, -1.0, 0.45 - z); both(hand, b, FLAIL[1])
+    z = DEEP; up_leg = max(0.02, hip - z)
+    pf = S("mpullfoot")
+    if pf:                                                                   # one foot strains upwards and gets nowhere
+        for f in range(pf[0], pf[1], 5): foot("l", f, 0.0, AH - z + (0.045 if (f // 5) % 2 else 0.02))
+        foot("l", pf[1], 0.0, AH - z)
+        ar = HOOK["arrow"]; ar.location = O + Vector((0.34, -0.12, AH - z - 0.05))
+        for f, s_ in ((pf[0], 0.0), (pf[0] + 8, 1.5), (pf[0] + 16, 1.25), (pf[1] - 4, 1.7), (pf[1], 0.0)):
+            ar.scale = (s_, s_, s_); ar.keyframe_insert("scale", frame=f)
+    if lean:
+        a, b = lean; m = a + int((b - a) * 0.85)
+        body(a, 0.0, up_leg); both(hand, a, (0.2, -0.1, -0.42)); both(foot, a, 0.0, AH - z); both(knee, a, -1.0, 0.45 - z)
+        body((a + m) // 2, 0.06, up_leg * 0.6 + 0.02, BACK * 0.5); both(hand, (a + m) // 2, (0.42, 0.1, 0.05))
+        body(m, 0.16, 0.05, BACK); both(hand, m, SPREAD); both(foot, m, 0.0, AH - z); both(knee, m, -0.9, 0.5)
+    base = (lean or (0, end_struggle))[1]; last = (free[0] - 1) if free else frames
+    f = base
+    while f < (slide[0] if slide else last):                                 # floating: a slow breath on the surface
+        k = ((f - base) // 25) % 2; body(f, 0.16, 0.05 + 0.012 * k, BACK); both(hand, f, (0.44, 0.02 + 0.05 * k, 0.06)); f += 25
+    w = S("mwiggle"); wt = S("mwater")
+    if w or wt:                                                              # tiny circles with one trapped foot
+        a, b = (w or wt)[0], (wt or w)[1]
+        for f in range(a, b + 1, 4):
+            t = (f - a) / 4 * math.radians(50); r = 0.035 + 0.05 * (f - a) / max(1, b - a)
+            key("footl", f, O + Vector((0.12 + r * math.cos(t), -0.05 + r * math.sin(t), AH - z)))
+    if leg:
+        a, b = leg; h = (a + b) // 2
+        for s_, p, q in (("l", a, h - 2), ("r", h - 4, b - 6)):
+            foot(s_, p, 0.0, AH - z); knee(s_, p, -0.9, 0.5); foot(s_, (p + q) // 2, -0.42, 0.02); knee(s_, (p + q) // 2, -0.6, 1.0); foot(s_, q, -0.66, 0.09, 0.15); knee(s_, q, -0.4, 1.2)
+    if slide:
+        a, b = slide; N = max(2, (b - a) // 14); D_ = 2.15
+        for k in range(N + 1):                                               # backstroke: pull, glide
+            f = a + (b - a) * k / N; t = k / N; y = 0.16 + D_ * t; body(f, y, 0.05 + 0.10 * max(0, t - 0.6) / 0.4, BACK, math.radians(3 if k % 2 else -3))
+            both(hand, f, (0.40, 0.22, 0.06) if k % 2 == 0 else (0.30, -0.32, 0.03))
+            for s_ in "lr":
+                foot(s_, f, y - 0.82 + 0.05 * (1 if (k + (s_ == "r")) % 2 else 0), 0.09, 0.15); knee(s_, f, y - 0.5, 1.2)
+    if free:                                                                 # hard cut: standing on firm ground, out of breath
+        a, b = free; gy = 3.35; gz = 0.10
+        if a - 1 not in pel: body(a - 1, 0.16 + (2.15 if slide else 0), 0.12, BACK)
+        f = a; k = 0
+        while f <= b + 14:
+            body(f, gy, hip + gz - 0.02 + 0.008 * (k % 2), math.radians(4)); both(hand, f, (0.13, -0.05, -0.45)); both(foot, f, gy, AH + gz); both(knee, f, gy - 1.0, 0.5); f += 14; k += 1
+    # packed mud: squeezes (red) while he pulls, lets go when he wiggles
+    pk = HOOK["pack"]; es = next(s for s in next(n for n in HOOK["pack_m"].node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs if s.name == "Emission Strength")
+    gk = [(1, 0.0, 1.0)]; g = S("mgrip")
+    if g: gk += [(g[0], 0.0, 1.22), (g[0] + (g[1] - g[0]) // 2, 0.5, 1.0), (g[1], 0.35, 1.0)]
+    if pf: gk += [(pf[0], 0.35, 1.0), (pf[0] + 14, 1.3, 0.93), (pf[1], 1.3, 0.93)]
+    if w or wt:
+        a, b = (w or wt)[0], (wt or w)[1]; gk += [(a, 0.5, 1.0), ((w or wt)[1], 0.2, 1.06), (b, 0.0, 1.3)]
+    for f, v, s_ in gk:
+        es.default_value = v; es.keyframe_insert("default_value", frame=int(f)); pk.scale = (s_, s_, 1.0); pk.keyframe_insert("scale", frame=int(f))
+    if wt:                                                                   # water runs back in along his legs
+        wm = principled_mat("SS_M_Water", (0.25, 0.65, 0.95), rough=0.05, emit=(0.1, 0.5, 0.95), emit_strength=1.6)
+        for xs in (1, -1):
+            particle_fx("SS_FX_MWater%d" % (xs > 0), tuple(O + Vector((0.14 * xs, -0.13, -0.1))), 0.09, wt[0] - 12, wt[1], 420, 0.05, 0.12, 0.05, 45, wm, 0.013, 0.6, brownian=0.35, drag=0.4)
+    try:                                                                     # splats when he drops in and struggles
+        sm = D.materials["SS_M_WetMud"]
+        particle_fx("SS_FX_MSplash", tuple(O + Vector((0, 0, 0.0))), 0.3, st[0] + int((st[1] - st[0]) * 0.32), st[0] + int((st[1] - st[0]) * 0.55), 90, 0.9, 0.7, 1.0, 22, sm, 0.022, 0.7, up=1.6)
+        pl = S("mpull")
+        if pl: particle_fx("SS_FX_MSplash2", tuple(O + Vector((0, 0, 0.0))), 0.3, pl[0], pl[1] - 10, 150, 0.8, 0.7, 1.0, 20, sm, 0.02, 0.7, up=1.4)
+    except Exception as e: print("mud splash", e)
+    # ================= face: one clear emotion per beat =================
+    kb = next((c for c in arm.children_recursive if c.type == "MESH" and c.data.shape_keys and "eyeWideLeft" in c.data.shape_keys.key_blocks), None)
+    if kb:
+        kbs = kb.data.shape_keys.key_blocks
+        FEAR = dict(eyeWide=0.9, browInnerUp=0.9, jawOpen=0.42, mouthStretch=0.5); PAIN = dict(eyeSquint=0.85, browDown=0.95, mouthStretch=0.75, jawOpen=0.2, noseSneer=0.6)
+        THINK = dict(browDown=0.35, mouthPress=0.6, eyeSquint=0.25); CALM = dict(mouthPress=0.15); EFFORT = dict(browDown=0.6, eyeSquint=0.5, mouthPress=0.7); HAPPY = dict(mouthSmile=0.75, cheekSquint=0.5, browInnerUp=0.35, jawOpen=0.12)
+        names = sorted({k for d in (FEAR, PAIN, THINK, CALM, EFFORT, HAPPY) for k in d})
+        def face(f, d):
+            for base_ in names:
+                for n_ in (base_, base_ + "Left", base_ + "Right"):
+                    if n_ in kbs: kbs[n_].value = d.get(base_, 0.0); kbs[n_].keyframe_insert("value", frame=int(f))
+        def beat(name, d, d2=None):
+            g_ = S(name)
+            if g_: face(g_[0] + 1, d); face(g_[0] + (g_[1] - g_[0]) * 0.55, d2 or d); face(g_[1], d2 or d)
+        face(st[0], {}); face(st[0] + (st[1] - st[0]) * 0.33, {}); face(st[0] + (st[1] - st[0]) * 0.42, FEAR); face(st[1], FEAR)
+        beat("mpull", PAIN, FEAR); beat("msink", FEAR, PAIN); beat("mface", FEAR, THINK); beat("mlean", THINK, CALM); beat("mfloat", CALM); beat("mleg", EFFORT, CALM); beat("mslide", EFFORT); beat("mfree", CALM, HAPPY)
+
+def mud_camera(i, fx, f0, f1, alt=False):
+    T = HOOK["T"]; x_ = next((x for x in fx if x in MUD_FX), "mstep")
+    tab = {"mstep": ("man", 24, (1.3, -4.0, 0.35), (0.9, -3.0, 0.0)), "mpull": ("face", 26, (0.7, -1.5, -0.3), (0.5, -1.2, -0.25)),
+           "msink": ("man", 20, (1.7, -1.9, -0.32), (1.4, -1.5, -0.3)), "mgrip": ("feet", 24, (0.8, -2.5, 0.22), (0.45, -1.7, 0.08)),
+           "mpullfoot": ("feet", 30, (-0.75, -1.9, 0.12), (-0.5, -1.45, 0.02)), "mface": ("face", 42, (0.28, -1.35, 0.03), (0.16, -0.95, 0.0)),
+           "mlean": ("man", 22, (3.3, -1.5, 0.75), (2.8, -0.9, 0.6)), "mfloat": ("man", 24, (0.35, -0.7, 4.2), (0.1, -0.35, 3.2)),
+           "mwiggle": ("feet", 32, (0.85, -1.6, 0.05), (0.55, -1.25, -0.02)), "mwater": ("feet", 26, (-0.95, -1.9, 0.25), (-0.6, -1.45, 0.1)),
+           "mleg": ("legs", 24, (1.5, -2.2, 0.7), (1.1, -1.9, 0.5)), "mslide": ("man", 22, (2.5, -2.4, 1.3), (2.1, -2.9, 1.7)),
+           "mfree": ("man", 24, (0.7, -2.7, 0.15), (1.3, -4.6, 0.9))}
+    tn, lens, a, b = tab[x_]
+    if alt: a, b = tuple((-v if k == 0 else v * 0.8) for k, v in enumerate(b)), tuple((-v if k == 0 else v * 0.9) for k, v in enumerate(a))
+    cam = make_camera("SS_CAM_%02d" % (i + 1), "side_track", f0, f1, T[tn], 0.4)
+    cam.data.lens = lens; cam.data.dof.aperture_fstop = 2.8 if x_ in ("mpull", "mface") else 8.0; cam.data.clip_start = 0.02
+    for f, v in ((f0, a), (f1, b)):
+        cam.location = v; cam.keyframe_insert("location", frame=f)
+    if x_ in ("mpull", "msink", "mpullfoot"):
+        for idx in range(3): _noise_on(cam, "location", idx, 0.035, 2.5, f0, f1, idx * 7.0 + i)
+    if x_ in MUD_UNDER: cam["ss_under"] = True                               # the ground guard must leave this camera under the surface
+    cam["ss_mud"] = x_
+    return cam
 
 # ---------------- TOUCH HOOK: actor standing at an old wooden fence, slides his hand, gets stabbed, pulls back ----------------
 def block_hook_touch(hook, actor_root, actor_h, sf, frames):
@@ -7636,7 +7957,7 @@ def zack_camera_energy(s, cams, sf, grp, lt_inner=()):
         for f in range(f0, f1 + 1, 3):
             s.frame_set(f)
             if cam.matrix_world.translation.z < gz: lows.append(f)
-        if lows and not any(k.name == "SS_ground_guard" for k in cam.constraints):
+        if lows and not cam.get("ss_under") and not any(k.name == "SS_ground_guard" for k in cam.constraints):
             lc = cam.constraints.new("LIMIT_LOCATION"); lc.name = "SS_ground_guard"; lc.use_min_z = True; lc.min_z = gz
             lc.owner_space = "WORLD"
             cam["ss_ground_guard"] = len(lows)
@@ -9124,7 +9445,7 @@ def build_scene(plan):
     s = bpy.context.scene; s.timeline_markers.clear(); cuts = []; cams = []; punch = []; events = []; xr = []; grp = []
     for i, sh in enumerate(shots):
         f0, f1, fx = sf[i]
-        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake", "lion_attack", "roof_jump", "car_skate")):
+        if HOOK.get("ready") and (any(x in HOOK_FX for x in fx) or HOOK.get("type") in ("wheelie", "hair_lift", "quake", "lion_attack", "roof_jump", "car_skate", "mud_escape")):
             cam = hook_camera(i, fx, f0, f1); cams.append(cam); grp.append("hook")
             m = s.timeline_markers.new("%02d_hook" % (i + 1), frame=f0); m.camera = cam; cuts.append(f0)
             for x in fx:
@@ -10201,7 +10522,7 @@ def _is_sitting(arm, bm, f):
     leg = (hip - knee).length + (knee - foot).length
     return (hip.z - foot.z) < 0.7 * leg
 
-NO_MOTION_KITS = {"sleep_pain", "touch_pain", "transfusion", "wheelie", "hair_lift", "roof_jump", "car_skate"}   # bed / bike / rope contact: kit keeps control
+NO_MOTION_KITS = {"sleep_pain", "touch_pain", "transfusion", "wheelie", "hair_lift", "roof_jump", "car_skate", "mud_escape"}   # bed / bike / rope contact: kit keeps control
 
 def apply_actor_motion(s, plan, sp=None):
     """Every shot where the human DOES something (from the shot-list beats or the voiceover line) gets real motion capture
@@ -10313,6 +10634,7 @@ HOOK_KITS = {
     "roof_jump": "a man jumps off a tall building roof holding an umbrella like a parachute; it flips; freeze before the ground",
     "car_skate": "a man jumps off a moving pickup truck onto a skateboard; he keeps the car's speed, wobble, a pebble stops the board, he flies",
 }
+HOOK_KITS["mud_escape"] = "a man sinks into deep mud / quicksand, struggles, leans back, floats, wiggles his legs free and escapes"
 STORY_HINT = re.compile(r"\b(a|the|an)\s+(man|woman|boy|girl|kid|child|person|guy|lion|tiger|dog|cat|shark|bear|snake)\b.*\b("
                         r"attack|attacks|saves?|runs?|falls?|jumps?|chases?|fights?|escapes?|sits?|walks?|finds?|meets?|dodges?|bites?)",
                         re.I)
